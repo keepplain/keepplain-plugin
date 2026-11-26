@@ -11,7 +11,7 @@ import { test } from 'node:test';
 const digest = (text) => createHash('sha256').update(text.replace(/\r\n/g, '\n')).digest('hex');
 const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 
-for (const file of ['slim.mjs', 'usage.mjs', 'privacy.mjs', 'grouping.mjs']) {
+for (const file of ['slim.mjs', 'usage.mjs', 'privacy.mjs', 'grouping.mjs', 'turns.mjs']) {
     test(`scripts/lib/${file} is the site's, as synced`, () => {
         const text = read(`../scripts/lib/${file}`);
         const header = text.match(/^(?:\/\/.*\n)*?\/\/ sha256:([0-9a-f]{64})\n\n/);

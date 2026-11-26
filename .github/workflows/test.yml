@@ -21,6 +21,20 @@ jobs:
           node-version: ${{ matrix.node }}
       - run: npm test
 
+  # The local index (scripts/local): Bun only, its SQLite has FTS5 where Node's has not. The macOS runner checks the
+  # system SQLite that Bun takes there.
+  local:
+    name: Local index on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest, macos-15-intel]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: oven-sh/setup-bun@v2
+      - run: bun test --preload ./test/isolate.mjs spec
+
   # The single keepplain file (plan, stage 13.1): built with Bun, then the tests that run commands and hooks, on it.
   binary:
     name: Single file on ${{ matrix.os }}

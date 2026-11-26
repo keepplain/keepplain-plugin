@@ -229,6 +229,7 @@ try {
     else if (command === 'update') await (await import('./lib/update.mjs')).update(argId, { check: args.includes('--check') });
     else if (command === 'sessions') await sessions();
     else if (command === 'blame') await blame();
+    else if (command === 'index') await (await import('./local/cli.mjs')).main(args.slice(args.indexOf('index') + 1), { json: JSON_OUT, Failure });
     else if (command === 'limits') await (await import('./limits/cli.mjs')).main(args.slice(args.indexOf('limits') + 1), limitsHooks());
     else if (command === 'build') await build(argId);
     else if (command === 'use') await use(argId);
@@ -282,6 +283,7 @@ function help() {
         ['whoami', 'the account this computer is signed in to'],
         ['logout', 'forget the sign-in on this computer'],
         ['nudge [on|off]', 'the suggestion to share a session that used the library'],
+        ['index [status|on|off] [--rebuild]', "the local index of this computer's sessions: build it, see it, or let the agents keep it up to date"],
         ['handoff [agent] [--open]', "a brief of this session for another agent here: in the clipboard and a file, with the command to start it"],
         ['handoff on|off|<percent>', 'the offer to continue elsewhere when a limit passes the percent (90 by default)'],
         ['privacy', 'the words hidden in every session'],

@@ -368,6 +368,7 @@ function prompt({ event, agent, site, id, agentArgs }) {
 
 function stop({ event, agent, site, id, agentArgs }) {
     if (agent === 'cursor') noteCursorEvent('stop', event);
+    keepIndex(agent, id, false);
     // Codex keeps its plan's limits in every session: with `limits share on`, a turn's end sends the day's numbers,
     // whatever the auto mode.
     if (agent === 'codex' && signedIn(site) && claimShare()) inBackground(['limits', 'share', '--auto', `--site=${site}`]);
@@ -396,6 +397,21 @@ function stop({ event, agent, site, id, agentArgs }) {
     // Shown where the agent shows a systemMessage; elsewhere the model says it at the next prompt (lib/unsaid.mjs).
     if (!reads(agent) && showsMessages(agent, event, sessionFile(event, agent, id))) console.log(JSON.stringify({ systemMessage: messages.join('\n') }));
     else keepUnsaid(agent, id, messages);
+}
+
+/**
+ * The local index of this computer's sessions (scripts/local), when the person turned it on (`keepplain index on`): a
+ * turn's end reads the session again in the background at most every five minutes, its end always. Only the installed
+ * program holds the index (it needs Bun's SQLite); the plugin run by Node leaves it to that one.
+ */
+async function keepIndexAsync(agent, id, final) {
+    if (!id || !globalThis.Bun) return;
+    const { indexDue, localOn } = await import('../local/cli.mjs');
+    if (localOn() && indexDue(id, { final })) inBackground(['index', `--session=${id}`, `--agent=${agent}`]);
+}
+
+function keepIndex(agent, id, final) {
+    keepIndexAsync(agent, id, final).catch(() => {});
 }
 
 /** The session's file: the one the event names, or the one found for its id; null when there is neither. */
@@ -429,6 +445,7 @@ export function stopFailure({ event, agent, id }) {
 }
 
 async function sessionEnd({ event, agent, site, id, agentArgs }) {
+    await keepIndexAsync(agent, id, true).catch(() => {});
     if (!id || !RUNNING_MODES.includes(sessionAutoMode(site, id, agent))) return;
     const session = trackSession(site, id, { path: event.transcript_path, agent, past: false });
     if (settled(session) || stillHeld(session)) return;
