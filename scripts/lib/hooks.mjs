@@ -57,7 +57,7 @@ import { sessionPath } from './sessions.mjs';
 import { pruneSidecars, writeSidecar } from './sidecar.mjs';
 import { pruneSnapshots, takeSnapshot } from './snapshots.mjs';
 import { sweepPrepared } from './prepared.mjs';
-import { repositoryFacts, rulesAtSessionStart, rulesFetchDue, rulesForPrompt, rulesOn } from './rules.mjs';
+import { repositoryFacts, rulesFetchDue, rulesOn, siteRuleCount } from './rules.mjs';
 import { rulesCheckDue, rulesNotice, teamRuleUses } from './team-rules.mjs';
 import { shareCheckDue, takeNotices } from './share.mjs';
 import { keepUnsaid, pruneUnsaid, showsMessages, takeUnsaid, unsaidContext } from './unsaid.mjs';
@@ -196,8 +196,11 @@ async function dispatch(agent, name, { snapshot = agent !== 'codex', event = nul
         if (name === 'session-start') {
             // Previews nobody sent go even when keepplain itself is not run again (lib/prepared.mjs).
             sweepPrepared();
-            sessionStart(context);
-        } else if (name === 'prompt') prompt(context);
+            sessionStart({ ...context, memory: await memoryAtStart(context) });
+        } else if (name === 'prompt') {
+            // A message that decides on a proposed record of the memory is answered here and goes no further.
+            if (!(await memoryDecision(context))) await prompt(context);
+        }
         else if (name === 'stop') stop(context);
         else if (name === 'stop-failure') stopFailure(context);
         else if (name === 'tool' && agent === 'cursor') cursorTool(context);
@@ -232,7 +235,7 @@ function rememberStart(event, agent) {
     pruneSidecars();
 }
 
-function sessionStart({ event, agent, site, id, agentArgs }, emit = true) {
+function sessionStart({ event, agent, site, id, agentArgs, memory = null }, emit = true) {
     rememberStart(event, agent);
     if (agent === 'cursor') {
         noteCursorEvent('start', event);
@@ -241,19 +244,28 @@ function sessionStart({ event, agent, site, id, agentArgs }, emit = true) {
     if (agent === 'antigravity') pruneAntigravityNotes();
     // The other agents' sessions as this program keeps them (lib/readers): the ones not written for a month go.
     pruneReaders();
-    const rules = rulesAtStart({ event, agent, site, agentArgs });
-    // One systemMessage for everything the start has to say: the agents take one JSON object from a hook.
-    const messages = [teamRulesAtStart({ event, agent, site, agentArgs }), rules?.line, ...shareAtStart({ event, site, agentArgs })].filter(Boolean);
+    // Since M2 the rules reach a session only through the memory store, and only once the person accepts them (the
+    // owner's decision: not fed anywhere until accepted). The fetch is still triggered in the background so a memory
+    // agent's site rules are ingested as candidates; where there is no store (Node, Cursor, Pi), nothing is fed.
+    rulesAtStart({ event, site, agentArgs });
+    // One systemMessage for everything the start has to say: the agents take one JSON object from a hook. Where the
+    // memory store serves (a memory agent under Bun), memory.line says how many site rules wait to be accepted; where it
+    // does not (Node, Cursor, Pi), one pointer line says how many there are and to install the program — a count, never
+    // the rule text, so nothing is fed before acceptance.
+    const rulesLine = memory != null ? memory?.line : rulesPointer({ event, site });
+    const messages = [teamRulesAtStart({ event, agent, site, agentArgs }), rulesLine, ...shareAtStart({ event, site, agentArgs })].filter(Boolean);
     const out = {};
     // Where a systemMessage is not shown (lib/unsaid.mjs), the lines wait for the model to say them at the next prompt.
     // A reader's agent is asked for no file here: of none of them is it known that it shows a hook's message.
     if (messages.length && !reads(agent) && showsMessages(agent, event, sessionFile(event, agent, id))) out.systemMessage = messages.join('\n');
     else keepUnsaid(agent, id, messages);
     pruneUnsaid();
-    // The rules go to the agent: Claude Code, Codex and Pi take additionalContext, Cursor its additional_context.
-    if (rules?.context) {
-        if (agent === 'cursor') out.additional_context = rules.context;
-        else out.hookSpecificOutput = { hookEventName: 'SessionStart', additionalContext: rules.context };
+    // The records in force of this project (memoryAtStart) go to the agent: Claude Code, Codex and Pi take
+    // additionalContext, Cursor its additional_context. Only a memory agent with a store gets any; the rest get nothing.
+    const given = [memory?.context].filter(Boolean).join('\n\n');
+    if (given) {
+        if (agent === 'cursor') out.additional_context = given;
+        else out.hookSpecificOutput = { hookEventName: 'SessionStart', additionalContext: given };
     }
     // Neither can tell the library's attach tool which conversation it is in: the start says it.
     if ((agent === 'cursor' || agent === 'antigravity') && id && SESSION_ID.test(id)) {
@@ -276,6 +288,40 @@ function sessionStart({ event, agent, site, id, agentArgs }, emit = true) {
 }
 
 /**
+ * The memory (scripts/local, docs/memory-plan.md on the site, stage M0) is the installed program's: it needs Bun's
+ * SQLite, and the plugin run by Node has none of it. Whatever goes wrong there, the session starts and the prompt
+ * goes on as they would without it.
+ *
+ * At a session's start: the confirmed records of this project for the agent's context, or null.
+ */
+async function memoryAtStart({ event, agent, id }) {
+    if (!globalThis.Bun) return null;
+    try {
+        const { localOn } = await import('../local/cli.mjs');
+
+        // With the local index on, the agent's KeepPlain server is this program's, which has the memory's tools.
+        return await (await import('../local/memory-hooks.mjs')).memoryAtStart({ agent, session: id, cwd: event.cwd, tools: localOn() });
+    } catch {
+        return null;
+    }
+}
+
+/** A prompt that is the person's `keep`, `keep N` or `drop N`: answered to them, stopped, true. False for any other. */
+async function memoryDecision({ event, agent, id }) {
+    if (!globalThis.Bun || typeof event.prompt !== 'string') return false;
+    try {
+        const { blockOutput, memoryCommand } = await import('../local/memory-hooks.mjs');
+        const answer = await memoryCommand({ agent, session: id, prompt: event.prompt, cwd: event.cwd });
+        if (!answer) return false;
+        console.log(JSON.stringify(blockOutput(agent, answer.message)));
+
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+/**
  * A team's rules in this repository (team rules review, stage 33): one line when the team merged a proposal since the
  * block here was written, from what the last check found; and a new check in the background when it is due. Only for
  * repositories with a team's block, and only with this site's sign-in. No network here.
@@ -291,17 +337,29 @@ function teamRulesAtStart({ event, agent, site, agentArgs }) {
 }
 
 /**
- * Rules in every session (KeepPlain personal rules, stage 37): the person's own and their team's for this
- * repository's stacks, from the last fetch, for the agent's context; and a new fetch in the background when it is due.
- * No network here. Only with this site's sign-in, and not when rules are turned off on this computer.
+ * The background fetch of this repository's rules when it is due (KeepPlain personal rules, stage 37; M2). Since M2 the
+ * fetch no longer feeds the session: `rules-fetch` writes the site's rules into the memory store as candidates, and a
+ * session gets them only once the person accepts them, through the memory (memoryAtStart / memoryAtPrompt). So nothing
+ * is returned for the context here. The owner's decision (M2): rules are not fed anywhere until accepted; where there is
+ * no memory store (the plugin under Node, Cursor, Pi) the site's rules are simply not fed. No network here; only with
+ * this site's sign-in, and not when rules are turned off on this computer.
  */
-function rulesAtStart({ event, agent, site, agentArgs }) {
-    if (!event.cwd || !signedIn(site) || !rulesOn(site)) return null;
+function rulesAtStart({ event, site, agentArgs }) {
+    if (!event.cwd || !signedIn(site) || !rulesOn(site)) return;
     const root = projectRoot(event.cwd);
     if (rulesFetchDue(site, root, repositoryFacts(root))) inBackground(['rules-fetch', `--cwd=${root}`, ...agentArgs]);
+}
 
-    // Cursor's prompt hook cannot add context: it gets every rule at the start.
-    return rulesAtSessionStart(site, root, commandIn(agent, 'rules'), undefined, { whole: agent === 'cursor' });
+/**
+ * The one line an agent without a memory store is shown instead of silence (owner's decision, M2): it cannot feed the
+ * site's rules until the person installs the program and accepts them, so it points there. Only a count, never the rule
+ * text, so "not fed until accepted" holds. Null when there are no site rules, or signed out, or rules are off.
+ */
+function rulesPointer({ event, site }) {
+    if (!event.cwd || !signedIn(site) || !rulesOn(site)) return null;
+    const n = siteRuleCount(site, projectRoot(event.cwd));
+
+    return n ? `KeepPlain: you have ${n} rule${n === 1 ? '' : 's'} from the site. Install the KeepPlain program and accept ${n === 1 ? 'it' : 'them'} to use ${n === 1 ? 'it' : 'them'}.` : null;
 }
 
 /**
@@ -319,16 +377,6 @@ function shareAtStart({ event, site, agentArgs }) {
 }
 
 /**
- * First the task, then the rules for it (KeepPlain personal rules, stage 41): the stack rules of this repository the
- * prompt is about, each once a session. From what the last fetch kept: no network, and the prompt is not kept.
- */
-function rulesAtPrompt({ event, site, id }) {
-    if (!id || !event.cwd || typeof event.prompt !== 'string' || !signedIn(site) || !rulesOn(site)) return null;
-
-    return rulesForPrompt(site, projectRoot(event.cwd), id, event.prompt);
-}
-
-/**
  * A question of where code came from (lib/provenance.mjs): one line pointing the agent at the person's memory, which
  * holds the conversation behind a change. Only with this site's sign-in, in a folder; matched here, the prompt is not kept.
  */
@@ -340,14 +388,32 @@ function provenanceAtPrompt({ event, agent, site }) {
 
 const signedIn = (site) => process.env.KEEPPLAIN_TOKEN || process.env.CLAUDE_PLUGIN_OPTION_TOKEN || savedToken(site);
 
+/** The agents whose rules move to the memory store (plan, stage M2): the memory tools and `keep N` work for these. */
+const memoryAgent = (agent) => agent === 'claude-code' || agent === 'codex';
+
+/**
+ * The memory's records this prompt is about (scripts/local/memory-hooks.mjs, memoryAtPrompt), for a memory agent: where
+ * the site's rules, once accepted, are given, through the same matcher the fetched rules went through. Null otherwise.
+ */
+async function memoryAtPrompt({ event, agent, id }) {
+    if (!globalThis.Bun || !memoryAgent(agent)) return null;
+    try {
+        return await (await import('../local/memory-hooks.mjs')).memoryAtPrompt({ agent, session: id, cwd: event.cwd, prompt: event.prompt });
+    } catch {
+        return null;
+    }
+}
+
 /**
  * A prompt: the git snapshot is taken already. Cursor's hook notes it (the times of the turns and which conversation the
  * workspace is in, lib/cursor.mjs) and answers, since Cursor waits for that. Its first prompt of a conversation does
  * what the start would, for the versions whose sessionStart does not run.
  */
-function prompt({ event, agent, site, id, agentArgs }) {
+async function prompt({ event, agent, site, id, agentArgs }) {
     if (agent !== 'cursor') {
-        const rules = rulesAtPrompt({ event, site, id });
+        // Since M2 a prompt's rules come only from the memory store (triggered records, matched here), for a memory agent
+        // where the store serves. The other agents, and Node where there is no store, get none (the owner's decision).
+        const rules = memoryAgent(agent) && globalThis.Bun ? await memoryAtPrompt({ event, agent, id }) : null;
         // What an earlier hook could not show the person (lib/unsaid.mjs): the model says it. Pi keeps the rules in the
         // system prompt of every run, so its lines come apart, for this run only, with the line on where code came from.
         const unsaid = unsaidContext(takeUnsaid(agent, id));

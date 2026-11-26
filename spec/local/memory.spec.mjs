@@ -137,7 +137,7 @@ test('the MCP server: initialize, the tools, a call, an unknown tool', async () 
     await done;
     const byId = Object.fromEntries(replies.map((r) => [r.id, r]));
     assert.equal(byId[1].result.serverInfo.name, 'keepplain');
-    assert.deepEqual(byId[2].result.tools.map((t) => t.name), ['search_my_work', 'get_task_context', 'get_session_excerpt', 'attach_session_to_task']);
+    assert.deepEqual(byId[2].result.tools.map((t) => t.name), ['search_my_work', 'get_task_context', 'get_session_excerpt', 'attach_session_to_task', 'remember', 'revise_memory', 'mark_turn', 'get_memory']);
     assert.equal(byId[3].result.isError, false);
     assert.equal(JSON.parse(byId[3].result.content[0].text).tasks[0].matched_sessions[0].session_id, 'queue1');
     assert.equal(byId[4].error.code, -32602, 'no library without the site');

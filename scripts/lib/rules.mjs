@@ -102,6 +102,18 @@ export function rulesEntry(site, root, dir = home()) {
 }
 
 /**
+ * How many rules the site has for this repository, from the last fetch (stage M2): for the one pointer line an agent
+ * without a memory store is shown, since it cannot feed the rules themselves until the person installs the program and
+ * accepts them. The records field is the M2 one; rules is its count, kept for an entry fetched before records existed.
+ */
+export function siteRuleCount(site, root, dir = home()) {
+    const entry = rulesEntry(site, root, dir);
+    if (!entry) return 0;
+
+    return Array.isArray(entry.records) ? entry.records.length : (Number(entry.rules) || 0);
+}
+
+/**
  * Whether to fetch again: never fetched, over FETCH_EVERY_MS ago, or the repository's stacks or owner changed. A
  * repository without a stack the plugin knows is asked too: rules for every session (Everywhere) need none.
  */
@@ -208,6 +220,12 @@ export async function fetchRules(site, root, get, dir = home(), now = Date.now()
             full: typeof found.full_text === 'string' ? found.full_text : typeof found.text === 'string' ? found.text : '',
             matched: Array.isArray(found.matched)
                 ? found.matched.map(({ id, label, from, line, keywords }) => ({ id, label, from, line, keywords: Array.isArray(keywords) ? keywords : [] })).filter((r) => r.id && r.line)
+                : null,
+            // Every rule with a stable id and a content version (stage M2): the plugin writes these to the memory as
+            // candidates (scripts/local, ingestSiteRules). id survives an edit so an edit is a replacement; version is a
+            // content hash so a re-fetch of the same rule makes no second candidate.
+            records: Array.isArray(found.records)
+                ? found.records.map(({ id, version, scope, stack, label, from, line, keywords }) => ({ id: String(id ?? ''), version: String(version ?? ''), scope: scope === 'everywhere' ? 'everywhere' : 'stack', stack: stack ?? null, label: label ?? null, from: from ?? null, line: String(line ?? ''), keywords: Array.isArray(keywords) ? keywords : [] })).filter((r) => r.id && r.version && r.line)
                 : null,
             rules: Number(found.rules) || 0,
             sections: Array.isArray(found.sections) ? found.sections.map(({ scope, stack, label, rules, in_repository }) => ({ scope, stack, label, rules, in_repository })) : [],

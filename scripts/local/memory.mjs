@@ -12,7 +12,13 @@
  * A word no passage holds is looked for as the beginning of one ("matcher" in matcherBuilder): the site's trigram
  * search inside identifiers, which the index replaces with identifiers' parts.
  */
+import { projectOf, repositoryRoot } from '../lib/git.mjs';
+import { detectStacks } from '../lib/stacks.mjs';
+import { requestOf } from './changes.mjs';
 import { passageText, sessionOfPassage } from './index.mjs';
+import { markAt, observe, verdict } from './memory-marks.mjs';
+import { knowledge as activeKnowledge } from './memory-records.mjs';
+import { projectKeys } from './memory-store.mjs';
 import { readable, WITHHELD } from './safety.mjs';
 import { unpackTurns } from './store.mjs';
 import { ftsQuery, queryWords, stem } from './words.mjs';
@@ -32,7 +38,7 @@ function catalog(db) {
     const version = db.query('pragma data_version').get().data_version;
     const kept = catalogs.get(db);
     if (kept && kept.version === version) return kept.value;
-    const sessions = db.query('select rowid, id, agent, project, title, first_prompt, task, coalesce(ended_at, started_at, source_mtime) as at from sessions').all();
+    const sessions = db.query('select rowid, id, agent, cwd, project, title, first_prompt, task, coalesce(ended_at, started_at, source_mtime) as at from sessions').all();
     const byRowid = new Map(sessions.map((s) => [s.rowid, s]));
     const byId = new Map(sessions.map((s) => [s.id, s]));
     const tasks = new Map(db.query('select id, project, title, updated_at from tasks').all().map((t) => [t.id, t]));
@@ -57,7 +63,7 @@ function turnsOf(db, id) {
  * search_my_work: {status, tasks, words_matched, choice_required, next_cursor, scope, personal_history_enabled}. Args as
  * the site's: query, project_key, task_id, scope (project|all), paths, commit, agent_sessions, subject, cursor, limit.
  */
-export function search(db, args = {}) {
+export function search(db, args = {}, { memory = null, cwd = null } = {}) {
     const { byRowid, byId, tasks } = catalog(db);
     const key = args.project_key ?? null;
     const byCommit = Boolean(args.commit || args.agent_sessions?.length);
@@ -145,35 +151,98 @@ export function search(db, args = {}) {
     // passages, and a hundred times cheaper (L2: 16 against 16 first of 25, 18 ms against 50 ms a query).
     if (words.length > 1) candidates.sort((a, b) => sure(b.task) - sure(a.task) || b.score - a.score || (together.get(b.task) ?? 0) - (together.get(a.task) ?? 0) || activity(b.task) - activity(a.task));
 
+    // The verdict a session's observations draw on the turn an excerpt sits in (memory-marks.mjs): rejected or superseded
+    // lowers the excerpt in the ranking and comes with it, never hidden. Worked out only for the sessions shown, and only
+    // against their own folder; on a corpus with no observations nothing changes, so the search eval is untouched.
+    // The verdict over the turns an excerpt spans: a passage covers several turns, and the rejected part may be any of
+    // them, so the strongest verdict of the responses it touches is the excerpt's (rejected over superseded over a note).
+    // Git and disk observations are checked against the agent's current checkout (applicability is per working tree,
+    // plan, section 3), and only for a session of the same project — a commit or a file of another repository says
+    // nothing about this one, and running git per session elsewhere made search seconds slow. Agent marks are read for
+    // every shown session (one indexed query). The repository is read once and cached by HEAD (memory-marks.mjs).
+    const callerKey = cwd ? projectOf(cwd)?.key ?? null : null;
+    const seen = new Map();
+    const marksOf = (s) => {
+        if (!seen.has(s.id)) seen.set(s.id, observe(turnsOf(db, s.id), { db: memory, session: s.id, cwd: callerKey && s.project === callerKey ? cwd : null }).marks);
+
+        return seen.get(s.id);
+    };
+    const coveredTurns = (passageIdValue) => {
+        const row = db.query('select offsets from passages where id = ?').get(passageIdValue);
+
+        return [...new Set(JSON.parse(row?.offsets ?? '[]').map((o) => o[1]))];
+    };
+    const verdictOf = (s, cursors) => {
+        const marks = marksOf(s);
+        let out = {};
+        for (const c of cursors) {
+            if (c === null || c === undefined) continue;
+            const v = verdict(markAt(marks, c) ?? {});
+            if (v.rejected) return v;
+            if (v.superseded && !out.superseded) out = v;
+            else if (v.note && !out.superseded && !out.note) out = v;
+        }
+
+        return out;
+    };
+    const demoted = (v) => (v.rejected ? 2 : v.superseded ? 1 : 0);
+
     const page = candidates.slice(offset, offset + limit + 1);
     const more = page.length > limit;
     const cards = page.slice(0, limit).map(({ task: taskId }) => {
         const task = tasks.get(taskId);
         const sessions = [...byId.values()].filter((s) => s.task === taskId && eligible(s));
         const matched = sessions
-            .map((s) => ({ s, sure: changes?.[s.id] ? (changes[s.id].own ? 2 : 1) : 0, title: inTitle.has(s.id) ? 1 : 0, weight: (perSession.get(s.id) ?? []).reduce((a, b) => a + b, 0), best: bestPassage.get(s.id)?.n ?? 0 }))
+            .map((s) => {
+                const excerpt = bestPassage.has(s.id) ? locate(db, s.id, bestPassage.get(s.id).id, words) : null;
+                const cursors = bestPassage.has(s.id) ? coveredTurns(bestPassage.get(s.id).id) : changes?.[s.id]?.cursor != null ? [changes[s.id].cursor] : [];
+                return { s, excerpt, found: verdictOf(s, cursors), sure: changes?.[s.id] ? (changes[s.id].own ? 2 : 1) : 0, title: inTitle.has(s.id) ? 1 : 0, weight: (perSession.get(s.id) ?? []).reduce((a, b) => a + b, 0), best: bestPassage.get(s.id)?.n ?? 0 };
+            })
             .filter((m) => m.weight > 0 || m.sure > 0 || changes?.[m.s.id])
-            .sort((a, b) => b.sure - a.sure || b.title - a.title || b.weight - a.weight || b.best - a.best || b.s.at - a.s.at)
+            .sort((a, b) => demoted(a.found) - demoted(b.found) || b.sure - a.sure || b.title - a.title || b.weight - a.weight || b.best - a.best || b.s.at - a.s.at)
             .slice(0, 3);
         const last = sessions.sort((a, b) => b.at - a.at)[0];
 
         return {
             id: taskId, title: readable(task?.title ?? 'Task'), project_id: task?.project ?? null, project: null, space: { type: 'personal' }, status: 'open',
             updated_at: task ? new Date(task.updated_at).toISOString() : null, agent: last?.agent ?? null, url: null,
-            ...(matched.length ? { matched_sessions: matched.map(({ s }) => ({
+            ...(matched.length ? { matched_sessions: matched.map(({ s, excerpt, found }) => ({
                 session_id: s.id, title: readable(s.title || firstLine(s.first_prompt)),
                 in: inTitle.has(s.id) ? 'title' : (perSession.get(s.id) ?? []).some(Boolean) ? 'text' : 'change',
-                ...(bestPassage.has(s.id) ? { excerpt: locate(db, s.id, bestPassage.get(s.id).id, words) } : {}),
+                ...(excerpt ? { excerpt } : {}),
                 ...(changes?.[s.id] ? { change: changes[s.id] } : {}),
+                ...found,
             })) } : {}),
         };
     });
 
+    // The knowledge section: the records in force of the caller's project, its stacks and everywhere, before the tasks
+    // (plan, section 6). Only active records applicable in this working tree, without the check flag; never a candidate.
+    const know = knowledgeSection(memory, cwd);
+
     return {
-        status: cards.length ? 'found' : inProject ? 'not_found_in_project' : 'not_found', tasks: cards,
+        status: cards.length ? 'found' : inProject ? 'not_found_in_project' : 'not_found',
+        ...(know.length ? { knowledge: know } : {}),
+        tasks: cards,
         ...(words.length ? { words_matched: partial ? 'all_but_one' : 'all' } : String(args.query ?? '').trim() ? { words_matched: 'none' } : {}),
         choice_required: cards.length > 1 || more, next_cursor: more ? String(offset + limit) : null, scope: inProject ? 'project' : 'all', personal_history_enabled: true,
     };
+}
+
+/** The records in force the caller's checkout would be given, for the knowledge section of search_my_work. */
+function knowledgeSection(memory, cwd) {
+    if (!memory || !cwd) return [];
+    const project = projectOf(cwd);
+    if (!project?.key) return [];
+    try {
+        const keys = projectKeys(memory, project, { note: false });
+        // Applicability is per working tree: the records this checkout's disk would be given (plan, section 3, M3).
+        const records = activeKnowledge(memory, keys, detectStacks(cwd), repositoryRoot(cwd));
+
+        return records.map((m) => ({ id: m.id, kind: m.kind, scope: m.scope, ...(m.stack ? { stack: m.stack } : {}), text: readable(m.text), ...(m.reason ? { reason: readable(m.reason) } : {}) }));
+    } catch {
+        return [];
+    }
 }
 
 /**
@@ -257,13 +326,65 @@ function locate(db, sessionId, passageIdValue, words) {
 
 const firstLine = (text) => String(text ?? '').split('\n').map((l) => l.trim()).find(Boolean)?.slice(0, 120) ?? '';
 
-/** get_task_context: the task's sessions, newest first, each with its first turn and where it stopped. */
-export function context(db, taskId, { budget = 12000, cursor = 0 } = {}) {
+/**
+ * A task's work-memory card, built without a model from what the index already holds (plan, section 2): the person's
+ * goal and last requests, what is verified (files and commits changed, the last session's failed commands, the memory
+ * records of this task), and where the agent says it stopped (the end of its last response — a claim, not a fact). Each
+ * line is marked by where it comes from. $sessions are the task's sessions, newest first. Null when there is nothing.
+ */
+export function workCard(db, sessions, { memory = null } = {}) {
+    if (!sessions.length) return null;
+    const oldToNew = [...sessions].sort((a, b) => a.at - b.at || (a.id < b.id ? -1 : 1));
+    const ids = sessions.map((s) => s.id);
+    const marks = ids.map(() => '?').join(',');
+    // The person's requests across the task, in order: the goal is the first, then the last three.
+    const requests = [];
+    for (const s of oldToNew) for (const t of turnsOf(db, s.id)) if (t.role === 'user' && !t.change) {
+        const asked = requestOf(String(t.text ?? ''));
+        if (asked !== null) requests.push(readable(asked).replace(/\s+/g, ' ').trim().slice(0, 240));
+    }
+    const asked = [];
+    if (requests.length) asked.push({ what: 'goal', text: requests[0] });
+    for (const r of requests.slice(-3)) if (r !== requests[0]) asked.push({ what: 'request', text: r });
+    // Verified: the files and commits the task changed, the last session's failed commands, its records.
+    const files = db.query(`select value, max(cursor) as c from changes where kind = 'file' and session in (${marks}) group by value order by c desc`).all(...ids);
+    const commits = db.query(`select value from changes where kind = 'commit' and own = 1 and session in (${marks}) group by value`).all(...ids).map((r) => r.value.slice(0, 10));
+    const lastId = sessions[0].id;
+    const lastTurns = turnsOf(db, lastId);
+    const failed = [];
+    lastTurns.forEach((t, i) => {
+        if (!(t.flags ?? []).includes('tool_error')) return;
+        for (let j = i; j >= 0 && j > i - 6; j--) if (lastTurns[j].call) { failed.push(readable(String(lastTurns[j].text ?? '')).replace(/\s+/g, ' ').trim().slice(0, 160)); break; }
+    });
+    const records = memory
+        ? memory.query(`select id, kind, text from memories where status = 'active' and session in (${marks}) order by confirmed_at desc, id desc`).all(...ids)
+            .map((m) => `#${m.id} (${m.kind}) ${readable(m.text)}`)
+        : [];
+    // The agent's claim: the end of its last response — where it says it stopped.
+    const lastSaid = [...lastTurns].reverse().find((t) => t.role === 'assistant' && String(t.text ?? '').trim());
+    const stopped = lastSaid ? readable(String(lastSaid.text)).replace(/\s+/g, ' ').trim().slice(-300) : null;
+
+    const card = {};
+    if (asked.length) card.person_asked = asked;
+    const verified = {};
+    if (files.length) verified.files = files.map((r) => r.value).slice(0, 10);
+    if (commits.length) verified.commits = commits.slice(0, 6);
+    if (failed.length) verified.failed_commands = [...new Set(failed)].slice(0, 5);
+    if (records.length) verified.records = records;
+    if (Object.keys(verified).length) card.verified = verified;
+    if (stopped) card.agent_claims = { stopped_at: stopped };
+    card.notice = 'Built from the sessions without a model. "person_asked" is the person\'s own requests; "verified" is what the index observed (files, commits, failed commands, confirmed records); "agent_claims" is the agent\'s own last words, a claim and not a fact — check the current checkout.';
+
+    return Object.keys(card).length > 1 ? card : null;
+}
+
+/** get_task_context: a work-memory card, then the task's sessions, newest first, each with its first turn and where it stopped. */
+export function context(db, taskId, { budget = 12000, cursor = 0, memory = null } = {}) {
     const task = db.query('select * from tasks where id = ?').get(taskId);
     if (!task) return { error: 'This work is unavailable or you do not have access.' };
     let left = Math.max(1000, Math.min(24000, budget));
     const offset = Math.max(0, Math.min(10000, cursor));
-    const all = db.query('select id, agent, title, first_prompt, coalesce(ended_at, started_at, source_mtime) as at, indexed_at from sessions where task = ? order by at desc, id desc').all(taskId);
+    const all = db.query('select id, agent, cwd, title, first_prompt, coalesce(ended_at, started_at, source_mtime) as at, indexed_at from sessions where task = ? order by at desc, id desc').all(taskId);
     const sources = all.slice(offset, offset + 6).map((s) => {
         const turns = turnsOf(db, s.id);
         const indices = turns.map((_, i) => i);
@@ -284,8 +405,11 @@ export function context(db, taskId, { budget = 12000, cursor = 0 } = {}) {
             state: 'finished_or_unknown', source_available: turns.length > 0, source_trimmed: false, excerpted: true, turn_count: turns.length, excerpts };
     });
 
-    return { task_id: task.id, title: readable(task.title ?? 'Task'), project_id: task.project, space: { type: 'personal' }, format: 'source_excerpts', sources,
-        next_steps: 'Read the last user requests and responses above; fetch additional turns when needed. Verify files and uncommitted changes in the current checkout.',
+    const card = offset === 0 ? workCard(db, all, { memory }) : null;
+
+    return { task_id: task.id, title: readable(task.title ?? 'Task'), project_id: task.project, space: { type: 'personal' }, format: 'source_excerpts',
+        ...(card ? { card } : {}), sources,
+        next_steps: 'The card is built from the sessions without a model: read it first, then the excerpts. Read the last user requests and responses; fetch additional turns when needed. Verify files and uncommitted changes in the current checkout.',
         next_cursor: all.length > offset + sources.length ? String(offset + sources.length) : null };
 }
 

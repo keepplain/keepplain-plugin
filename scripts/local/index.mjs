@@ -109,6 +109,9 @@ export async function indexAll({ home, env = process.env, now = Date.now(), sess
     const started = Date.now();
     const { db } = await openStore(dbPath(home));
     const counts = { indexed: 0, unchanged: 0, failed: 0, total: 0 };
+    // The memory (memory.db), when it is there: the indexer checks the records' source quotes against the sessions it
+    // reads (memory-records.mjs, verifyCitations). It is a file of its own; a session never read into it is left alone.
+    const memory = await openMemoryIfAny(home);
     try {
         const known = new Map(db.query('select id, source_mtime, source_size from sessions').all().map((r) => [r.id, r]));
         let listed = (sessions ?? allSessions({ env, now, days: ALL_DAYS })).slice(0, limit);
@@ -127,7 +130,7 @@ export async function indexAll({ home, env = process.env, now = Date.now(), sess
                 counts.unchanged++;
             } else {
                 try {
-                    await indexSession(db, s, { stat, titles, projects });
+                    await indexSession(db, s, { stat, titles, projects, memory });
                     counts.indexed++;
                 } catch (e) {
                     counts.failed++;
@@ -148,10 +151,22 @@ export async function indexAll({ home, env = process.env, now = Date.now(), sess
         throw e;
     } finally {
         db.close();
+        memory?.close();
         releaseLock(home);
     }
 
     return { ...counts, ms: Date.now() - started };
+}
+
+/** The memory store open for writing, when the file is there and Bun runs us; null otherwise. Citation checks need it. */
+async function openMemoryIfAny(home) {
+    if (!globalThis.Bun) return null;
+    try {
+        const { memoryPath, openMemory } = await import('./memory-store.mjs');
+        return existsSync(memoryPath(home)) ? await openMemory(memoryPath(home)) : null;
+    } catch {
+        return null;
+    }
 }
 
 /** Codex's own names for its threads, by id (~/.codex/session_index.jsonl). */
@@ -175,7 +190,7 @@ function codexTitles(env) {
 }
 
 /** Reads one session and puts it in the index in place of what was there. */
-export async function indexSession(db, s, { stat = statSync(s.path), titles = new Map(), projects = new Map() } = {}) {
+export async function indexSession(db, s, { stat = statSync(s.path), titles = new Map(), projects = new Map(), memory = null } = {}) {
     const t0 = Date.now();
     const read = await readSession(s, { earlier: (first) => earlierOf(db, s.id, first) });
     const title = read.title ?? (s.agent === 'codex' ? titles.get(s.id) ?? null : null);
@@ -217,6 +232,15 @@ export async function indexSession(db, s, { stat = statSync(s.path), titles = ne
         const change = db.query('insert into changes (session, kind, value, op, own, cursor, request_cursor, request, turn_at) values (?,?,?,?,?,?,?,?,?)');
         for (const c of changes) change.run(s.id, c.kind, c.value, c.op ?? null, c.own ? 1 : 0, c.cursor ?? null, c.request_cursor ?? null, c.request ?? null, c.turn_at ?? null);
     })();
+    // The records' source quotes from this session, now that its text is read, are checked against it (plan, section 3).
+    if (memory) {
+        try {
+            const { verifyCitations } = await import('./memory-records.mjs');
+            verifyCitations(memory, s.id, read.turns);
+        } catch {
+            // The memory is a file of its own: a citation check that fails must not fail the indexing of the session.
+        }
+    }
 }
 
 /**

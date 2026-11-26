@@ -230,6 +230,7 @@ try {
     else if (command === 'sessions') await sessions();
     else if (command === 'blame') await blame();
     else if (command === 'index') await (await import('./local/cli.mjs')).main(args.slice(args.indexOf('index') + 1), { json: JSON_OUT, Failure, site, version: VERSION });
+    else if (command === 'memory') await (await import('./local/memory-cli.mjs')).main(args.slice(args.indexOf('memory') + 1), { json: JSON_OUT, Failure, interactive: TERMINAL });
     else if (command === 'mcp') await localMcp();
     else if (command === 'limits') await (await import('./limits/cli.mjs')).main(args.slice(args.indexOf('limits') + 1), limitsHooks());
     else if (command === 'build') await build(argId);
@@ -285,6 +286,7 @@ function help() {
         ['logout', 'forget the sign-in on this computer'],
         ['nudge [on|off]', 'the suggestion to share a session that used the library'],
         ['mcp', 'the MCP server of this computer: work memory from the local index, the library from the site (stdio)'],
+        ['memory [list|confirm <number>]', 'what the agents remember of this project: the records waiting for your decision and in force; confirm asks at the keyboard'],
         ['index [status|on|off] [--rebuild]', "the local index of this computer's sessions: build it, see it, or let the agents keep it up to date"],
         ['handoff [agent] [--open]', "a brief of this session for another agent here: in the clipboard and a file, with the command to start it"],
         ['handoff on|off|<percent>', 'the offer to continue elsewhere when a limit passes the percent (90 by default)'],
@@ -1344,7 +1346,19 @@ async function teamRulesCheck() {
 async function rulesFetch() {
     if (!token || !rulesOn(site)) return;
     try {
-        await fetchRules(site, projectRoot(option('cwd') || process.cwd()), (path, headers) => signedGet(path, headers, 5000));
+        const entry = await fetchRules(site, projectRoot(option('cwd') || process.cwd()), (path, headers) => signedGet(path, headers, 5000));
+        // The site's rules go into the memory as candidates (plan, stage M2): given to no session until the person
+        // accepts them. Only the installed program, as Bun runs it, has the memory store; under Node this does nothing.
+        if (globalThis.Bun && Array.isArray(entry?.records) && entry.records.length) {
+            const { memoryPath, openMemory } = await import('./local/memory-store.mjs');
+            const { ingestSiteRules } = await import('./local/memory-records.mjs');
+            const db = await openMemory(memoryPath(credentialsHome()));
+            try {
+                ingestSiteRules(db, entry.records);
+            } finally {
+                db.close();
+            }
+        }
     } catch {
         // The next start tries again.
     }

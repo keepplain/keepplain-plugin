@@ -9,6 +9,13 @@
 /** The most a prompt adds, and how much of a match it takes. */
 export const MAX_PER_PROMPT = 6;
 export const MIN_SCORE = 2;
+/**
+ * The gate for an agent's own triggers (KeepPlain memory, stage M4): a record an agent gave is fed to a prompt only when
+ * at least this many distinct triggers of it match — a keyword stem the prompt holds, or a whole trigger path named in
+ * the prompt (or changed this session). The site's rules keep MIN_SCORE: a model wrote their keywords. An agent's are
+ * rougher, so one common word (migrate, test, config) must not feed its record; two separate signals must line up.
+ */
+export const MIN_AGENT_TRIGGERS = 2;
 
 const STEM = 5;
 
@@ -63,6 +70,47 @@ export function matchRules(prompt, rules, given = new Set(), limit = MAX_PER_PRO
         })
         .filter(({ score }) => score >= MIN_SCORE)
         .sort((a, b) => b.score - a.score)
+        .slice(0, limit)
+        .map(({ rule }) => rule);
+}
+
+/** Whether $path (a whole trigger path) is named in $prompt, or is one of the paths changed this session ($changed). */
+export function pathNamed(prompt, path, changed = new Set()) {
+    const p = String(path ?? '').toLowerCase().replace(/\\/g, '/').replace(/^(\.\/)+/, '').replace(/^\/+/, '');
+    if (!p) return false;
+    if (changed.has(p)) return true;
+    // Whole path, not split into words: "scripts/lib/hooks.mjs" matches only where the path itself is in the prompt,
+    // never because the prompt says "lib" or "hooks". Both sides are normalised to forward slashes and lower case.
+    const text = String(prompt ?? '').toLowerCase().replace(/\\/g, '/');
+
+    return text.includes(p);
+}
+
+/**
+ * The agent-authored triggered records this prompt is about (plan, stage M4): each counts how many distinct triggers of
+ * it the prompt matches — a keyword stem the prompt holds, or a whole path named in the prompt or among $paths (files
+ * changed this session) — and only those over MIN_AGENT_TRIGGERS are kept, best first, at most $limit. A rule carries
+ * {id, keywords, paths}. So one common word never feeds an agent's record: two separate triggers must line up.
+ */
+export function matchAgentTriggers(prompt, rules, { given = new Set(), paths = [], limit = MAX_PER_PROMPT, min = MIN_AGENT_TRIGGERS } = {}) {
+    const asked = terms(prompt);
+    const changed = new Set((paths ?? []).map((p) => String(p).toLowerCase().replace(/\\/g, '/').replace(/^(\.\/)+/, '').replace(/^\/+/, '')));
+    if (!asked.size && !changed.size) return [];
+
+    return (rules ?? [])
+        .filter((rule) => rule?.id && !given.has(rule.id))
+        .map((rule) => {
+            // Distinct keyword stems the prompt holds: synonyms ("migration", "migrations") share a stem and count once,
+            // so a record does not pass on a single word written two ways.
+            const stems = terms((rule.keywords ?? []).join(' '));
+            let matched = 0;
+            for (const s of stems) if (asked.has(s)) matched++;
+            for (const path of rule.paths ?? []) if (pathNamed(prompt, path, changed)) matched++;
+
+            return { rule, matched };
+        })
+        .filter(({ matched }) => matched >= min)
+        .sort((a, b) => b.matched - a.matched)
         .slice(0, limit)
         .map(({ rule }) => rule);
 }

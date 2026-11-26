@@ -39,6 +39,12 @@ const server = createServer((req, res) => {
             text: START,
             full_text: TEXT,
             matched: MATCHED,
+            // Since M2 the site also returns every rule with a stable id and a content version (SessionRules::records()).
+            records: [
+                { ...MATCHED[0], version: 'ver-r1', scope: 'team' },
+                { ...MATCHED[1], version: 'ver-r2', scope: 'personal' },
+                { id: 'r3', version: 'ver-r3', scope: 'everywhere', stack: '*', label: 'Everywhere', from: 'yours', line: 'Says it is done without running it — Run it first.', keywords: [] },
+            ],
             stacks: url.searchParams.get('stacks').split(','),
             team: { slug: 'acme', name: 'Acme', applies: true },
             sections: [
@@ -96,7 +102,7 @@ test('the stacks of a repository: frameworks first, from its root and one folder
     assert.deepEqual(detectStacks(mkdtempSync(join(tmpdir(), 'ct-empty-'))), []);
 });
 
-test('the rules reach the session at its start from the last fetch, which goes in the background', async () => {
+test('the rules are fetched in the background; since M2 the rule text is fed only through the memory store, and an agent without one is shown a pointer, never the text', async () => {
     // The first start has nothing yet: it asks in the background and says nothing.
     assert.equal(await startHook(signedIn), '');
     await waitFor(() => entry()?.hash === 'abc123abc123');
@@ -105,23 +111,22 @@ test('the rules reach the session at its start from the last fetch, which goes i
     assert.deepEqual(Object.fromEntries(asked.searchParams), { stacks: 'laravel,php', owner: 'acme' }, 'only the stacks and the GitHub owner leave the computer');
     assert.equal(requests[0].auth, `Bearer ${TOKEN}`);
 
-    // The next start hands the rules for every session to the agent and tells the person once.
+    // Since M2 the fetched rule text is no longer fed to the session here (the owner's decision: not fed anywhere until
+    // the person accepts it). `rules-fetch` writes the rules into the memory store as candidates, fed only once accepted,
+    // through the memory — Bun's SQLite, covered in full-store.spec.mjs and the live run. This hook runs under Node, which
+    // has no store, so the agent is shown one pointer line — a count, never the rule text — to install and accept them.
     const first = JSON.parse(await startHook(signedIn));
-    assert.equal(first.hookSpecificOutput.hookEventName, 'SessionStart');
-    assert.equal(first.hookSpecificOutput.additionalContext, START, "a stack's rules wait for the prompt");
-    assert.equal(first.systemMessage, 'KeepPlain added 3 rules to this session: Laravel (1 from Acme, 1 yours), Everywhere (1 yours); 2 of them come with the prompts they matter for. To see them: /keepplain:rules');
-    const second = JSON.parse(await startHook(signedIn));
-    assert.equal(second.hookSpecificOutput.additionalContext, START);
-    assert.equal(second.systemMessage, undefined, 'the same rules are not announced again');
-    assert.equal(requests.length, 1, 'fetched a moment ago: no new ask');
-
-    // Codex takes the same JSON; Cursor, whose prompt hook cannot add context, every rule at the start.
+    assert.match(first.systemMessage, /you have 3 rules from the site\. Install the KeepPlain program and accept them/);
+    assert.equal(first.hookSpecificOutput?.additionalContext, undefined, 'no rule text is fed');
+    assert.ok(!JSON.stringify(first).includes('horizon') && !JSON.stringify(first).includes('Says it is done'), 'the pointer carries no rule text');
+    // Codex the same pointer; Cursor gets no rule text either.
     const codex = JSON.parse(await startHook(signedIn, coders(['hook', 'codex', 'session-start'])));
-    assert.equal(codex.hookSpecificOutput.additionalContext, START);
+    assert.match(codex.systemMessage, /you have 3 rules from the site/);
+    assert.ok(!JSON.stringify(codex).includes('horizon'));
     const cursor = JSON.parse(await startHook(signedIn, coders(['hook', 'cursor', 'session-start'])));
-    assert.ok(cursor.additional_context.startsWith(TEXT));
-    assert.match(cursor.additional_context, /client=cursor_plugin session_id=0b5e2c1a-7d4f-4e2b-9a3c-6f1d8e2b4a70/);
-    assert.equal(cursor.systemMessage, undefined);
+    assert.ok(!cursor.additional_context.includes('horizon') && !cursor.additional_context.includes('Runs artisan'), 'Cursor gets no rule text');
+    assert.match(cursor.additional_context, /client=cursor_plugin session_id=0b5e2c1a-7d4f-4e2b-9a3c-6f1d8e2b4a70/, 'the attach line still goes');
+    assert.equal(requests.length, 1, 'fetched a moment ago: no new ask');
 });
 
 const promptHook = (prompt, extra = {}, sessionId = '0b5e2c1a-7d4f-4e2b-9a3c-6f1d8e2b4a70', [program, args] = hookCommand('prompt')) => new Promise((resolve, reject) => {
@@ -129,29 +134,22 @@ const promptHook = (prompt, extra = {}, sessionId = '0b5e2c1a-7d4f-4e2b-9a3c-6f1
     child.stdin.end(JSON.stringify({ session_id: sessionId, cwd: join(repo, 'app'), hook_event_name: 'UserPromptSubmit', prompt }));
 });
 
-test("first the task, then its rules: a stack's rules come with the prompt they matter for, once a session", async () => {
+test('since M2 a prompt gets its rules only through the memory store, so under Node a matching prompt adds nothing', async () => {
     await startHook(signedIn);
     await waitFor(() => entry()?.hash === 'abc123abc123');
     const before = requests.length;
 
-    // A prompt no rule is about adds nothing.
+    // A prompt that once added the stack's rule now adds nothing: a prompt's rules come from the memory store (the
+    // triggered records a person accepted, matched the same way — covered under Bun in full-store.spec.mjs and the live
+    // run), and this Node hook has no store. The matching of a triggered record to a prompt is unit-tested below.
     assert.equal(await promptHook('Поправь отступы у кнопки в шапке', signedIn), '');
-    // In Russian, about queues after a deploy: the team's rule, matched on this computer.
-    const said = JSON.parse(await promptHook('Почини воркеры очередей, после деплоя они опять остановились', signedIn));
-    assert.equal(said.hookSpecificOutput.hookEventName, 'UserPromptSubmit');
-    assert.match(said.hookSpecificOutput.additionalContext, /^## KeepPlain rules for this task\n/);
-    assert.ok(said.hookSpecificOutput.additionalContext.includes('- Workers stop after a deploy — Call horizon:terminate. (Laravel, Acme team)'));
-    assert.ok(!said.hookSpecificOutput.additionalContext.includes('artisan'));
-    // Said once a session; another rule when the task moves on; another session gets it again.
-    assert.equal(await promptHook('The queue workers stopped after the deploy again', signedIn), '');
-    assert.match(await promptHook('Now add a migration and run artisan migrate', signedIn), /Runs artisan on the host/);
-    assert.match(await promptHook('Почини воркеры очередей', signedIn, '1c6f3d2b-8e5a-4f3c-ab4d-7a2e9f3c5b81'), /Workers stop after a deploy/);
-    // Codex takes the same.
-    assert.match(await promptHook('Workers of the queue die after each deploy', signedIn, '2d7a4e3c-9f6b-4a4d-bc5e-8b3fa04d6c92', coders(['hook', 'codex', 'prompt'])), /Workers stop after a deploy/);
+    assert.equal(await promptHook('Почини воркеры очередей, после деплоя они опять остановились', signedIn), '');
+    assert.equal(await promptHook('Now add a migration and run artisan migrate', signedIn), '');
+    // Codex the same.
+    assert.equal(await promptHook('Workers of the queue die after each deploy', signedIn, '2d7a4e3c-9f6b-4a4d-bc5e-8b3fa04d6c92', coders(['hook', 'codex', 'prompt'])), '');
 
     assert.equal(requests.length, before, 'the prompt never leaves the computer');
-    assert.ok(!readFileSync(join(home, 'ct', 'rules-given.json'), 'utf8').includes('воркеры'), 'and is not kept: only the ids given');
-    // Off, or signed out: nothing.
+    // Off, or signed out: nothing either.
     assert.equal(await promptHook('Почини воркеры очередей', { ...signedIn, KEEPPLAIN_RULES: '0' }, '3e8b5f4d-0a7c-4b5e-8d6f-9c4a1b5e7da3'), '');
     assert.equal(await promptHook('Почини воркеры очередей', {}, '3e8b5f4d-0a7c-4b5e-8d6f-9c4a1b5e7da3'), '');
 });
