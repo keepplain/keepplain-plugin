@@ -229,7 +229,8 @@ try {
     else if (command === 'update') await (await import('./lib/update.mjs')).update(argId, { check: args.includes('--check') });
     else if (command === 'sessions') await sessions();
     else if (command === 'blame') await blame();
-    else if (command === 'index') await (await import('./local/cli.mjs')).main(args.slice(args.indexOf('index') + 1), { json: JSON_OUT, Failure });
+    else if (command === 'index') await (await import('./local/cli.mjs')).main(args.slice(args.indexOf('index') + 1), { json: JSON_OUT, Failure, site, version: VERSION });
+    else if (command === 'mcp') await localMcp();
     else if (command === 'limits') await (await import('./limits/cli.mjs')).main(args.slice(args.indexOf('limits') + 1), limitsHooks());
     else if (command === 'build') await build(argId);
     else if (command === 'use') await use(argId);
@@ -283,6 +284,7 @@ function help() {
         ['whoami', 'the account this computer is signed in to'],
         ['logout', 'forget the sign-in on this computer'],
         ['nudge [on|off]', 'the suggestion to share a session that used the library'],
+        ['mcp', 'the MCP server of this computer: work memory from the local index, the library from the site (stdio)'],
         ['index [status|on|off] [--rebuild]', "the local index of this computer's sessions: build it, see it, or let the agents keep it up to date"],
         ['handoff [agent] [--open]', "a brief of this session for another agent here: in the clipboard and a file, with the command to start it"],
         ['handoff on|off|<percent>', 'the offer to continue elsewhere when a limit passes the percent (90 by default)'],
@@ -1045,6 +1047,17 @@ async function sessions() {
  * `blame <file>`: each line's commit and the session behind it (lib/blame.mjs). The commits go to the site when this
  * computer is signed in, the code never; a trailer naming a session the site does not hold is looked for here.
  */
+/** blame's lookup on the local index, when it is on and this is the program as Bun runs it; null otherwise. */
+async function localAsk() {
+    if (!globalThis.Bun || !(await import('./local/cli.mjs')).localOn()) return null;
+    const { dbPath, openStore } = await import('./local/store.mjs');
+    const opened = await openStore(dbPath(credentialsHome()), { readonly: true });
+    if (!opened) return null;
+    const { blameAnswer } = await import('./local/memory.mjs');
+
+    return async (body) => blameAnswer(opened.db, body);
+}
+
 async function blame() {
     const rest = args.slice(args.indexOf('blame') + 1);
     let file = null;
@@ -1059,7 +1072,8 @@ async function blame() {
     const result = await collectBlame({
         file, lines, ignoreWhitespace, rev: option('rev') ?? null,
         projectKey: (root) => projectOf(root)?.key ?? null,
-        ask: token ? (body) => api('POST', '/api/v1/blame', json(body), true, 30_000) : null,
+        // With the local index on, the sessions behind each commit are this computer's (scripts/local/memory.mjs).
+        ask: (await localAsk()) ?? (token ? (body) => api('POST', '/api/v1/blame', json(body), true, 30_000) : null),
         local: async (id) => {
             const agent = agentOfSession(id, env);
             const path = agent ? sessionPath(agent, id, env) : null;
@@ -2371,6 +2385,13 @@ async function mcpCall(tool) {
 
     if (MEMORY_TOOLS.includes(tool)) params = memoryArguments(tool, params, localWorkContext(tool === 'search_my_work' && params.scope !== 'all'));
 
+    // With the local index on, work memory is this computer's (scripts/local): nothing goes to the site.
+    if (MEMORY_TOOLS.includes(tool) && globalThis.Bun && (await import('./local/cli.mjs')).localOn()) {
+        const answer = await (await import('./local/mcp.mjs')).callMemory(credentialsHome(), tool, params);
+        if (answer.isError) throw new Failure(answer.content[0].text);
+        return console.log(answer.content[0].text);
+    }
+
     // The client is named the way the agent names itself, so the site knows whose sessions to weigh (LibraryTool::askingAgent).
     const client = { name: AGENT.id === 'pi' ? 'pi-coding-agent' : AGENT.client, version: VERSION };
     let response;
@@ -2401,6 +2422,20 @@ async function mcpCall(tool) {
     const text = (answer.result?.content ?? []).filter((c) => c?.type === 'text' && typeof c.text === 'string').map((c) => c.text).join('\n');
     if (answer.result?.isError) throw new Failure(text || 'The library reported an error.');
     console.log(text || 'The library answered with nothing.');
+}
+
+/**
+ * `keepplain mcp`: the MCP server an agent starts on this computer (scripts/local/mcp.mjs). Work memory from the local
+ * index; the library's tools from the site, signed in when this computer is. It needs the index, so the program as Bun
+ * runs it.
+ */
+async function localMcp() {
+    const { available } = await import('./local/store.mjs');
+    const ready = await available();
+    if (!ready.ok) throw new Failure(ready.why);
+    const { serve, siteLibrary } = await import('./local/mcp.mjs');
+    const client = { name: AGENT.id === 'pi' ? 'pi-coding-agent' : AGENT.client, version: VERSION };
+    await serve({ home: credentialsHome(), version: VERSION, library: siteLibrary({ site, token, request, client }) });
 }
 
 /** The Stop hook's suggestion to share a session that used the library (lib/nudge.mjs): on by default. */

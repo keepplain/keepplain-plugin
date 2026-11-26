@@ -81,7 +81,7 @@ export function antigravityCommand(program, args, windows = process.platform ===
  * @param {{program: string[], version: string, site: string, mcp?: {claude?: boolean, codex?: boolean}, windows?: boolean}} options
  *        mcp: whether the plugin brings its MCP server to each agent (not to one where the person keeps their own)
  */
-export function pluginFiles(sources, { program, version, site, mcp = {}, windows = process.platform === 'win32' }) {
+export function pluginFiles(sources, { program, version, site, mcp = {}, local = false, windows = process.platform === 'win32' }) {
     const serverFor = { claude: mcp.claude ?? true, codex: mcp.codex ?? true };
     const files = {};
     const json = (path, data) => (files[path] = JSON.stringify(data, null, 4) + '\n');
@@ -136,11 +136,14 @@ export function pluginFiles(sources, { program, version, site, mcp = {}, windows
         hooks: { SessionStart: [codexHook('session-start')], UserPromptSubmit: [codexHook('prompt')], Stop: [codexHook('stop')], SessionEnd: [codexHook('session-end', 3)] },
     });
 
+    // With the local index on (`keepplain index on`), the server is the program's own, `keepplain mcp`: work memory from
+    // this computer, the library from the site through it (scripts/local/mcp.mjs).
+    const stdio = { type: 'stdio', command: program[0], args: [...program.slice(1), 'mcp'] };
     if (serverFor.claude) {
         const helper = `${windows ? cmdCommand(program) : shCommand(program)} mcp-headers`;
-        json('.mcp.json', { mcpServers: { 'keepplain': { type: 'http', url: `${site}/mcp`, headersHelper: helper } } });
+        json('.mcp.json', { mcpServers: { 'keepplain': local ? stdio : { type: 'http', url: `${site}/mcp`, headersHelper: helper } } });
     }
-    if (serverFor.codex) json('codex/mcp.json', { mcpServers: { 'keepplain': { type: 'http', url: `${site}/mcp` } } });
+    if (serverFor.codex) json('codex/mcp.json', { mcpServers: { 'keepplain': local ? { command: stdio.command, args: stdio.args } : { type: 'http', url: `${site}/mcp` } } });
 
     // Pi: a package of its own (one extension), started with the installed program.
     json('pi/package.json', {

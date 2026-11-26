@@ -33,6 +33,11 @@ import { indexText } from './words.mjs';
 const PASSAGE = 3000;
 const TURN_CHARS = 16000;
 
+/** A passage's id: its session's rowid and its place in it. sessionOfPassage gives the rowid back. */
+export const PER_SESSION = 1_000_000;
+export const passageId = (rowid, position) => rowid * PER_SESSION + position;
+export const sessionOfPassage = (id) => Math.floor(id / PER_SESSION);
+
 /** Sessions of the last ten years: all of them, short of a limit the person sets (L3). */
 const ALL_DAYS = 3650;
 
@@ -201,10 +206,12 @@ export async function indexSession(db, s, { stat = statSync(s.path), titles = ne
         const rowid = db.query('select rowid from sessions where id = ?').get(s.id).rowid;
         db.query('insert into title_words (rowid, stems) values (?, ?)').run(rowid, indexText(`${title ?? ''}\n${firstPrompt?.slice(0, 500) ?? ''}`));
         db.query('insert into turns (session, data) values (?, ?)').run(s.id, packTurns(read.turns));
-        const passage = db.query('insert into passages (session, position, offsets) values (?, ?, ?) returning id');
+        // A passage's id names its session (passageId): a search finds the sessions of its words without a join.
+        const passage = db.query('insert into passages (id, session, position, offsets) values (?, ?, ?, ?)');
         const words = db.query('insert into passage_words (rowid, stems) values (?, ?)');
-        passages.forEach((p, i) => {
-            const { id } = passage.get(s.id, i, JSON.stringify(p.offsets));
+        passages.slice(0, PER_SESSION).forEach((p, i) => {
+            const id = passageId(rowid, i);
+            passage.run(id, s.id, i, JSON.stringify(p.offsets));
             words.run(id, indexText(p.text));
         });
         const change = db.query('insert into changes (session, kind, value, op, own, cursor, request_cursor, request, turn_at) values (?,?,?,?,?,?,?,?,?)');

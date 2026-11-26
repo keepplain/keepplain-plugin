@@ -49,13 +49,15 @@ export function indexDue(id, { final = false, home = keepplainHome(), now = Date
     return true;
 }
 
-export async function main(args, { json = false, home = keepplainHome(), Failure = Error } = {}) {
+export async function main(args, { json = false, home = keepplainHome(), Failure = Error, site = null, version = null } = {}) {
     const out = (data, text) => console.log(json ? JSON.stringify(data) : text);
     const option = (name) => args.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3);
     const [what] = args.filter((a) => !a.startsWith('--'));
 
     if (what === 'on' || what === 'off') {
         writeFileSync(settingsFile(home), JSON.stringify({ enabled: what === 'on' }));
+        // The agents' KeepPlain server follows: the program's own with the index on, the site's with it off.
+        if (site && version) (await import('../lib/enable.mjs')).refresh({ site, version });
         return out({ enabled: what === 'on' }, what === 'on' ? 'The agents keep the local index of this computer up to date.' : 'The agents no longer update the local index. What it holds stays; `keepplain index` reads new sessions by hand.');
     }
 

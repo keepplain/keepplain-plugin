@@ -22,6 +22,8 @@ export function groupTasks(db, config = GROUPING_CONFIG) {
     const byProject = new Map();
     const placed = [];
     let [attached, asked] = [0, 0];
+    // What an agent attached (attach_session_to_task): kept like a certain link, into its task once that one exists.
+    const chosen = new Map(db.query('select session, task from session_links').all().map((r) => [r.session, r.task]));
 
     for (const s of sessions) {
         const at = s.started_at ?? s.source_mtime;
@@ -33,7 +35,9 @@ export function groupTasks(db, config = GROUPING_CONFIG) {
         let maybe = null;
         // A certain link: the session it continues or forks, grouped before it.
         const linked = [s.continues, s.fork_of].map((id) => (id ? taskOf.get(id) : null)).find(Boolean);
-        if (linked) {
+        if (chosen.has(s.id) && tasks.has(chosen.get(s.id))) {
+            [task, link, score] = [tasks.get(chosen.get(s.id)), 'agent', null];
+        } else if (linked) {
             [task, link, score] = [tasks.get(linked), s.continues && taskOf.get(s.continues) === linked ? 'continues' : 'fork', 1];
         } else if (s.project) {
             const open = (byProject.get(s.project) ?? []).filter((t) => at - t.last_at < config.window_days * DAY && at >= t.first_at);

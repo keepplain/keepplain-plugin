@@ -20,7 +20,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 /** Raised when the schema or what words.mjs makes of a text changes: the index is then built again. */
-export const SCHEMA = 1;
+export const SCHEMA = 2;
 
 /** contentless_delete, which the passages' index needs, came in SQLite 3.43 (macOS 14's own). */
 const OLDEST_SQLITE = [3, 43, 0];
@@ -84,6 +84,13 @@ create table if not exists changes (
 );
 create index if not exists changes_value on changes(kind, value);
 create index if not exists changes_session on changes(session);
+create table if not exists session_links (
+    session text primary key,
+    client text,
+    task text not null,
+    continues text,
+    at integer not null
+);
 create table if not exists tasks (
     id text primary key,
     project text,
@@ -136,7 +143,7 @@ export async function openStore(file, { readonly = false } = {}) {
         // Older (or another program's newer) index: dropped and built again from the sessions' files.
         // An FTS5 table takes its shadow tables with it.
         db.transaction(() => {
-            for (const name of ['turns', 'session_uuids', 'passages', 'changes', 'sessions', 'tasks', 'passage_words', 'title_words']) db.exec(`drop table if exists "${name}"`);
+            for (const name of ['turns', 'session_uuids', 'passages', 'changes', 'sessions', 'session_links', 'tasks', 'passage_words', 'title_words']) db.exec(`drop table if exists "${name}"`);
             db.exec(TABLES);
             db.exec(`pragma user_version = ${SCHEMA}`);
         })();

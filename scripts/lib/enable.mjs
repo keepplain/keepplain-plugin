@@ -42,6 +42,7 @@ import { home, savedUsername, writePrivate } from './credentials.mjs';
 import { Failure } from './failure.mjs';
 import { describeProjects, findPast, PAST_DAYS, pastDays, pastState, pastSummary, queuePast, setPastState, teamOffers } from './past.mjs';
 import { MARKETPLACE, PLUGIN_ID, pluginFiles, pluginSources, psCommand, shCommand } from './plugin.mjs';
+import { localOn } from '../local/cli.mjs';
 import { BINARY_VERSION, selfProgram } from './runtime.mjs';
 
 const pluginDir = () => join(home(), 'plugin');
@@ -520,7 +521,7 @@ function chosenAgents(names) {
 }
 
 function layOut({ site, version, mcp }) {
-    const files = pluginFiles(pluginSources(), { program: selfProgram(), version, site, mcp });
+    const files = pluginFiles(pluginSources(), { program: selfProgram(), version, site, mcp, local: localOn() });
     rmSync(pluginDir(), { recursive: true, force: true });
     for (const [path, text] of Object.entries(files)) writePrivate(join(pluginDir(), path), text);
 }
