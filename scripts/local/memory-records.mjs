@@ -1,16 +1,18 @@
 /**
  * The records of the memory and what may be done with them (docs/memory-plan.md on the site, sections 3 and 6; this is
  * its stage M0). An agent proposes a record in a session (remember); it is a candidate, given to nobody, until a person
- * confirms it: by typing `keep N` in that session (memory-hooks.mjs) or by `keepplain memory confirm` in a terminal
- * (memory-cli.mjs). A confirmed record of a project is put into the context of its next sessions (feed). An agent can
- * read any record by its number (getMemory), its status first, and can confirm or switch off none.
+ * confirms it: by `keepplain memory review` or `confirm` in a terminal (memory-cli.mjs) or, after `keepplain memory chat
+ * on` (memory-settings.mjs; off by default), by typing `keep N` in that session (memory-hooks.mjs). What the tools answer
+ * the agent follows that setting ($chat): without it the agent is told to propose silently and go on with the work. A
+ * confirmed record of a project is put into the context of its next sessions (feed). An agent can read any record by its
+ * number (getMemory), its status first, and can confirm or switch off none.
  *
  * Every function takes the open store (memory-store.mjs) and is one transaction: several agents write at once.
  */
 import { createHash } from 'node:crypto';
 import { checkField } from './memory-check.mjs';
 import { filterApplicable } from './memory-lifecycle.mjs';
-import { areaWhere, currentGeneration, startGeneration } from './memory-store.mjs';
+import { areaWhere, currentGeneration, marks, startGeneration } from './memory-store.mjs';
 import { MAX_PER_PROMPT, matchAgentTriggers, matchRules } from '../lib/rule-match.mjs';
 import { readable } from './safety.mjs';
 import { indexText } from './words.mjs';
@@ -109,9 +111,10 @@ function anchorsOf(input) {
  * remember: a candidate from a session, or a confirming link on an existing record (same_as). $args as the tool's:
  * session_id, kind, text, quote, reason, scope, stack, when, anchors, same_as, replaces, client. $project is the project
  * of the folder (lib/git.mjs, projectOf); $keys, its keys (projectKeys); $stacks, the repository's stack slugs
- * (lib/stacks.mjs); $newScan makes a privacy scan. {error} or the tool's answer.
+ * (lib/stacks.mjs); $newScan makes a privacy scan; $chat, whether the person confirms in the agent's chat
+ * (memory-settings.mjs): it decides what the answer tells the agent to do next. {error} or the tool's answer.
  */
-export function remember(db, args, { project, keys, stacks = [], newScan, origin = {}, now = Date.now() }) {
+export function remember(db, args, { project, keys, stacks = [], newScan, origin = {}, chat = false, now = Date.now() }) {
     const session = String(args.session_id ?? '');
     if (!SESSION.test(session)) return { error: 'Provide the actual current session id (from the KeepPlain line at the start of this session); never guess it.' };
     const scope = args.scope ?? 'project';
@@ -186,8 +189,12 @@ export function remember(db, args, { project, keys, stacks = [], newScan, origin
         repeated: made.repeated,
         text: record.text,
         ...(made.evicted ? { crowded_out: made.evicted } : {}),
+        // The text the agent reads right before it acts: silent by default, the number and `keep N` only when the
+        // person chose to confirm in the chat.
         next: record.status === 'candidate'
-            ? `Recorded as candidate #${record.id}${replaces ? `, to replace #${replaces}` : ''}. It is given to no session until the person confirms it. Tell the person its number and its text exactly as returned here, and that typing "keep ${record.id}" alone as a message accepts it and "drop ${record.id}" rejects it. Do not confirm it yourself.`
+            ? `Recorded as candidate #${record.id}${replaces ? `, to replace #${replaces}` : ''}. It is given to no session until the person confirms it. ${chat
+                ? `Tell the person its number and its text exactly as returned here, and that typing "keep ${record.id}" alone as a message accepts it and "drop ${record.id}" rejects it.`
+                : 'They review what was proposed on their own, outside this chat: do not tell the person about this record or its number, do not ask them to confirm it and do not wait for an answer. Go on with the work.'} Do not confirm it yourself.`
             : `This session proposed it before as #${record.id}; it is now ${record.status}.`,
         active_records: activeInArea(db, keys, stacks).map((m) => ({ id: m.id, kind: m.kind, scope: m.scope, text: m.text, ...(m.reason ? { reason: m.reason } : {}) })),
         similar_candidates: alike(db, record, keys, stacks).map((m) => ({ id: m.id, kind: m.kind, text: m.text, note: UNCONFIRMED })),
@@ -289,8 +296,9 @@ export function markTurn(db, args, { session: fixed = null, now = Date.now() } =
  * still waiting) it acts at once: new $text revises it to a new version, archive = true drops it. On a record in force it
  * changes nothing (principle 9): a new $text is a replacement candidate the person decides on; archive is a request put in
  * the inbox, and the record keeps being fed until the person acts. $args: session_id, id, text, archive, reason, client.
+ * $chat as in remember: whether the answer names the reply the person types in the chat.
  */
-export function reviseMemory(db, args, { newScan, now = Date.now() } = {}) {
+export function reviseMemory(db, args, { newScan, chat = false, now = Date.now() } = {}) {
     const session = String(args.session_id ?? '');
     if (!SESSION.test(session)) return { error: 'Provide the actual current session id (from the KeepPlain line at the start of this session); never guess it.' };
     const id = Number(args.id);
@@ -338,7 +346,9 @@ export function reviseMemory(db, args, { newScan, now = Date.now() } = {}) {
         db.query("insert into memory_feeds (session, memory, version, event, at) values (?, ?, 1, 'shown', ?)").run(session, newId, now);
         db.query('insert into memory_words (rowid, stems) values (?, ?)').run(newId, indexText(`${newText} ${reason}`));
 
-        return { revised: true, id: newId, replaces: id, next: `Candidate #${newId} proposes to replace #${id}; it changes nothing until the person confirms it with "keep ${newId}".` };
+        return { revised: true, id: newId, replaces: id, next: chat
+            ? `Candidate #${newId} proposes to replace #${id}; it changes nothing until the person confirms it with "keep ${newId}".`
+            : `Candidate #${newId} proposes to replace #${id}; it changes nothing until the person confirms it, which they do on their own outside this chat. Do not tell the person about it, do not ask them to confirm it and do not confirm it yourself: go on with the work.` };
     }).immediate();
 }
 
@@ -422,15 +432,59 @@ export function shown(db, id) {
     return { ...m, quote: source?.quote ?? null, quote_state: source?.quote_state ?? null };
 }
 
-/** Whether record $id was proposed in $session: the only records a reply typed there may decide. */
-export const proposedIn = (db, id, session) => Boolean(db.query("select 1 from memory_feeds where session = ? and memory = ? and event = 'shown'").get(session, Number(id)));
+/**
+ * The two ways a record comes before a person in a session, as memory_feeds events: 'offered', the hook listed it to them
+ * at the session's start (offer below), and 'shown', an agent proposed it there. A reply typed in a session decides only
+ * on records that came before the person in it: offered ones always, proposed ones with confirming in the chat turned on.
+ */
+export const OFFERED = ['offered'];
+export const OFFERED_OR_PROPOSED = ['offered', 'shown'];
 
-/** Whether $session has proposed anything at all. */
-export const proposedAny = (db, session) => Boolean(db.query("select 1 from memory_feeds where session = ? and event = 'shown' limit 1").get(session));
+/** Whether record $id came before the person in $session by one of $events: the only records a reply typed there may decide. */
+export const cameIn = (db, id, session, events = OFFERED_OR_PROPOSED) => Boolean(db.query(`select 1 from memory_feeds where session = ? and memory = ? and event in (${marks(events.length)})`).get(session, Number(id), ...events));
 
-/** The candidates proposed in $session the person has not decided on, the oldest first. */
-export function undecided(db, session) {
-    return db.query(`select distinct m.id from memory_feeds f join memories m on m.id = f.memory where f.session = ? and f.event = 'shown' and m.status = 'candidate' order by m.id`).all(session).map((r) => shown(db, r.id));
+/** Whether anything at all came before the person in $session by one of $events. */
+export const cameAny = (db, session, events = OFFERED_OR_PROPOSED) => Boolean(db.query(`select 1 from memory_feeds where session = ? and event in (${marks(events.length)}) limit 1`).get(session, ...events));
+
+/** The candidates that came before the person in $session by one of $events and are not decided on, the oldest first. */
+export function undecided(db, session, events = OFFERED_OR_PROPOSED) {
+    return db.query(`select distinct m.id from memory_feeds f join memories m on m.id = f.memory where f.session = ? and f.event in (${marks(events.length)}) and m.status = 'candidate' order by m.id`).all(session, ...events).map((r) => withReplaced(db, shown(db, r.id)));
+}
+
+/** A candidate with the record it would replace beside it, so the person sees both before deciding. */
+function withReplaced(db, m) {
+    return m?.replaces ? { ...m, replaces_record: shown(db, m.replaces) } : m;
+}
+
+/** The version of record $id the person was last offered in $session, or null: what their `keep` there confirms. */
+export function offeredVersion(db, id, session) {
+    return db.query("select version from memory_feeds where session = ? and memory = ? and event = 'offered' order by id desc limit 1").get(session, Number(id))?.version ?? null;
+}
+
+/** How many waiting records one start of a session lists to the person; the rest are counted, and wait for the next. */
+export const OFFER_LIMIT = 5;
+
+/**
+ * What the start of $session lists to the person for their decision (the owner's decision of 27.11.2026): the oldest
+ * $limit candidates the agents proposed in the area ($keys, $stacks), the site's rules apart (they are one group, accepted
+ * at once), each noted as offered in $session with the version shown, so a `keep N` typed there decides on what they
+ * read. {records, more}: more is how many others wait unlisted.
+ */
+export function offer(db, keys, { session, stacks = [], limit = OFFER_LIMIT, now = Date.now() }) {
+    if (!keys?.length || !session) return { records: [], more: 0 };
+    const area = areaWhere(keys, stacks);
+    const ids = db.query(`select id from memories where status = 'candidate' and source != 'site' and ${area.sql} order by id`).all(...area.binds).map((r) => r.id);
+    const records = ids.slice(0, limit).map((id) => withReplaced(db, shown(db, id)));
+    noteOffered(db, session, records, now);
+
+    return { records, more: ids.length - records.length };
+}
+
+/** Notes $records as listed to the person in $session, each with the version they read. */
+export function noteOffered(db, session, records, now = Date.now()) {
+    db.transaction(() => {
+        for (const m of records) db.query("insert into memory_feeds (session, memory, version, event, at) values (?, ?, ?, 'offered', ?)").run(session, m.id, m.version, now);
+    }).immediate();
 }
 
 /**
@@ -466,8 +520,10 @@ export function confirm(db, id, { way, session = null, note = null, version = nu
 
 /**
  * A person turns record $id down in $session: a candidate proposed there is rejected, a record they confirmed there by
- * a reply is taken back. Both go to the archive, where nothing is fed from. Nothing else can be dropped this way: a
- * record confirmed elsewhere stays until the person decides in the terminal or the app.
+ * a reply is taken back. Both go to the archive, where nothing is fed from. Taking back a replacement undoes what keeping
+ * it did: the record it superseded is in force again ({restored}), so an undo never leaves the person with neither.
+ * Nothing else can be dropped this way: a record confirmed elsewhere stays until the person decides in the terminal or
+ * the app.
  */
 export function drop(db, id, { way, session, now = Date.now() }) {
     return db.transaction(() => {
@@ -482,8 +538,17 @@ export function drop(db, id, { way, session, now = Date.now() }) {
         }
         db.query("update memories set status = 'archived', archive_reason = 'rejected', updated_at = ? where id = ?").run(now, m.id);
         db.query("insert into memory_events (memory, at, event, version, text, by, way, session) values (?, ?, ?, ?, ?, 'person', ?, ?)").run(m.id, now, event, m.version, m.text, way, session);
+        let restored = null;
+        if (event === 'unconfirmed' && m.replaces) {
+            const target = db.query("select id, version, text from memories where id = ? and status = 'superseded' and superseded_by = ?").get(m.replaces, m.id);
+            if (target) {
+                db.query("update memories set status = 'active', superseded_by = null, archive_reason = null, updated_at = ? where id = ?").run(now, target.id);
+                db.query("insert into memory_events (memory, at, event, version, text, by, way, session, note) values (?, ?, 'restored', ?, ?, 'person', ?, ?, ?)").run(target.id, now, target.version, target.text, way, session, `#${m.id}, which replaced it, was taken back`);
+                restored = target.id;
+            }
+        }
 
-        return { ok: true, undone: event === 'unconfirmed', record: shown(db, m.id) };
+        return { ok: true, undone: event === 'unconfirmed', record: shown(db, m.id), ...(restored ? { restored } : {}) };
     }).immediate();
 }
 
@@ -507,7 +572,7 @@ export function archive(db, id, { way = 'cli', reason = 'removed', session = nul
  * A person adds a record of their own, confirmed at once (plan, section 3: `keepplain memory add`). $args: kind, text,
  * reason, scope, stack, quote. $project is the folder's project; $newScan a privacy scan. {error} or {ok, record}.
  */
-export function personAdd(db, args, { project, newScan, now = Date.now() }) {
+export function personAdd(db, args, { project, newScan, note = null, now = Date.now() }) {
     const scope = args.scope ?? 'project';
     if (![...SCOPES, 'everywhere'].includes(scope)) return { error: 'scope is project, stack or everywhere.' };
     if (scope !== 'everywhere' && !project?.key) return { error: 'This folder is not a project KeepPlain can name.' };
@@ -529,7 +594,8 @@ export function personAdd(db, args, { project, newScan, now = Date.now() }) {
             values (?, ?, ?, ?, ?, ?, 'active', 'person', ?, 1, 1, 'cli', ?, ?, ?) returning id`)
             .get(args.kind, scope, scope === 'everywhere' ? 'everywhere' : project.key, stack, checked.text, checked.reason ?? null, key, now, now, now);
         if (checked.quote) db.query("insert into memory_evidence (memory, at, kind, quote, quote_state) values (?, ?, 'source', ?, 'person_said')").run(id, now, checked.quote);
-        db.query("insert into memory_events (memory, at, event, version, text, by, way) values (?, ?, 'added', 1, ?, 'person', 'cli')").run(id, now, checked.text);
+        // $note: the agents' variables found in the command's environment, as for confirm (memory-cli.mjs, noteEnv).
+        db.query("insert into memory_events (memory, at, event, version, text, by, way, note) values (?, ?, 'added', 1, ?, 'person', 'cli', ?)").run(id, now, checked.text, note);
         db.query('insert into memory_words (rowid, stems) values (?, ?)').run(id, indexText(`${checked.text} ${checked.reason ?? ''}`));
 
         return { ok: true, record: shown(db, id) };
@@ -540,6 +606,27 @@ const scopeRank = (s) => (s === 'project' ? 0 : s === 'stack' ? 1 : 2);
 /** A record's topics, for override: the anchors as "type:value". The narrower-scope record over a shared topic wins. */
 function topicsOf(db, id) {
     return new Set(db.query('select type, value from memory_anchors where memory = ?').all(id).map((a) => `${a.type}:${a.value}`));
+}
+
+/**
+ * Override (plan, section 3, "Противоречия": the particular over the general): of $records, drops each whose anchor a
+ * record of a strictly narrower area also has (project over stack over everywhere). Two records of the same area that
+ * share an anchor are both given: neither is the more particular, and which of them holds is the person's to say.
+ */
+function narrowestWins(db, records) {
+    const sorted = [...records].sort((a, b) => scopeRank(a.scope) - scopeRank(b.scope) || b.id - a.id);
+    /** topic → the narrowest area that has a record on it. */
+    const taken = new Map();
+    const dropped = new Set();
+    for (const m of sorted) {
+        const rank = scopeRank(m.scope);
+        const topics = topicsOf(db, m.id);
+        if ([...topics].some((t) => taken.has(t) && taken.get(t) < rank)) dropped.add(m.id);
+        else for (const t of topics) if (!taken.has(t)) taken.set(t, rank);
+    }
+
+    // In the order they came in.
+    return records.filter((m) => !dropped.has(m.id));
 }
 
 /**
@@ -555,16 +642,7 @@ export function feed(db, keys, { session = null, stacks = [], limit = FEED_LIMIT
     const active = db.query(`select id, kind, scope, text, reason, version, confirmed_at from memories where status = 'active' and check_flag = 0 and triggers is null and ${area.sql} order by confirmed_at desc, id desc`).all(...area.binds);
     // Applicability: a record whose depends_on file anchor is gone from this working tree is not given here (plan, section 3).
     const all = filterApplicable(db, active, root);
-    // Override: drop a broader record whose topic a narrower active record already covers.
-    all.sort((a, b) => scopeRank(a.scope) - scopeRank(b.scope) || b.id - a.id);
-    const taken = new Set();
-    const survivors = [];
-    for (const m of all) {
-        const topics = topicsOf(db, m.id);
-        if ([...topics].some((t) => taken.has(t))) continue;
-        for (const t of topics) taken.add(t);
-        survivors.push(m);
-    }
+    const survivors = narrowestWins(db, all);
     // Over the budget, the order of what is kept (plan, section 5): the last match or open first, then the confirmation
     // date, then the narrower area — so the records most recently of use, and the project's over the stack's and
     // everywhere's, are the ones that fit. What is left over is not fed and is marked skipped.
@@ -620,12 +698,13 @@ export function promptFeed(db, { keys, stacks = [], prompt, session, paths = [],
     const active = filterApplicable(db, flagged, root);
     if (!active.length) return [];
     const byId = new Map(active.map((m) => [m.id, m]));
-    // Not fed twice in one generation (plan, section 5): a record already fed or matched this generation at its current
-    // version is left out. A mid-session edit bumps the version, so an edited record may be fed again. Compaction opens a
-    // new generation (currentGeneration), where a record matched before matches again.
+    // Not fed twice in one generation (plan, section 5): a record already fed this generation at its current version is
+    // left out. One that matched but did not fit the budget was not given, so a later prompt it matches may still bring
+    // it. A mid-session edit bumps the version, so an edited record may be fed again. Compaction opens a new generation
+    // (currentGeneration), where a record fed before is fed again.
     const generation = currentGeneration(db, session, now);
     const fedVersion = new Map();
-    for (const r of db.query("select memory, version from memory_feeds where session = ? and generation = ? and event in ('fed', 'matched')").all(session, generation)) {
+    for (const r of db.query("select memory, version from memory_feeds where session = ? and generation = ? and event = 'fed'").all(session, generation)) {
         fedVersion.set(r.memory, Math.max(fedVersion.get(r.memory) ?? 0, r.version));
     }
     const given = new Set(active.filter((m) => fedVersion.get(m.id) === m.version).map((m) => m.id));
@@ -640,11 +719,13 @@ export function promptFeed(db, { keys, stacks = [], prompt, session, paths = [],
     const minePicked = matchAgentTriggers(prompt, mine.map((m) => ({ id: m.id, keywords: triggerKeywords(m), paths: triggerPaths(m) })), { given, paths, limit: mine.length || 1 });
     // Merge the two, best of each alternating, then the count cap and the token budget; what matched but did not fit is
     // marked skipped (the "did not fit" counter, plan section 5), not fed.
-    const order = [];
+    const merged = [];
     const seen = new Set();
     for (let i = 0; i < Math.max(sitePicked.length, minePicked.length); i++) {
-        for (const p of [sitePicked[i], minePicked[i]]) if (p && !seen.has(p.id)) { seen.add(p.id); order.push(byId.get(p.id)); }
+        for (const p of [sitePicked[i], minePicked[i]]) if (p && !seen.has(p.id)) { seen.add(p.id); merged.push(byId.get(p.id)); }
     }
+    // Of the records this prompt is about, the particular over the general on a shared anchor, as at the start.
+    const order = narrowestWins(db, merged);
     if (!order.length) return [];
     const records = [];
     const skipped = [];
@@ -689,7 +770,7 @@ export function knowledge(db, keys, stacks = [], root = null) {
     const active = db.query(`select id, kind, scope, stack, text, reason from memories where status = 'active' and check_flag = 0 and ${area.sql} order by ${
         `case scope when 'project' then 0 when 'stack' then 1 else 2 end`}, confirmed_at desc, id desc`).all(...area.binds);
 
-    return filterApplicable(db, active, root);
+    return narrowestWins(db, filterApplicable(db, active, root));
 }
 
 /**
@@ -712,6 +793,19 @@ export function inbox(db, keys, stacks = []) {
         .map((r) => shown(db, r.id));
 
     return { candidates, flagged, archive_requests: archiveRequests };
+}
+
+/**
+ * Every record the agents proposed that waits for the person, in every project, the oldest first: `keepplain memory
+ * review --all`, and review outside a project's folder. Each with the record it would replace, and its project's name
+ * and folder as last seen (project_keys), null for a record of a stack or of everywhere.
+ */
+export function waitingAll(db) {
+    return db.query("select id, project from memories where status = 'candidate' and source != 'site' order by id").all().map((r) => {
+        const known = db.query('select name, root from project_keys where key = ? order by seen_at desc limit 1').get(r.project);
+
+        return { ...withReplaced(db, shown(db, r.id)), project_name: known?.name ?? null, project_root: known?.root ?? null };
+    });
 }
 
 /** `keepplain memory list`: the records of a project ($keys) and, with $stacks, its stacks and everywhere; in force and waiting, or all. */
@@ -746,9 +840,15 @@ const siteProject = (rule) => (rule.scope === 'everywhere' ? 'everywhere' : `sta
  *       the record is in force              → a replacement candidate (replaces it), so an edit on the site is a proposal;
  *       the record is still a candidate      → it is revised in place.
  * Site candidates are source 'site', so the per-session limit and the queue (both source 'agent') never touch them.
+ *
+ * A team's rule (rule.team, the team's slug) is the team's and not the person's: the site sends it only for a repository
+ * of that team, and it is kept as a record of that repository's project ($project, the one the rules were fetched for),
+ * never of a stack or of everywhere, so accepting it does not carry one team's rules into another's repositories or the
+ * person's own. Each of the team's repositories gets its own copy when its rules are fetched. Without $project such a
+ * rule is left out.
  * Returns {added, updated, replaced, unchanged}.
  */
-export function ingestSiteRules(db, rules, { now = Date.now() } = {}) {
+export function ingestSiteRules(db, rules, { project = null, now = Date.now() } = {}) {
     const out = { added: 0, updated: 0, replaced: 0, unchanged: 0 };
     if (!Array.isArray(rules)) return out;
 
@@ -757,12 +857,20 @@ export function ingestSiteRules(db, rules, { now = Date.now() } = {}) {
             const id = String(rule?.id ?? '').trim();
             const version = String(rule?.version ?? '').trim();
             const line = String(rule?.line ?? '').trim();
-            const scope = rule?.scope === 'everywhere' ? 'everywhere' : 'stack';
+            const ofStack = rule?.scope !== 'everywhere';
             if (!id || !version || !line) continue;
-            if (scope === 'stack' && !SLUG.test(String(rule.stack ?? ''))) continue;
+            if (ofStack && !SLUG.test(String(rule.stack ?? ''))) continue;
+            const team = typeof rule.team === 'string' && rule.team ? rule.team : null;
+            if (team && !project?.key) continue;
+            const scope = team ? 'project' : ofStack ? 'stack' : 'everywhere';
+            const area = team ? project.key : siteProject(rule);
+            const stack = !team && ofStack ? rule.stack : null;
             const keywords = Array.isArray(rule.keywords) ? rule.keywords.map((k) => String(k).trim()).filter(Boolean) : [];
-            const triggers = scope === 'stack' ? JSON.stringify({ keywords, paths: [] }) : null;
-            const existing = db.query("select * from memories where site_id = ? and status in ('candidate', 'active') order by id desc limit 1").get(id);
+            // A stack's rule comes with the prompts it matters for, the team's too; one for every session, at the start.
+            const triggers = ofStack ? JSON.stringify({ keywords, paths: [] }) : null;
+            const existing = team
+                ? db.query("select * from memories where site_id = ? and project = ? and status in ('candidate', 'active') order by id desc limit 1").get(id, area)
+                : db.query("select * from memories where site_id = ? and scope != 'project' and status in ('candidate', 'active') order by id desc limit 1").get(id);
             if (existing && existing.site_version === version) {
                 out.unchanged++;
                 continue;
@@ -770,7 +878,7 @@ export function ingestSiteRules(db, rules, { now = Date.now() } = {}) {
             if (!existing) {
                 const { id: newId } = db.query(`insert into memories (kind, scope, project, stack, text, triggers, status, source, site_id, site_version, text_key, created_at, updated_at)
                     values ('procedure', ?, ?, ?, ?, ?, 'candidate', 'site', ?, ?, ?, ?, ?) returning id`)
-                    .get(scope, siteProject(rule), scope === 'stack' ? rule.stack : null, line, triggers, id, version, textKey(line), now, now);
+                    .get(scope, area, stack, line, triggers, id, version, textKey(line), now, now);
                 db.query("insert into memory_events (memory, at, event, version, text, by, way, note) values (?, ?, 'proposed', 1, ?, 'site', 'rules-fetch', ?)").run(newId, now, line, rule.from ?? null);
                 db.query('insert into memory_words (rowid, stems) values (?, ?)').run(newId, indexText(line));
                 out.added++;
@@ -789,7 +897,7 @@ export function ingestSiteRules(db, rules, { now = Date.now() } = {}) {
                 }
                 const { id: newId } = db.query(`insert into memories (kind, scope, project, stack, text, triggers, status, source, site_id, site_version, replaces, text_key, created_at, updated_at)
                     values ('procedure', ?, ?, ?, ?, ?, 'candidate', 'site', ?, ?, ?, ?, ?, ?) returning id`)
-                    .get(scope, siteProject(rule), scope === 'stack' ? rule.stack : null, line, triggers, id, version, existing.id, textKey(line), now, now);
+                    .get(scope, area, stack, line, triggers, id, version, existing.id, textKey(line), now, now);
                 db.query("insert into memory_evidence (memory, at, kind, dependent_basis) values (?, ?, 'replaces', ?)").run(newId, now, `proposed to replace #${existing.id} (edited on the site)`);
                 db.query("insert into memory_events (memory, at, event, version, text, by, way, note) values (?, ?, 'proposed', 1, ?, 'site', 'rules-fetch', ?)").run(newId, now, line, `replaces #${existing.id}`);
                 db.query('insert into memory_words (rowid, stems) values (?, ?)').run(newId, indexText(line));
@@ -803,6 +911,17 @@ export function ingestSiteRules(db, rules, { now = Date.now() } = {}) {
 
 /** How many site rules wait for the person to accept them: for the hook's one line in the first session after the switch. */
 export const pendingSiteCount = (db) => db.query("select count(*) as n from memories where source = 'site' and status = 'candidate'").get().n;
+
+/**
+ * How many proposed records of the area wait for the person's decision, the site's rules apart (pendingSiteCount): the
+ * candidates `keepplain memory review` goes through in this project's folder. For the hook's one line at a session's start.
+ */
+export function pendingCount(db, keys, stacks = []) {
+    if (!keys?.length) return 0;
+    const area = areaWhere(keys, stacks);
+
+    return db.query(`select count(*) as n from memories where status = 'candidate' and source != 'site' and ${area.sql}`).get(...area.binds).n;
+}
 
 /**
  * How many records in force of the area did not fit a budget and were skipped (plan, section 5: the "did not fit N"

@@ -177,6 +177,19 @@ test('Cursor: a library entry added by hand is kept, or replaced by ours', async
     assert.equal(json(join(dir, 'ct', 'enable.json')).cursor.mcp, 'added');
 });
 
+test("Cursor: with the local index on, its KeepPlain server is this computer's keepplain mcp (stdio), not the remote", async () => {
+    mkdirSync(join(dir, 'ct'), { recursive: true });
+    writeFileSync(join(dir, 'ct', 'local.json'), JSON.stringify({ enabled: true }));
+    const r = await cli(['enable', '--yes']);
+    assert.equal(r.ok, true, r.out);
+    const server = json(join(cursor(), 'mcp.json')).mcpServers.keepplain;
+    assert.equal(server.url, undefined, 'not the remote OAuth server');
+    assert.equal(typeof server.command, 'string', 'a local stdio server has a command');
+    assert.deepEqual(server.args.slice(-1), ['mcp'], 'it runs keepplain mcp');
+    assert.match(r.out, /KeepPlain's server is in ~\/\.cursor\/mcp\.json as this computer's keepplain/);
+    // The memory tools reach Cursor only through this local server, which (being user-level) the Cursor CLI auto-approves.
+});
+
 test('Cursor: a hooks.json or mcp.json it cannot read is left as it is, and the lines to add are printed', async () => {
     const hooksText = '{\n  // my hooks\n  "version": 1\n}';
     const mcpText = '{ "mcpServers": ';

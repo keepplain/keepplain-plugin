@@ -1,5 +1,7 @@
-// The memory, stage M0 (docs/memory-plan.md on the site): its own store, remember and get_memory, the person's
-// `keep N` typed as a message, `keepplain memory`, and what a session starts with. Run with Bun.
+// The memory, stage M0 (docs/memory-plan.md on the site): its own store, remember and get_memory, `keepplain memory`,
+// and what a session starts with. Since the owner's decision of 27.11.2026 the agent proposes silently and the person
+// decides outside the chat; the person's `keep N` typed as a message works only after `keepplain memory chat on`, and the
+// tests of that reply turn it on (inChat). Run with Bun.
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
@@ -15,6 +17,7 @@ import { checkField } from '../../scripts/local/memory-check.mjs';
 import { main as memoryMain } from '../../scripts/local/memory-cli.mjs';
 import { memoryAtStart, memoryCommand, parseCommand } from '../../scripts/local/memory-hooks.mjs';
 import { confirm, drop, feed, FEED_LIMIT, getMemory, remember } from '../../scripts/local/memory-records.mjs';
+import { setChatConfirm } from '../../scripts/local/memory-settings.mjs';
 import { memoryPath, openMemory, projectKeys, rootKey } from '../../scripts/local/memory-store.mjs';
 import { search } from '../../scripts/local/memory.mjs';
 import { callRecord, serve } from '../../scripts/local/mcp.mjs';
@@ -43,6 +46,15 @@ async function propose(args, cwd = repo) {
 }
 const start = async (session, cwd = repo, tools = false) => (await memoryAtStart({ agent: 'claude-code', session, cwd, tools, home }))?.context ?? null;
 const say = (session, prompt, agent = 'claude-code') => memoryCommand({ agent, session, prompt, home });
+/** $run with confirming in the agent's chat turned on, as `keepplain memory chat on` leaves it; off again after. */
+async function inChat(run) {
+    setChatConfirm(true, home);
+    try {
+        return await run();
+    } finally {
+        setChatConfirm(false, home);
+    }
+}
 const record = async (id) => {
     const db = await openMemory(memoryPath(home));
     try {
@@ -124,7 +136,6 @@ test('remember: a candidate with its source; the same text again makes nothing n
     const first = await propose({ session_id: 'sessionA1', text: 'Почта проекта идёт через Cloudflare, не через свой SMTP.', client: 'claude_plugin' });
     assert.equal(first.status, 'candidate');
     assert.equal(first.repeated, false);
-    assert.match(first.next, new RegExp(`keep ${first.id}`));
     assert.deepEqual(first.active_records, []);
 
     const again = await propose({ session_id: 'sessionA1', text: '  почта проекта идёт через  Cloudflare, не через свой SMTP. ' });
@@ -176,10 +187,12 @@ test('gate: a candidate reaches neither a session\'s context nor search', { time
     assert.equal(db.query("select count(*) as n from memory_feeds where event = 'fed'").get().n, 0);
     db.close();
 
-    // The hook as the agent runs it.
+    // The hook as the agent runs it: the person is shown what waits (systemMessage, offer-memory.spec); what goes into
+    // the agent's context has none of it.
     const hook = spawnSync(process.execPath, [KEEPPLAIN, 'hook', 'claude-code', 'session-start'], { cwd: repo, encoding: 'utf8', input: JSON.stringify({ session_id: 'sessionG3x', cwd: repo, hook_event_name: 'SessionStart', source: 'startup' }), env: { ...process.env, KEEPPLAIN_HOME: home } });
     assert.equal(hook.status, 0, hook.stderr);
-    assert.ok(!hook.stdout.includes('Horizon'), hook.stdout);
+    const { systemMessage, ...forAgent } = JSON.parse(hook.stdout);
+    assert.ok(!JSON.stringify(forAgent).includes('Horizon'), hook.stdout);
 
     // Search over an index that holds a session of the same project: the candidate is no part of the answer.
     const dir = join(temp, 'claude', 'projects', '-shop');
@@ -202,7 +215,7 @@ test('gate: a candidate reaches neither a session\'s context nor search', { time
     index.close();
 });
 
-test('gate: keep works only on a message that is one command, and only on a candidate of this session', { timeout: 60_000 }, async () => {
+test('with chat on, gate: keep works only on a message that is one command, and only on a candidate of this session', { timeout: 60_000 }, () => inChat(async () => {
     const made = await propose({ session_id: 'sessionK1', text: 'Деплой только из ветки release.', kind: 'procedure', quote: 'нет, деплоим только из release' });
     const id = made.id;
     const status = async () => (await record(id)).status;
@@ -220,8 +233,10 @@ test('gate: keep works only on a message that is one command, and only on a cand
     // A session that proposed nothing: a bare "keep" and a number nobody has are words to the agent.
     assert.equal(await say('sessionK2', 'keep'), null);
     assert.equal(await say('sessionK2', 'keep 99999'), null);
-    // An agent other than Claude Code and Codex: not handled at all.
-    assert.equal(await say('sessionK1', `keep ${id}`, 'cursor'), null);
+    // An agent whose message cannot be stopped before the model (Antigravity and the readers): not handled at all, or
+    // the reply would decide and reach the model too. Claude Code, Codex, Cursor and Pi are the ones whose `keep N` is
+    // answered here (Cursor: cursor-memory.spec; Pi and Antigravity: agents-memory.spec).
+    assert.equal(await say('sessionK1', `keep ${id}`, 'antigravity'), null);
     assert.equal(await status(), 'candidate');
 
     // The list, from the store.
@@ -237,7 +252,7 @@ test('gate: keep works only on a message that is one command, and only on a cand
     assert.equal(read.confirmed_by, 'chat');
     assert.equal(read.confirmed_version, 1);
     assert.deepEqual(read.history.map((e) => [e.event, e.by, e.way, e.session_id]), [['proposed', 'agent', 'mcp', 'sessionK1'], ['confirmed', 'person', 'chat', 'sessionK1']]);
-    assert.match((await say('sessionK1', `keep ${id}`)).message, /already kept/);
+    assert.match((await say('sessionK1', `keep ${id}`)).message, /is in the memory already, keep did nothing/);
 
 
     // Now a new session of the project starts with it, and that is noted.
@@ -253,9 +268,9 @@ test('gate: keep works only on a message that is one command, and only on a cand
     assert.equal((await record(id)).status, 'archived');
     assert.ok(!(await start('sessionK4') ?? '').includes('release'));
     assert.match((await say('sessionK1', `keep ${id}`)).message, /dropped earlier/);
-});
+}));
 
-test('the prompt hook, as the agents run it: keep N is answered and stopped; any other prompt goes on', { timeout: 60_000 }, async () => {
+test('with chat on, the prompt hook, as the agents run it: keep N is answered and stopped; any other prompt goes on', { timeout: 60_000 }, () => inChat(async () => {
     const made = await propose({ session_id: 'sessionH1', text: 'Логи приложения лежат в storage/logs, по файлу на день.' });
     const hook = (agent, event) => spawnSync(process.execPath, [KEEPPLAIN, 'hook', agent, 'prompt'], { cwd: repo, encoding: 'utf8', input: JSON.stringify({ cwd: repo, hook_event_name: 'UserPromptSubmit', ...event }), env: { ...process.env, KEEPPLAIN_HOME: home } });
 
@@ -285,11 +300,11 @@ test('the prompt hook, as the agents run it: keep N is answered and stopped; any
     const db = await openMemory(memoryPath(home));
     assert.equal(db.query("select count(*) as n from memory_feeds where session = 'sessionH3x' and event = 'fed' and memory = ?").get(made.id).n, 1);
     db.close();
-});
+}));
 
-test('drop rejects a candidate of this session, and cannot switch off what was confirmed elsewhere', { timeout: 60_000 }, async () => {
+test('with chat on, drop rejects a candidate of this session, and cannot switch off what was confirmed elsewhere', { timeout: 60_000 }, () => inChat(async () => {
     const a = await propose({ session_id: 'sessionD1', text: 'Кэш конфигурации в проде всегда включён.' });
-    assert.match((await say('sessionD1', `drop ${a.id}`)).message, /dropped\. No session is given it/);
+    assert.match((await say('sessionD1', `drop ${a.id}`)).message, new RegExp(`drop ${a.id} done\\. No session is given it`));
     const read = await record(a.id);
     assert.equal(read.status, 'archived');
     assert.equal(read.archive_reason, 'rejected');
@@ -304,7 +319,7 @@ test('drop rejects a candidate of this session, and cannot switch off what was c
     db.close();
     assert.match((await say('sessionD1', `drop ${b.id}`)).message, /confirmed outside this session/);
     assert.equal((await record(b.id)).status, 'active');
-});
+}));
 
 test('a session starts with the records in force of its project, twenty at most, the newest first', { timeout: 60_000 }, async () => {
     const db = await openMemory(memoryPath(home));
@@ -354,7 +369,7 @@ test('gate: a record is found after the project\'s key changes', { timeout: 60_0
     repository(dir);
     const first = projectOf(dir);
     const made = await propose({ session_id: 'sessionP1', text: 'Сборка фронтенда идёт через Vite.' }, dir);
-    await say('sessionP1', `keep ${made.id}`);
+    await inChat(() => say('sessionP1', `keep ${made.id}`));
     assert.match(await start('sessionP2', dir), /Vite/);
 
     // The repository gets an origin: its key is now made of the address, not of the folder's path.

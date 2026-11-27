@@ -216,8 +216,8 @@ test('the CLI: add, show, export; review and archive ask at a keyboard, with no 
     const t = mkdtempSync(join(temp, 'cli-'));
     repository(t);
     const opts = { home, cwd: t };
-    // add: a record of the person's own, in force at once.
-    await quiet(() => memoryMain(['add', '--kind', 'preference', '--text', 'Answer in Russian in this project.'], { ...opts, json: true }));
+    // add: a record of the person's own, in force at once, so from a terminal only (memory-repairs.spec has the refusal).
+    await quiet(() => memoryMain(['add', '--kind', 'preference', '--text', 'Answer in Russian in this project.'], { ...opts, json: true, interactive: true }));
     const listed = JSON.parse((await quiet(() => memoryMain(['list'], { ...opts, json: true })))[0]);
     const mine = listed.records.find((m) => m.text.includes('Answer in Russian'));
     assert.equal(mine.status, 'active');
@@ -234,7 +234,7 @@ test('the CLI: add, show, export; review and archive ask at a keyboard, with no 
     // review at a keyboard: a candidate is kept.
     const cand = remember(db, { session_id: 'cli-cand', kind: 'fact', text: 'This project is deployed on Fridays.', quote: 'q' }, { project: projectOf(t), keys: projectKeys(db, projectOf(t)), stacks: [], newScan });
     const reviewed = await quiet(() => memoryMain(['review'], { ...opts, interactive: true, ask: async () => 'k', env: { CLAUDECODE: '1', PATH: '/bin' } }));
-    assert.match(reviewed.join('\n'), /Kept 1/);
+    assert.match(reviewed.join('\n'), /keep: 1, drop: 0/);
     const read = getMemory(db, cand.id);
     assert.equal(read.status, 'active');
     assert.equal(read.confirmed_by, 'cli');
@@ -345,7 +345,7 @@ test('the plugin parses the site\'s new records field (fixture of GET /rules) an
     const dir = mkdtempSync(join(temp, 'fetch-'));
     const entry = await fetchRules('http://x', repo, get, dir);
     assert.equal(entry.records.length, 2, 'the plugin kept both records');
-    assert.deepEqual(entry.records[0], { id: '42', version: 'abc123def456', scope: 'everywhere', stack: '*', label: 'Everywhere', from: 'yours', line: 'Always answer in Russian.', keywords: [] });
+    assert.deepEqual(entry.records[0], { id: '42', version: 'abc123def456', scope: 'everywhere', stack: '*', label: 'Everywhere', from: 'yours', team: null, line: 'Always answer in Russian.', keywords: [] });
     assert.equal(entry.records[1].scope, 'stack');
     assert.deepEqual(entry.records[1].keywords, ['queue', 'workers']);
 

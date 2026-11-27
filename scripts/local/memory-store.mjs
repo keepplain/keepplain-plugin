@@ -13,7 +13,8 @@
  *   memory_evidence  where it came from: the session, the moment, the person's words as the agent quoted them; the kind
  *                    of link, whether it is dependent and why, and the quote's state (stage M2 adds the dependent flag)
  *   memory_events    its history: every change of status, by whom and by what means, with the text as it then was
- *   memory_feeds     what a session was shown (a candidate proposed in it), fed, matched or opened (events, stage M2)
+ *   memory_feeds     what a session was shown (a candidate proposed in it), offered (a waiting record listed to the person
+ *                    at its start), fed, matched or opened (events, stage M2)
  *   memory_words     the records' stems for search (words.mjs), by the record's id
  *   project_keys     the keys a project's folder has had (projectKeys below)
  *   turn_marks       what an agent marked wrong about its own turn (mark_turn; stage M1): the one observation a

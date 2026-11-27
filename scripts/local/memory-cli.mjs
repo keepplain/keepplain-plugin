@@ -4,7 +4,8 @@
  *   keepplain memory list [--all] [--everywhere]   the records of this folder's project, its stacks and everywhere:
  *                                                  waiting for a decision and in force (--all: the archive too)
  *   keepplain memory add --kind K --text "..."     a record of the person's own, confirmed at once
- *   keepplain memory review                        the inbox, one record at a time: keep, drop or skip
+ *   keepplain memory review [--all]                the inbox, one record at a time: keep, drop or skip; this folder's
+ *                                                  project, or with --all (and outside a project) every project's
  *   keepplain memory confirm <id>                  shows a candidate and asks whether to keep it
  *   keepplain memory archive <id> [--reason "..."] takes a record out of use
  *   keepplain memory show <id>                     a record with where it came from and its history
@@ -12,9 +13,13 @@
  *   keepplain memory check <id>                    clear a record's "check" mark, so it is given again (stage M3)
  *   keepplain memory forget                        archive expired candidates; offer the records activity has left behind
  *   keepplain memory export                        every record with its versions, evidence and quotes
+ *   keepplain memory chat [on|off]                 whether an agent names each record it proposes and a `keep N` typed
+ *                                                  in its chat confirms it (memory-settings.mjs). Off by default: the
+ *                                                  agents propose silently, and the person decides at the start of a
+ *                                                  session, where the waiting records are listed, or here, in review
  *
- * review, confirm, archive, check and forget are a person's decision, so they ask at the keyboard and run only in an interactive
- * terminal: there is no --yes, and no way to answer through a pipe. An agent has a shell and may get a terminal too, so
+ * add, review, confirm, archive, pin, check and forget are a person's decision, so they run only in an interactive terminal
+ * (and all but add and pin ask at the keyboard): there is no --yes, and no way to answer through a pipe. An agent has a shell and may get a terminal too, so
  * this is a bar and not a boundary: the history keeps that the record was decided here, and which agent's environment
  * the command ran in. list, show and export take --json.
  */
@@ -50,11 +55,24 @@ const flag = (args, name) => {
 export async function main(args, { json = false, home = keepplainHome(), Failure = Error, interactive = false, cwd = process.cwd(), ask = askAtKeyboard, env = process.env } = {}) {
     const out = (data, text) => console.log(json ? JSON.stringify(data) : text);
     const [what, id] = args.filter((a) => !a.startsWith('--'));
+
+    if (what === 'chat') {
+        // A setting, like `index on`: it needs no store.
+        const { chatConfirmOn, setChatConfirm } = await import('./memory-settings.mjs');
+        if (id === 'on' || id === 'off') setChatConfirm(id === 'on', home);
+        else if (id !== undefined) throw new Failure('Use: keepplain memory chat on, or keepplain memory chat off.');
+        const on = chatConfirmOn(home);
+
+        return out({ chat: on }, on
+            ? 'An agent names the number of each record it proposes, and typing "keep N" or "drop N" alone as a message in its chat decides on it (Claude Code, Codex and Cursor). Turn it off with: keepplain memory chat off'
+            : 'Agents propose records for the memory silently and go on with the work. You decide on them at the start of your next session in the project, where they are listed with "keep N" and "drop N" (Claude Code, the Codex CLI), or with: keepplain memory review. A "keep N" on a record the start of the session did not list is not a decision. To have the agent name each record as it proposes it: keepplain memory chat on');
+    }
+
     const { available } = await import('./store.mjs');
     const ready = await available();
     if (!ready.ok) throw new Failure(ready.why.replace('local index', 'memory'));
     const { memoryPath, openMemory, projectKeys } = await import('./memory-store.mjs');
-    const { acceptAllSite, archive, confirm, exportAll, getMemory, inbox, list, pendingSiteCount, personAdd, shown } = await import('./memory-records.mjs');
+    const { acceptAllSite, archive, confirm, exportAll, getMemory, inbox, list, pendingSiteCount, personAdd, shown, waitingAll } = await import('./memory-records.mjs');
     const { captureMainBranch, clearCheck, expireCandidates, setPinned, staleActive } = await import('./memory-lifecycle.mjs');
     const file = memoryPath(home);
     const project = () => projectOf(cwd);
@@ -115,9 +133,12 @@ export async function main(args, { json = false, home = keepplainHome(), Failure
         const kind = flag(args, 'kind');
         const text = flag(args, 'text');
         if (!kind || !text) throw new Failure('keepplain memory add --kind <fact|decision|procedure|preference> --text "..." [--reason "..."] [--scope stack --stack <slug>] [--quote "..."]');
+        // The record is in force at once, so this is a person's decision like confirm: an agent's shell, which has no
+        // terminal, cannot make a record of its own active this way (it proposes with remember instead).
+        if (!interactive) throw new Failure('Adding a record puts it in force at once, which is your decision: run keepplain memory add in a terminal. An agent proposes a record with the remember tool, and you decide on it.');
         const db = await openMemory(file);
         try {
-            const done = personAdd(db, { kind, text, reason: flag(args, 'reason'), scope: flag(args, 'scope') ?? 'project', stack: flag(args, 'stack'), quote: flag(args, 'quote') }, { project: project(), newScan: privacyScan });
+            const done = personAdd(db, { kind, text, reason: flag(args, 'reason'), scope: flag(args, 'scope') ?? 'project', stack: flag(args, 'stack'), quote: flag(args, 'quote') }, { project: project(), newScan: privacyScan, note: noteEnv() });
             if (done.error) throw new Failure(done.error);
 
             return out({ id: done.record.id, status: done.record.status }, `Added #${done.record.id}, in force.`);
@@ -143,24 +164,33 @@ export async function main(args, { json = false, home = keepplainHome(), Failure
                 if (answer !== 'yes' && answer !== 'y') return console.log('Left waiting.');
                 return console.log(`Accepted ${acceptAllSite(db, { note })} rule(s) from the site.`);
             }
+            // In a project's folder, what waits for that project; with --all, or in a folder that is no project, what
+            // waits in every project, each named, so nothing proposed elsewhere is left where the person never looks.
             const p = project();
-            const candidates = inbox(db, keysOf(db, p), stacks()).candidates.filter((m) => m.source !== 'site');
-            if (!candidates.length && !pendingSite) return console.log('The memory holds no records waiting for your decision.');
+            const everywhere = args.includes('--all') || !p;
+            const waiting = waitingAll(db);
+            const candidates = everywhere ? waiting : inbox(db, keysOf(db, p), stacks()).candidates.filter((m) => m.source !== 'site');
+            const elsewhere = waiting.length - candidates.length;
+            if (!candidates.length && !pendingSite) return console.log(elsewhere > 0 ? `Nothing waits for your decision in ${p.name}. ${elsewhere} record(s) wait in other projects: keepplain memory review --all` : 'The memory holds no records waiting for your decision.');
             let kept = 0;
             let dropped = 0;
             if (candidates.length) {
-                console.log(`${candidates.length} record(s) waiting. For each: keep, drop, or skip.`);
+                console.log(`${candidates.length} record(s) waiting${everywhere ? ' in every project' : ''}. For each: keep, drop, or skip.`);
                 for (const m of candidates) {
                     const fresh = shown(db, m.id);
                     if (!fresh || fresh.status !== 'candidate') continue;
-                    console.log(`\n${describe(fresh)}`);
+                    // With the record it would replace, when it names one: keeping it switches that one off.
+                    console.log(`\n${everywhere ? `${m.project_name ?? (fresh.scope === 'stack' ? `stack ${fresh.stack}` : fresh.scope)}\n` : ''}${describe({ ...fresh, replaces_record: m.replaces_record })}`);
                     const answer = String(await ask('keep / drop / skip (k/d/s)? ')).trim().toLowerCase();
                     if (answer === 'k' || answer === 'keep') {
                         const done = confirm(db, m.id, { way: 'cli', note, version: fresh.version });
                         if (done.ok) {
-                            captureMainBranch(db, m.id, root());
+                            // The "check" mark's anchors are read in the record's own repository: this folder's for a
+                            // review of one project, the project's last seen folder for a review of all (when it is there).
+                            const at = everywhere ? (m.project_root && existsSync(m.project_root) ? m.project_root : null) : root();
+                            if (at) captureMainBranch(db, m.id, at);
                             kept++;
-                        } else console.log(`  not kept (${done.why}).`);
+                        } else console.log(`  keep did nothing (${done.why}).`);
                     } else if (answer === 'd' || answer === 'drop') {
                         if (archive(db, m.id, { reason: 'rejected', session: note }).ok) dropped++;
                     } // anything else: skip, it stays a candidate.
@@ -171,7 +201,7 @@ export async function main(args, { json = false, home = keepplainHome(), Failure
                 if (answer === 'yes' || answer === 'y') kept += acceptAllSite(db, { note });
             }
 
-            return console.log(`\nKept ${kept}, dropped ${dropped}, the rest left waiting.`);
+            return console.log(`\nkeep: ${kept}, drop: ${dropped}, the rest left waiting.${elsewhere > 0 ? ` ${elsewhere} more wait in other projects: keepplain memory review --all` : ''}`);
         } finally {
             db.close();
         }
@@ -188,12 +218,12 @@ export async function main(args, { json = false, home = keepplainHome(), Failure
             if (record.status !== 'candidate') throw new Failure(record.status === 'active' ? `#${id} is in force already.` : `#${id} is in the archive (${record.archive_reason ?? record.status}).`);
             console.log(describe(record));
             const answer = String(await ask('Keep it? Every new session in its project will start with it. Type yes: ')).trim().toLowerCase();
-            if (answer !== 'yes' && answer !== 'y') return console.log('Not kept: it stays a candidate.');
+            if (answer !== 'yes' && answer !== 'y') return console.log('No keep: it stays a candidate.');
             const done = confirm(db, id, { way: 'cli', note: noteEnv(), version: record.version });
-            if (!done.ok) throw new Failure(`#${id} changed while you were deciding (${done.why}); nothing was kept.`);
+            if (!done.ok) throw new Failure(`#${id} changed while you were deciding (${done.why}), so keep did nothing.`);
             captureMainBranch(db, id, root());
 
-            return console.log(`Kept #${id}.`);
+            return console.log(`keep ${id} done.`);
         } finally {
             db.close();
         }
@@ -222,6 +252,8 @@ export async function main(args, { json = false, home = keepplainHome(), Failure
 
     if (what === 'pin' || what === 'unpin') {
         if (!/^\d{1,9}$/.test(id ?? '')) throw new Failure(`Which record: keepplain memory ${what} <number>.`);
+        // What stays in the memory is the person's to say (plan, section 6: an agent cannot pin): a terminal, as for archive.
+        if (!interactive) throw new Failure(`Pinning a record is your decision: run keepplain memory ${what} in a terminal.`);
         if (!existsSync(file)) throw new Failure(`There is no record #${id}.`);
         const db = await openMemory(file);
         try {
@@ -282,12 +314,12 @@ export async function main(args, { json = false, home = keepplainHome(), Failure
                 }
             }
 
-            return console.log(`\nArchived ${archived}, the rest kept.`);
+            return console.log(`\nArchived ${archived}, the rest stay in force.`);
         } finally {
             idx?.close();
             db.close();
         }
     }
 
-    throw new Failure(`memory takes list, add, review, confirm <number>, archive <number>, show <number>, pin <number>, unpin <number>, check <number>, forget or export: not "${what}".`);
+    throw new Failure(`memory takes list, add, review, confirm <number>, archive <number>, show <number>, pin <number>, unpin <number>, check <number>, forget, export or chat [on|off]: not "${what}".`);
 }

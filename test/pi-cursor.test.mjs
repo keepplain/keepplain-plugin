@@ -439,7 +439,8 @@ test('mcp-call fails with the reason: a tool that reports an error, one that doe
 
     const unknown = await cli(['mcp-call', 'delete_everything', '--agent=pi']);
     assert.equal(unknown.ok, false);
-    assert.match(unknown.out, /mcp-call takes one of search_my_work, get_task_context, get_session_excerpt, attach_session_to_task, search_coding_agent_sessions, get_coding_agent_session, find_coding_agent_failures\./);
+    // The memory's four tools are among them since Pi got the memory (answered on this computer, never by the site).
+    assert.match(unknown.out, /mcp-call takes one of search_my_work, get_task_context, get_session_excerpt, attach_session_to_task, remember, revise_memory, mark_turn, get_memory, search_coding_agent_sessions, get_coding_agent_session, find_coding_agent_failures\./);
 
     const odd = await cli(['mcp-call', 'search_coding_agent_sessions', '--stdin', '--agent=pi'], {}, '[1, 2]');
     assert.equal(odd.ok, false);

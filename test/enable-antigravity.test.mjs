@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { beforeEach, test } from 'node:test';
 import { promisify } from 'node:util';
-import { HOOK_EVENTS, hookSet, isOurs, SKILLS } from '../scripts/lib/antigravity-install.mjs';
+import { HOOK_EVENTS, hookSet, isOurs, isOurServer, SKILLS } from '../scripts/lib/antigravity-install.mjs';
 import { coders } from './helpers.mjs';
 
 const run = promisify(execFile);
@@ -116,6 +116,47 @@ test('a hooks.json it cannot read is left as it is, and the lines to add are pri
     assert.equal(readFileSync(hooksFile(), 'utf8'), '{ "broken": ');
     assert.match(r.out, /~\/\.gemini\/config\/hooks\.json could not be read \(a syntax error\), so it was left as it is\. Add these hooks to it by hand:/);
     assert.match(r.out, /"keepplain": \{\n\s+"SessionStart": \[/);
+});
+
+test('with the local index on, Antigravity gets this computer\'s own server next to the person\'s; without it, or disabled, ours goes', async () => {
+    const serversFile = join(gemini(), 'config', 'mcp_config.json');
+    mkdirSync(join(gemini(), 'config'), { recursive: true });
+    mkdirSync(join(dir, 'kp'), { recursive: true });
+    const theirs = { fs: { command: 'npx', args: ['-y', '@modelcontextprotocol/server-filesystem', '/work'], disabled: false } };
+
+    // Off: no server of ours, and the file Antigravity leaves empty until a server is added is not touched.
+    writeFileSync(serversFile, '');
+    assert.equal((await cli(['enable', '--yes', '--agent=antigravity'])).ok, true);
+    assert.equal(readFileSync(serversFile, 'utf8'), '');
+
+    // On: the program's own server over stdio, told which agent starts it, in the shape `agy mcp add` writes.
+    writeFileSync(join(dir, 'kp', 'local.json'), JSON.stringify({ enabled: true }));
+    writeFileSync(serversFile, JSON.stringify({ mcpServers: theirs }));
+    const on = await cli(['enable', '--yes', '--agent=antigravity']);
+    assert.equal(on.ok, true, on.out);
+    assert.match(on.out, /Antigravity: KeepPlain's server is in ~\/\.gemini\/config\/mcp_config\.json as this computer's keepplain \(memory and your work, no sign-in\)/);
+    const { keepplain, ...rest } = json(serversFile).mcpServers;
+    assert.deepEqual(rest, theirs, 'the person\'s own server stays as it was');
+    assert.equal(isOurServer(keepplain), true);
+    assert.deepEqual(keepplain.args.slice(-2), ['mcp', '--agent=antigravity']);
+    assert.equal(keepplain.disabled, false);
+
+    // The person switched it off in Antigravity: laying it out again leaves that as they set it.
+    writeFileSync(serversFile, JSON.stringify({ mcpServers: { ...theirs, keepplain: { ...keepplain, disabled: true } } }));
+    assert.equal((await cli(['enable', '--yes', '--agent=antigravity'])).ok, true);
+    assert.equal(json(serversFile).mcpServers.keepplain.disabled, true);
+
+    assert.equal((await cli(['disable', '--yes', '--agent=antigravity'])).ok, true);
+    assert.deepEqual(json(serversFile), { mcpServers: theirs }, 'only the person\'s own server is left');
+
+    // A server under our name that someone else made (the site's, added by hand) is theirs: left, and said.
+    const byHand = { keepplain: { serverUrl: 'https://keepplain.com/mcp' } };
+    writeFileSync(serversFile, JSON.stringify({ mcpServers: byHand }));
+    const kept = await cli(['enable', '--yes', '--agent=antigravity']);
+    assert.match(kept.out, /has a server named keepplain that someone else made, so it was left as it is/);
+    assert.deepEqual(json(serversFile), { mcpServers: byHand });
+    assert.equal((await cli(['disable', '--yes', '--agent=antigravity'])).ok, true);
+    assert.deepEqual(json(serversFile), { mcpServers: byHand });
 });
 
 test('Antigravity is not found without agy or a folder of its surfaces', async () => {

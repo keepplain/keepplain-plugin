@@ -26,7 +26,7 @@ before(async () => {
     mkdirSync(join(dir, 'node_modules', 'typebox'), { recursive: true });
     writeFileSync(join(dir, 'node_modules', 'typebox', 'package.json'), JSON.stringify({ name: 'typebox', type: 'module', exports: './index.js' }));
     writeFileSync(join(dir, 'node_modules', 'typebox', 'index.js'), `const t = (type) => (options = {}) => ({ type, ...options });
-export const Type = { String: t('string'), Integer: t('integer'), Optional: (schema) => ({ ...schema, optional: true }), Array: (items, options = {}) => ({ type: 'array', items, ...options }), Object: (properties) => ({ type: 'object', properties }) };
+export const Type = { String: t('string'), Integer: t('integer'), Boolean: t('boolean'), Optional: (schema) => ({ ...schema, optional: true }), Array: (items, options = {}) => ({ type: 'array', items, ...options }), Object: (properties) => ({ type: 'object', properties }) };
 `);
     // The program: logs its call, answers with what the scenario says for it.
     writeFileSync(cli, `import { appendFileSync } from 'node:fs';
@@ -112,7 +112,7 @@ test('what the extension registers: nine commands, five events and the library\'
     const pi = fakePi();
     assert.deepEqual([...pi.commands.keys()], ['keepplain:build', 'keepplain:auto', 'keepplain:login', 'keepplain:logout', 'keepplain:use', 'keepplain:share', 'keepplain:rules', 'keepplain:lookup', 'keepplain:handoff']);
     for (const [, command] of pi.commands) assert.ok(command.description.length > 10);
-    assert.deepEqual([...pi.events.keys()].sort(), ['agent_settled', 'before_agent_start', 'session_shutdown', 'session_start']);
+    assert.deepEqual([...pi.events.keys()].sort(), ['agent_settled', 'before_agent_start', 'input', 'session_shutdown', 'session_start']);
     assert.deepEqual([...pi.tools.keys()], ['search_my_work', 'get_task_context', 'get_session_excerpt', 'attach_session_to_task', 'search_coding_agent_sessions', 'get_coding_agent_session', 'find_coding_agent_failures']);
 
     const search = pi.tools.get('search_coding_agent_sessions');
@@ -325,6 +325,53 @@ test('the library\'s tools ask the site through keepplain mcp-call, with what th
 
     // A failed call fails the tool with the reason: Pi shows it to the model, which goes on with the task.
     await assert.rejects(pi.tools.get('find_coding_agent_failures').execute('call-2', { query: 'hydration mismatch' }, undefined, undefined, c), /Not connected to KeepPlain: run \/keepplain:login\./);
+});
+
+test('a message that is the person\'s decision on a record of the memory is answered and stopped before the model; any other goes on', async () => {
+    scenario([{ match: '^hook pi reply', out: '{"decision":"block","reason":"KeepPlain memory: keep 3 done. New sessions in this project start with it."}\n' }]);
+    const pi = fakePi();
+    const c = fakeCtx();
+    const input = pi.events.get('input');
+
+    assert.deepEqual(await input({ text: ' keep 3 ', source: 'interactive' }, c), { action: 'handled' });
+    assert.deepEqual(called(), ['hook pi reply']);
+    assert.equal(JSON.parse(calls()[0].input).prompt, 'keep 3');
+    assert.deepEqual(said(c), ['KeepPlain memory: keep 3 done. New sessions in this project start with it.']);
+
+    // Not one command, or a message the extension sent itself: the program is not even asked.
+    writeFileSync(log, '');
+    for (const event of [{ text: 'keep 3 and run the tests', source: 'interactive' }, { text: 'Keep the old name', source: 'interactive' }, { text: 'drop', source: 'interactive' }, { text: 'keep 3', source: 'extension' }]) {
+        assert.equal(await input(event, c), undefined, event.text);
+    }
+    assert.deepEqual(called(), []);
+
+    // A command the hook does not take (nothing was listed in this session): it goes on to the model as typed.
+    scenario([{ match: '^hook pi reply', out: '' }]);
+    assert.equal(await input({ text: 'drop all', source: 'interactive' }, c), undefined);
+    assert.deepEqual(called(), ['hook pi reply']);
+});
+
+test('with the local index on the extension brings the memory\'s four tools, and says itself which session calls them', async () => {
+    const { piExtension } = await import('../scripts/lib/plugin.mjs');
+    const source = readFileSync(fileURLToPath(new URL('../pi/extensions/keepplain.js', import.meta.url)), 'utf8');
+    // Off (the default) lays out none of them: the seven tools the first test lists are all there is.
+    assert.match(piExtension(source, [process.execPath, cli]), /^const MEMORY = false;$/m);
+    writeFileSync(join(dir, 'keepplain-memory.js'), piExtension(source, [process.execPath, cli], true));
+    const withMemory = await import(pathToFileURL(join(dir, 'keepplain-memory.js')).href);
+    const tools = new Map();
+    withMemory.default({ registerCommand: () => {}, on: () => {}, registerTool: (def) => tools.set(def.name, def) });
+    assert.deepEqual([...tools.keys()].slice(-4), ['remember', 'revise_memory', 'mark_turn', 'get_memory']);
+    assert.equal(tools.size, 11);
+    // The model is not asked for the session: a guessed id would tie the record to nothing.
+    assert.deepEqual(Object.keys(tools.get('remember').parameters.properties), ['kind', 'text', 'quote', 'reason', 'scope', 'stack', 'when', 'anchors', 'same_as', 'replaces']);
+
+    scenario([{ match: '^mcp-call remember', out: '{"id":4,"status":"candidate","next":"Recorded as candidate #4."}\n' }, { match: '^mcp-call get_memory', code: 1, err: 'The memory is kept on this computer by the installed KeepPlain program with its index on: run keepplain index on.' }]);
+    const c = fakeCtx();
+    const result = await tools.get('remember').execute('call-1', { kind: 'procedure', text: 'Deploys go out only from the release branch.', quote: 'нет, деплоим только из release' }, undefined, undefined, c);
+    assert.equal(result.content[0].text, '{"id":4,"status":"candidate","next":"Recorded as candidate #4."}');
+    assert.deepEqual(called(), ['mcp-call remember --stdin --agent=pi']);
+    assert.deepEqual(JSON.parse(calls()[0].input), { kind: 'procedure', text: 'Deploys go out only from the release branch.', quote: 'нет, деплоим только из release', session_id: 'sess-1', client: 'pi_plugin' });
+    await assert.rejects(tools.get('get_memory').execute('call-2', { id: 4 }, undefined, undefined, c), /keepplain index on/);
 });
 
 test('/keepplain:lookup asks the library for the person to read, and wants a question', async () => {

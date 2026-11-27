@@ -154,7 +154,7 @@ export function pluginFiles(sources, { program, version, site, mcp = {}, local =
         keywords: ['pi-package'],
         pi: { extensions: ['./extensions/keepplain.js'] },
     });
-    files['pi/extensions/keepplain.js'] = piExtension(source('pi/extensions/keepplain.js'), program);
+    files['pi/extensions/keepplain.js'] = piExtension(source('pi/extensions/keepplain.js'), program, local);
 
     for (const [path, text] of Object.entries(sources)) {
         if (path.startsWith('skills/')) files[path] = claudeSkill(text, claudeRun, windows);
@@ -176,12 +176,14 @@ const NOT_INSTALLED = (upload) => `- If the command is not found, KeepPlain was 
  * Pi's extension with the program that runs keepplain written into its PROGRAM line, and no other way to start it: the
  * script of the repository, which the file falls back to, is not there.
  */
-function piExtension(text, program) {
+export function piExtension(text, program, local = false) {
     const line = 'const PROGRAM = null;';
     const fallback = "const program = () => PROGRAM ?? [NODE, join(HERE, '..', '..', 'scripts', 'keepplain.mjs')];";
-    if (!text.includes(line) || !text.includes(fallback)) throw new Error("The plugin's pi/extensions/keepplain.js has no PROGRAM line to lay out.");
+    // With the local index on, the extension registers the memory's tools (the program answers them on this computer).
+    const memory = 'const MEMORY = false;';
+    if (!text.includes(line) || !text.includes(fallback) || !text.includes(memory)) throw new Error("The plugin's pi/extensions/keepplain.js has no PROGRAM line to lay out.");
 
-    return text.replace(line, `const PROGRAM = ${JSON.stringify(program)};`).replace(fallback, 'const program = () => PROGRAM;');
+    return text.replace(line, `const PROGRAM = ${JSON.stringify(program)};`).replace(fallback, 'const program = () => PROGRAM;').replace(memory, `const MEMORY = ${local ? 'true' : 'false'};`);
 }
 
 /** A hooks module with the installed program written into its PROGRAM line: the script it falls back to is not there. */

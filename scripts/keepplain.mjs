@@ -287,6 +287,8 @@ function help() {
         ['nudge [on|off]', 'the suggestion to share a session that used the library'],
         ['mcp', 'the MCP server of this computer: work memory from the local index, the library from the site (stdio)'],
         ['memory [list|confirm <number>]', 'what the agents remember of this project: the records waiting for your decision and in force; confirm asks at the keyboard'],
+        ['memory review', 'the records the agents proposed, one at a time: keep, drop or skip, asked at the keyboard'],
+        ['memory chat [on|off]', 'have an agent name each record as it proposes it, for your "keep N" in its chat (off by default: agents propose silently, and what waits is listed at the start of a session and in memory review)'],
         ['index [status|on|off] [--rebuild]', "the local index of this computer's sessions: build it, see it, or let the agents keep it up to date"],
         ['handoff [agent] [--open]', "a brief of this session for another agent here: in the clipboard and a file, with the command to start it"],
         ['handoff on|off|<percent>', 'the offer to continue elsewhere when a limit passes the percent (90 by default)'],
@@ -1346,15 +1348,19 @@ async function teamRulesCheck() {
 async function rulesFetch() {
     if (!token || !rulesOn(site)) return;
     try {
-        const entry = await fetchRules(site, projectRoot(option('cwd') || process.cwd()), (path, headers) => signedGet(path, headers, 5000));
+        const root = projectRoot(option('cwd') || process.cwd());
+        const entry = await fetchRules(site, root, (path, headers) => signedGet(path, headers, 5000));
         // The site's rules go into the memory as candidates (plan, stage M2): given to no session until the person
         // accepts them. Only the installed program, as Bun runs it, has the memory store; under Node this does nothing.
         if (globalThis.Bun && Array.isArray(entry?.records) && entry.records.length) {
-            const { memoryPath, openMemory } = await import('./local/memory-store.mjs');
+            const { memoryPath, openMemory, projectKeys } = await import('./local/memory-store.mjs');
             const { ingestSiteRules } = await import('./local/memory-records.mjs');
             const db = await openMemory(memoryPath(credentialsHome()));
             try {
-                ingestSiteRules(db, entry.records);
+                // A team's rules are kept for this repository's project only; its key is noted, so its sessions find them.
+                const project = projectOf(root);
+                if (project) projectKeys(db, project);
+                ingestSiteRules(db, entry.records, { project });
             } finally {
                 db.close();
             }
@@ -2387,7 +2393,9 @@ function localWorkContext(detectRepository = true) {
 }
 
 async function mcpCall(tool) {
-    const tools = [...MEMORY_TOOLS, 'search_coding_agent_sessions', 'get_coding_agent_session', 'find_coding_agent_failures'];
+    // The memory's own tools (scripts/local/mcp.mjs, RECORDS): this computer's only, never the site's.
+    const RECORD_TOOLS = ['remember', 'revise_memory', 'mark_turn', 'get_memory'];
+    const tools = [...MEMORY_TOOLS, ...RECORD_TOOLS, 'search_coding_agent_sessions', 'get_coding_agent_session', 'find_coding_agent_failures'];
     if (!tools.includes(tool)) throw new Failure(`mcp-call takes one of ${tools.join(', ')}.`);
     let params;
     try {
@@ -2396,6 +2404,15 @@ async function mcpCall(tool) {
         throw new Failure('The arguments of a tool are a JSON object: --json=\'{"query": "…"}\', or on stdin with --stdin.');
     }
     if (!params || typeof params !== 'object' || Array.isArray(params)) throw new Failure('The arguments of a tool are a JSON object.');
+
+    // The memory's records are kept on this computer and nowhere else: the installed program with its index on answers
+    // (an agent without servers of its own, Pi, gets remember and the rest this way, from tools its extension registers).
+    if (RECORD_TOOLS.includes(tool)) {
+        if (!globalThis.Bun || !(await import('./local/cli.mjs')).localOn()) throw new Failure('The memory is kept on this computer by the installed KeepPlain program with its index on: run keepplain index on.');
+        const answer = await (await import('./local/mcp.mjs')).callRecord(credentialsHome(), tool, params, { agent: AGENT.id });
+        if (answer.isError) throw new Failure(answer.content[0].text);
+        return console.log(answer.content[0].text);
+    }
 
     if (MEMORY_TOOLS.includes(tool)) params = memoryArguments(tool, params, localWorkContext(tool === 'search_my_work' && params.scope !== 'all'));
 
@@ -2449,7 +2466,9 @@ async function localMcp() {
     if (!ready.ok) throw new Failure(ready.why);
     const { serve, siteLibrary } = await import('./local/mcp.mjs');
     const client = { name: AGENT.id === 'pi' ? 'pi-coding-agent' : AGENT.client, version: VERSION };
-    await serve({ home: credentialsHome(), version: VERSION, library: siteLibrary({ site, token, request, client }) });
+    // --agent, when the agent's own entry names it (Antigravity's, lib/antigravity-install.mjs): what the server tells
+    // the agent about confirming a record turns on whether that agent's chat can take the person's reply.
+    await serve({ home: credentialsHome(), version: VERSION, library: siteLibrary({ site, token, request, client }), agent: option('agent') ?? null });
 }
 
 /** The Stop hook's suggestion to share a session that used the library (lib/nudge.mjs): on by default. */

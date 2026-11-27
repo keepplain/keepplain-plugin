@@ -35,7 +35,7 @@ import { hooksInstalled, hooksSupported, installHooks as installAgentHooks, remo
 import { READERS, readerAgents } from './readers/index.mjs';
 import { detectAgents as pluginAgents, findProgram, installedPlugins, manualMcpServers, piPackageDir, removeMcpServer, runCli } from './agents.mjs';
 import { autoMode, inBackground, setAutoMode } from './auto.mjs';
-import { manualHookLines as antigravityHookLines, installAntigravity, SKILLS as ANTIGRAVITY_SKILLS, uninstallAntigravity } from './antigravity-install.mjs';
+import { manualHookLines as antigravityHookLines, manualServerLines as antigravityServerLines, installAntigravity, SKILLS as ANTIGRAVITY_SKILLS, uninstallAntigravity } from './antigravity-install.mjs';
 import { manualHookLines as cursorHookLines, installCursor, SKILLS as CURSOR_SKILLS, uninstallCursor } from './cursor-install.mjs';
 import { hooksOf, installedHooks, installHooks, manualHookLines, removeHooks, TRAILER } from './githooks.mjs';
 import { home, savedUsername, writePrivate } from './credentials.mjs';
@@ -577,18 +577,26 @@ function installPlugin(agent, ours, { quiet = false, site, version, mcp = {} } =
 
 /** Cursor's hooks, skills and library entry, written into ~/.cursor; what could not be is said, with the lines to add. */
 function installCursorFiles({ site, version, mcp }) {
-    const files = pluginFiles(pluginSources(), { program: selfProgram(), version, site, mcp });
+    const program = selfProgram();
+    const local = localOn();
+    const files = pluginFiles(pluginSources(), { program, version, site, mcp, local });
     const run = cursorRun();
     const before = readChoices().cursor ?? {};
-    const done = installCursor({ files, run, server: mcp.cursor === false ? null : `${site}/mcp` });
+    // With the local index on, Cursor's KeepPlain server is this computer's `keepplain mcp` (stdio), which carries the
+    // memory tools and signs in to nothing; a user-level server is auto-approved by the Cursor CLI. Off, it is the site's
+    // remote server (browser OAuth), as Claude Code's and Codex's are (lib/plugin.mjs).
+    const server = mcp.cursor === false ? null : local ? { command: program[0], args: [...program.slice(1), 'mcp'] } : `${site}/mcp`;
+    const done = installCursor({ files, run, server });
     // The entry we added stays ours after a later run finds it there.
     writeChoices({ ...readChoices(), cursor: { version, mcp: done.mcp === 'added' || before.mcp === 'added' ? 'added' : done.mcp } });
 
     const notes = [];
     for (const folder of done.skipped) notes.push(`Cursor: ~/.cursor/skills/${folder} was made by someone else, so it was left as it is: /${folder} is not KeepPlain's.`);
     if (done.hooks === 'unreadable') notes.push(`Cursor: ~/.cursor/hooks.json could not be read (comments, or a syntax error), so it was left as it is. Add these hooks by hand:\n${cursorHookLines(run)}`);
-    if (done.mcp === 'added') notes.push('Cursor: the library is in ~/.cursor/mcp.json. Open Cursor → Settings → MCP → keepplain and press Connect: it signs in through the browser.');
-    if (done.mcp === 'unreadable') notes.push(`Cursor: ~/.cursor/mcp.json could not be read, so the library was not added. Add this server by hand: {"mcpServers": {"keepplain": {"url": "${site}/mcp"}}}`);
+    if (done.mcp === 'added' && local) notes.push("Cursor: KeepPlain's server is in ~/.cursor/mcp.json as this computer's keepplain (memory and your work, no sign-in). Reload Cursor to load it.");
+    if (done.mcp === 'added' && !local) notes.push('Cursor: the library is in ~/.cursor/mcp.json. Open Cursor → Settings → MCP → keepplain and press Connect: it signs in through the browser.');
+    if (done.mcp === 'unreadable' && local) notes.push(`Cursor: ~/.cursor/mcp.json could not be read, so the server was not added. Add it by hand: {"mcpServers": {"keepplain": {"command": ${JSON.stringify(program[0])}, "args": ${JSON.stringify([...program.slice(1), 'mcp'])}}}}`);
+    if (done.mcp === 'unreadable' && !local) notes.push(`Cursor: ~/.cursor/mcp.json could not be read, so the library was not added. Add this server by hand: {"mcpServers": {"keepplain": {"url": "${site}/mcp"}}}`);
 
     return notes;
 }
@@ -596,10 +604,15 @@ function installCursorFiles({ site, version, mcp }) {
 /** Antigravity's hooks and skills, written into ~/.gemini; what could not be is said, with the lines to add. */
 function installAntigravityFiles({ site, version, mcp }) {
     const files = pluginFiles(pluginSources(), { program: selfProgram(), version, site, mcp });
-    const done = installAntigravity({ files, program: selfProgram() });
+    // With the local index on, Antigravity gets this computer's `keepplain mcp` (stdio, no sign-in): the memory's tools
+    // and the person's own work. The site's remote server is still not added (its sign-in in Antigravity is unknown).
+    const done = installAntigravity({ files, program: selfProgram(), local: localOn() });
     writeChoices({ ...readChoices(), antigravity: { version } });
 
     const notes = [];
+    if (done.server === 'added') notes.push("Antigravity: KeepPlain's server is in ~/.gemini/config/mcp_config.json as this computer's keepplain (memory and your work, no sign-in). Start a new conversation to load it.");
+    if (done.server === 'kept') notes.push('Antigravity: ~/.gemini/config/mcp_config.json has a server named keepplain that someone else made, so it was left as it is: the memory\'s tools are not in Antigravity.');
+    if (done.server === 'unreadable') notes.push(`Antigravity: ~/.gemini/config/mcp_config.json could not be read, so the server was not added. Add it by hand:\n${antigravityServerLines(selfProgram())}`);
     for (const folder of done.skipped) notes.push(`Antigravity: ~/.gemini/antigravity-cli/skills/${folder} was made by someone else, so it was left as it is: /${folder} is not KeepPlain's.`);
     if (done.hooks === 'unreadable') notes.push(`Antigravity: ~/.gemini/config/hooks.json could not be read (a syntax error), so it was left as it is. Add these hooks to it by hand:\n${antigravityHookLines(selfProgram())}`);
 

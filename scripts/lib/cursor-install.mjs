@@ -6,7 +6,8 @@
  *
  *   ~/.cursor/hooks.json          the five hooks, next to whatever else is there: `<program> hook cursor <event>`
  *   ~/.cursor/skills/keepplain-<name>/SKILL.md   /keepplain-build, -auto, -login, -logout, -use, -share, -rules and the library's lookup
- *   ~/.cursor/mcp.json            the library, as a remote server (Cursor signs in to it through the browser: OAuth)
+ *   ~/.cursor/mcp.json            the KeepPlain server: the site's remote server (browser OAuth) with the index off, or
+ *                                 the local stdio `keepplain mcp` (the memory tools, no sign-in) with the index on
  *
  * Only what is ours is ever changed: our hook entries are found by their command (`… hook cursor <event>`), our skills by
  * their names, the server by the name keepplain. A file this cannot read (comments, a syntax error) is left alone, and
@@ -51,8 +52,9 @@ export function hookEntries(run) {
 
 /**
  * Puts the hooks, skills and (when asked) the library into ~/.cursor. $files: the plugin's files by path
- * (`cursor/skills/<name>/SKILL.md`); $run: the program's command line; $server: the library's address, or null to leave
- * mcp.json alone. Returns what was done: {hooks, skills, skipped, mcp}: hooks and mcp are 'added', 'updated', 'kept' or
+ * (`cursor/skills/<name>/SKILL.md`); $run: the program's command line; $server: the site's URL (remote) or {command,
+ * args} (the local stdio server), or null to leave mcp.json alone. Returns what was done: {hooks, skills, skipped, mcp}:
+ * hooks and mcp are 'added', 'updated', 'kept' or
  * 'unreadable'; skills the folders written; skipped the folders under our names that someone else made, left as they are.
  */
 export function installCursor({ files, run, server = null, env = process.env }) {
@@ -88,17 +90,29 @@ export function installCursor({ files, run, server = null, env = process.env }) 
     }
 
     if (server) {
+        // $server is the site's URL (a remote OAuth server) or, with the local index on, {command, args} — the stdio
+        // `keepplain mcp` of this computer, which carries the memory tools (remember/get_memory) and is signed in to
+        // nothing. A user-level server is auto-approved by the Cursor CLI.
+        const entry = typeof server === 'string' ? { url: server } : { ...server };
         const mcp = readJson(where.mcp);
         if (mcp.unreadable) done.mcp = 'unreadable';
-        else if (Object.values(mcp.data.mcpServers ?? {}).some((s) => sameServer(s?.url, server))) done.mcp = 'kept';
+        else if (sameServerEntry(mcp.data.mcpServers ?? {}, entry)) done.mcp = 'kept';
         else {
-            mcp.data.mcpServers = { ...(mcp.data.mcpServers ?? {}), 'keepplain': { url: server } };
+            mcp.data.mcpServers = { ...(mcp.data.mcpServers ?? {}), 'keepplain': entry };
             writeJson(where.mcp, mcp.data);
             done.mcp = 'added';
         }
     }
 
     return done;
+}
+
+/** Whether ~/.cursor/mcp.json already holds $entry: a remote by its url (under any name), a local stdio by command+args. */
+function sameServerEntry(servers, entry) {
+    if (entry.url) return Object.values(servers).some((s) => sameServer(s?.url, entry.url));
+    const current = servers['keepplain'];
+
+    return current?.command === entry.command && JSON.stringify(current?.args ?? []) === JSON.stringify(entry.args ?? []);
 }
 
 /** Whether the SKILL.md at $file is ours: it names itself keepplain-<name>. A folder someone else made under that name is theirs. */

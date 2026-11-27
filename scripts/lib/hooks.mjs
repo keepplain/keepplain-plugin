@@ -63,7 +63,7 @@ import { shareCheckDue, takeNotices } from './share.mjs';
 import { keepUnsaid, pruneUnsaid, showsMessages, takeUnsaid, unsaidContext } from './unsaid.mjs';
 import { currentHead, projectOf, repositoryRoot } from './git.mjs';
 
-export const HOOK_EVENTS = ['session-start', 'prompt', 'stop', 'stop-failure', 'tool', 'session-end'];
+export const HOOK_EVENTS = ['session-start', 'prompt', 'reply', 'stop', 'stop-failure', 'tool', 'session-end'];
 
 /** Codex gives a SessionEnd hook three seconds at most (codex/hooks.json asks for all of them). */
 const CODEX_WAIT_MS = 2500;
@@ -198,9 +198,15 @@ async function dispatch(agent, name, { snapshot = agent !== 'codex', event = nul
             sweepPrepared();
             sessionStart({ ...context, memory: await memoryAtStart(context) });
         } else if (name === 'prompt') {
-            // A message that decides on a proposed record of the memory is answered here and goes no further.
-            if (!(await memoryDecision(context))) await prompt(context);
+            // A message that decides on a record of the memory is answered here and goes no further: `keep N` / `drop N`
+            // on a record this session's start listed to the person, or, with confirming in the chat turned on, on one
+            // the agent proposed in it. Not in Pi, whose prompt event (before_agent_start) cannot stop a message: its
+            // extension asks about one first, at its input event, with `reply` below.
+            if (agent === 'pi' || !(await memoryDecision(context))) await prompt(context);
         }
+        // Pi's input event: is this message the person's decision on a record? Answered and stopped by the extension
+        // when it is ({decision: 'block', reason}); nothing printed when it is not, and the message goes on.
+        else if (name === 'reply') await memoryDecision(context);
         else if (name === 'stop') stop(context);
         else if (name === 'stop-failure') stopFailure(context);
         else if (name === 'tool' && agent === 'cursor') cursorTool(context);
@@ -299,14 +305,23 @@ async function memoryAtStart({ event, agent, id }) {
     try {
         const { localOn } = await import('../local/cli.mjs');
 
-        // With the local index on, the agent's KeepPlain server is this program's, which has the memory's tools.
-        return await (await import('../local/memory-hooks.mjs')).memoryAtStart({ agent, session: id, cwd: event.cwd, tools: localOn() });
+        // With the local index on, the agent's KeepPlain server is this program's, which has the memory's tools. Where the
+        // person sees this start's message (sessionStart below decides the same way), the waiting records are listed to
+        // them, to be answered with `keep N` / `drop N`; elsewhere they are only counted.
+        const visible = !reads(agent) && showsMessages(agent, event, sessionFile(event, agent, id));
+
+        return await (await import('../local/memory-hooks.mjs')).memoryAtStart({ agent, session: id, cwd: event.cwd, tools: localOn(), visible, source: event.source ?? null });
     } catch {
         return null;
     }
 }
 
-/** A prompt that is the person's `keep`, `keep N` or `drop N`: answered to them, stopped, true. False for any other. */
+/**
+ * A prompt that is the person's `keep`, `keep N`, `drop N`, `keep all` or `drop all`: answered to them, stopped, true.
+ * False for any other, and for these too in a session where no record came before the person (memoryCommand): its start
+ * listed none, and the agent's proposals count only with confirming in the chat turned on (`keepplain memory chat on`).
+ * Such a message then goes to the model as it is.
+ */
 async function memoryDecision({ event, agent, id }) {
     if (!globalThis.Bun || typeof event.prompt !== 'string') return false;
     try {
@@ -388,8 +403,12 @@ function provenanceAtPrompt({ event, agent, site }) {
 
 const signedIn = (site) => process.env.KEEPPLAIN_TOKEN || process.env.CLAUDE_PLUGIN_OPTION_TOKEN || savedToken(site);
 
-/** The agents whose rules move to the memory store (plan, stage M2): the memory tools and `keep N` work for these. */
-const memoryAgent = (agent) => agent === 'claude-code' || agent === 'codex';
+/**
+ * The agents whose rules move to the memory store (plan, stage M2), as scripts/local/memory-hooks.mjs lists them
+ * (MEMORY_AGENTS; not imported here, since that file is the installed program's and this one also runs under Node):
+ * they get the records and the memory's tools. `keep N` works in all of them but Antigravity.
+ */
+const memoryAgent = (agent) => ['claude-code', 'codex', 'cursor', 'pi', 'antigravity'].includes(agent);
 
 /**
  * The memory's records this prompt is about (scripts/local/memory-hooks.mjs, memoryAtPrompt), for a memory agent: where
@@ -426,6 +445,10 @@ async function prompt({ event, agent, site, id, agentArgs }) {
         if (Object.keys(out).length) console.log(JSON.stringify(out));
         return;
     }
+    // A `keep N` / `drop N` that decides on a proposed record was already caught by memoryDecision in dispatch (it stops
+    // the prompt with {continue:false, user_message} and this is not reached); here the prompt is a real one. The memory's
+    // records and the remember instructions are delivered at the real session-start (its additional_context); this
+    // first-prompt fallback carries no memory so it never marks records fed without delivering them.
     const first = id && !readCursorSidecar(id)?.prompts?.length;
     noteCursorEvent('prompt', event);
     if (first) sessionStart({ event, agent, site, id, agentArgs }, false);
