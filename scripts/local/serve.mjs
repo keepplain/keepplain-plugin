@@ -1,0 +1,922 @@
+/**
+ * `keepplain serve --stdio`: the one long-lived process the KeepPlain app (keepplain-desktop) gets its data through
+ * (docs/local-app-plan.md on the site, section 2 and stage L3). JSON-RPC 2.0 on stdin and stdout, one message a line, as
+ * `keepplain mcp` speaks; no port. It lives while stdin is open and keeps its stores open meanwhile, so a screen asking
+ * again does not start the program again. Only the installed program (Bun) runs it: under Node it refuses at start.
+ *
+ * Methods are kept in groups (METHODS below), each over a store the server holds open: the memory's (memory.db) here;
+ * search, sessions, tasks and the index's own state in serve-index.mjs, over the local index (local.db, store.mjs); the
+ * storage (space taken, clearing, keeping time) and the statistics of tokens and cost in serve-storage.mjs.
+ *
+ * ── Messages ────────────────────────────────────────────────────────────────────────────────────────────────────────
+ * A request: {"jsonrpc": "2.0", "id": 1, "method": "memory.inbox", "params": {}}. params is an object, or left out.
+ * The answer: {"jsonrpc": "2.0", "id": 1, "result": {...}} or {"jsonrpc": "2.0", "id": 1, "error": {code, message, data?}}.
+ * Requests are answered one at a time, in the order they came; none takes long (what does, an index run, a count of
+ * what waits, runs in a process of its own and is told by notifications). A message without an id (a notification) is
+ * ignored: nothing is done, nothing is answered. A batch (a JSON array) is not taken.
+ * The server sends notifications of its own, lines without an id: {"jsonrpc": "2.0", "method": "index.progress",
+ * "params": {...}}. They come between answers, never inside one; the ones there are are listed under "Notifications".
+ * All times are ISO strings in UTC, or null.
+ *
+ * error.message is a sentence a person can be shown as it is. error.code:
+ *   -32700  the line is not JSON                          -32600  not a request (no method, a batch, params not an object)
+ *   -32601  no such method                                -32602  a parameter is missing or wrong; message says which
+ *   -32603  KeepPlain failed (message says how)
+ *   -32001  refused: decisions are not taken from an agent's shell (below); data: {variables: [names]}
+ *   -32002  no such record (or session, or task); data: {id}
+ *   -32003  stale: the record changed since the app showed it; data: {record} (as it is now: show it again)
+ *   -32004  the record is not in a state this decision applies to; data: {why, record}. why is its status (active,
+ *           candidate, archived, superseded) or: not_confirmed (takeBack of a record nobody confirmed), no_request
+ *           (declineArchive with no agent request open), not_flagged (clearCheck on a record with no mark), not_site
+ *           (acceptSite on a record that is not a site rule), not_asked (tasks.decide: data {why, session}), indexing
+ *           (storage.clear of the index while an index run holds it: data {why, run}; clear once it is over)
+ *   -32005  the index of this computer's sessions is not built yet; data: {built: false}. Every method of search,
+ *           sessions, tasks and stats answers it until the first index.run is done; index.status says how far it is.
+ *
+ * ── What a record looks like (Record) ────────────────────────────────────────────────────────────────────────────────
+ *   {id, status: candidate|active|superseded|archived, kind: fact|decision|procedure|preference,
+ *    scope: project|stack|everywhere, project: Project|null (for scope project), stack: slug|null,
+ *    text, reason|null, quote|null (the person's words it came from), quote_state: agent_said|verified|not_found|
+ *    person_said|null, version (the text's version: what a decision names), source: agent|person|site, agent|null (the
+ *    client that proposed it, as it named itself: claude_plugin, codex_plugin, ...), agent_name|null (that agent's name to
+ *    show), session_id|null (the session it was proposed in), site_id|null,
+ *    triggers: {keywords, paths}|null, replaces: id|null, superseded_by: id|null, check: {reason}|null (the "check"
+ *    mark: in force but not given until the person clears it), pinned, archive_reason|null, why it is in the archive:
+ *    rejected (the person turned the candidate down), taken_back (the person undid their confirmation: memory.takeBack,
+ *    or "drop N" in the chat), removed (the default of memory.archive) or the reason given there, expired and crowded_out
+ *    (a candidate nobody decided on, by time or by newer ones), revised (its agent dropped or rewrote it); superseded for
+ *    a record replaced. confirmed_by: app|cli|chat|null (how the person confirmed
+ *    it or added it: the app marks those not decided in the app), confirmed_version|null,
+ *    created_at, updated_at, confirmed_at: ISO time|null}
+ *   Project: {key, keys, name|null, root|null}: key and name and folder as last seen; keys, every key the project has had
+ *   (its origin's address, or its folder's path without one). A project is named by any of its keys in params.
+ *   InboxItem: Record & {replaces_record: Record|null (a replacement: the record it would switch off, shown beside it),
+ *   deferred_at: ISO|null (the person skipped this version)}.
+ *
+ * ── Methods ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+ * serve.hello {} → {server: "keepplain", version, protocol: 1, methods: [names], decisions: {allowed: true} |
+ *   {allowed: false, why, variables}}. Call it first: decisions.allowed false means this process was started from an
+ *   agent's environment and every decision below will be refused (-32001); reads still answer.
+ *
+ * Reads (never refused):
+ * memory.inbox {} → {candidates: [InboxItem], site: {count, records: [InboxItem]}, flagged: [InboxItem],
+ *   archive_requests: [InboxItem & {request: {at, session_id, reason, agent, agent_name}}], counts: Counts}. request.agent:
+ *   the agent that asked (an agent id: claude-code, codex, ...; null when neither it nor the index says). Everything
+ *   that waits for the person, every project at once: the agents' proposals (with the record a replacement would replace), the site's rules
+ *   as one group, records in force flagged "check", and agents' requests to archive a record in force. In each list what
+ *   the person has not looked at comes first, oldest first; what they skipped (memory.defer) after it.
+ * memory.list {project?: key, status?: "all" | status | [statuses] (default ["candidate", "active"]),
+ *   area?: "all" | "own" (default "all"), limit?: 1..1000 (default 200), offset?: 0..} → {records: [Record], total}.
+ *   Without project, every record of the memory. With it, what a session of that project is given or offered: its own
+ *   records, its stacks' (when its folder is on this computer) and everywhere's; area "own" keeps only its own. Waiting
+ *   first, then in force, then the rest; the newest first within each. -32602 for an unknown project.
+ * memory.get {id} → Record's details as `keepplain memory show --json` gives them (status first, text, reason, scope,
+ *   triggers, anchors, evidence with the quotes and their state, history: [{at, event, version, by, way, session_id,
+ *   text, note?, agent, agent_name}]) with project: Project|null. history[].way is how each step was taken: app, cli,
+ *   chat, mcp (an agent), rules-fetch (the site), disk, queue, turn. history[].agent: on a step an agent took (by
+ *   "agent": proposed, revised, rejected, archive_proposed), the agent id: as the agent named itself, else the one that
+ *   proposed the record, else the agent of the step's session in the index; null on the person's and the system's steps,
+ *   and where nothing says. event "unarchived" is memory.restore (note: what the record went back to). -32002 when there
+ *   is no such record.
+ * memory.counts {project?: key} → Counts: {waiting (the agents' candidates), site_waiting, active, flagged,
+ *   archive_requests, skipped (records in force that did not fit a session's budget: a sign to clean)}. With project, of
+ *   what its sessions are given (its records, its stacks', everywhere's), as memory.list; without, of the whole memory.
+ * memory.projects {} → {projects: [Project & {here: whether its folder is on this computer, stacks: [slug], counts:
+ *   Counts}]}. stacks: what its repository is built on (lib/stacks.mjs: laravel, php, nextjs, ...), read from its folder
+ *   when it is on this computer, [] otherwise: the stacks whose records its sessions are given, and those memory.add can
+ *   take for scope stack.
+ * memory.settings {} → {chat}: whether a `keep N` typed in an agent's chat decides (`keepplain memory chat`).
+ *
+ * Decisions (the person's; refused with -32001 in an agent's environment; each one written to the record's history with
+ * way "app"):
+ * memory.accept {id, version} → {record: Record, superseded: id|null}. Confirms a candidate as the app showed it: version
+ *   is the Record's version the person read, and a text changed since is not confirmed (-32003). A replacement, once
+ *   confirmed, switches the record it replaces to superseded (superseded names it).
+ * memory.reject {id, version} → {record}. A candidate to the archive (rejected). -32003 as for accept.
+ * memory.defer {id, version?} → {record}. Skip: nothing changes but its place in the inbox. A candidate or a record in
+ *   force (flagged, or with an archive request).
+ * memory.acceptSite {records: [{id, version}]} → {accepted: [id], refused: [{id, code, message}]}. Accepts the site's
+ *   rules the app listed, each at the version shown; one that changed or was decided meanwhile is refused alone and the
+ *   others are accepted. The site group's "accept all" passes every rule it shows; leaving one out keeps it waiting.
+ * memory.takeBack {id} → {record, restored: id|null}. Undoes a confirmation (of any way: app, cli, chat): the record goes
+ *   to the archive and, for a replacement, the record it superseded is in force again (restored). -32004 not_confirmed for
+ *   a record the person added themself: archive it instead.
+ * memory.archive {id, version?, reason?} → {record}. Takes a record of any status but archived out of use; reason (short
+ *   text, default "removed") is kept. With version, a text changed since is not archived (-32003). Also the "yes" to an
+ *   agent's archive request.
+ * memory.restore {id, version?} → {record, superseded: id|null}. Takes a record out of the archive, back to what it was
+ *   when it went there (its history says): a candidate turned down (rejected), expired or crowded out waits for the
+ *   person's decision again; a record that was in force (archived, or taken_back) is in force again, and if it replaces a
+ *   record in force now, that one is superseded again (superseded names it), as confirming it did. The undo of reject,
+ *   archive and takeBack. -32004 for a record not in the archive; with version, -32003 as for archive.
+ * memory.declineArchive {id} → {record}. Keeps a record an agent asked to archive: the request leaves the inbox.
+ * memory.clearCheck {id} → {record}. Clears the "check" mark: the record is given to sessions again.
+ * memory.pin {id, pinned: boolean} → {record}. A pinned record is never offered for the archive.
+ * memory.add {kind, text, reason?, quote?, scope?: project|stack|everywhere (default project), project?: key (required
+ *   for scope project; for scope stack, the project it is added from, kept as where it came from), stack?: slug
+ *   (required for scope stack: one of memory.projects' stacks, or any stack's slug)} → {record}. A record of the person's
+ *   own, in force at once. A stack's record is given to the sessions of every project on that stack. Text and reason go
+ *   through the same checks as an agent's (no links, no commands, no secrets: -32602 with the reason); a decision needs
+ *   its reason.
+ * memory.settings {chat: boolean} → {chat}. Turns confirming in the agent's chat on or off.
+ *
+ * ── The index: what its answers are made of ─────────────────────────────────────────────────────────────────────────
+ * The index (local.db) holds this computer's sessions of every agent, read by `keepplain index` from the agents' own
+ * files: each session's turns, its words for search, the files and commits it changed, and the grouping into tasks. Every
+ * text in it went through the privacy check before it was kept (the person's secrets replaced with [REDACTED:…], home
+ * folders shortened to ~), the agent's name for a session too; nothing here reads an agent's file again. Texts come as
+ * kept: only hidden characters (zero-width, bidi, tag) are taken out. Links and commands stay: the person reads their own
+ * sessions (agents get the same text through `keepplain mcp` cleaned further: lib safety.mjs).
+ *
+ * IndexProject: {key, name|null, root|null, here}. key as the index has it: projectOf's (lib/git.mjs), the hash of the
+ *   repository's origin, or of its folder without one, the same key memory.projects names a project by (the index keeps
+ *   no older keys: a repository that got an origin is two projects here). name: the memory's name for it (its
+ *   repository's folder) or the folder most of its sessions ran in; root: that folder (a worktree under .claude/worktrees
+ *   is its repository's); here: whether root is on this computer. Pass key wherever a method takes project.
+ * SessionItem: {id, agent, agent_name, title|null, title_from: agent|prompt|null, project: IndexProject|null, cwd|null,
+ *   started_at, ended_at, at, turns, task: {id, title}|null, task_link, doubt: {task, title, score}|null}.
+ *   agent: claude-code, codex, cursor, pi, antigravity or a reader's id; agent_name to show. title: the agent's own name
+ *   for the session (title_from agent), else the first line of its first prompt (prompt). at: its last activity, what
+ *   lists are ordered by. turns: how many turns it has (prompts, replies, tool calls, results, changed files). task_link,
+ *   how it came into its task: new (it began it), score (it shared enough with it), continues / fork (it continues or
+ *   forks a session of it), agent (an agent attached it, attach_session_to_task), person (the person said so,
+ *   tasks.decide). doubt: the grouping was unsure it belongs to that other task (tasks.doubts); null otherwise.
+ * TaskItem: {id, title, project: IndexProject|null, created_at, updated_at, sessions, agents: [agent], doubts}. A task's
+ *   id is its first session's ("t-" and its id), so it stays the same from one indexing to the next; title is its first
+ *   session's title (or a task number its prompts name). updated_at: when its last session began. sessions: how many;
+ *   doubts: how many of its sessions the grouping was unsure of.
+ * Doubt: {session: SessionItem, task: TaskItem|null, candidate: TaskItem & {recent: [SessionItem]}|null, score}. Without a
+ *   model the grouping cannot settle a session that shares something with an earlier task but not enough (score between
+ *   its thresholds, 0.3 to 0.6 of 1): it starts a task of its own (task) and names the one it may belong to (candidate,
+ *   with its three newest sessions). The person answers with tasks.decide.
+ * Turn: a turn as the index keeps it, which is the site's TranscriptTurn (resources/js/lib/transcriptTurns.ts) that its
+ *   viewer draws (transcriptHtml.ts): {role: user|assistant|tool, text, at: ms|null, flags: [tool_error, interrupted],
+ *   call?: the tool's name (text is the name, a space and its input), reply?: true (the result of the call before it),
+ *   change?: {path, root?, from?, op: add|update|delete|move, additions, deletions, withheld?, truncated?, outside?,
+ *   source?, by?} (a file changed: text is the diff, or a note when there is none to show), commit?: {sha, subject, by}},
+ *   and two fields of ours: cursor (its place in the session, from 0: what search and excerpts point at) and, on the
+ *   person's prompts, prompt (it is the n-th: the viewer's "n of N"). Turns an edit rewound are not kept (no rewound).
+ * Run: {status, pid|null, scope: all|sessions, rebuild, started_at, finished_at|null, total, done, indexed, failed,
+ *   error|null}: an index run, the last one or the one going on. status: starting (this server started it and it has not
+ *   begun: it waits up to a minute for another run, a hook's, to end), listing (it lists the agents' folders, seconds),
+ *   running (done of total sessions looked at, indexed of them read because they were new or changed, failed),
+ *   done, failed (error), stopped (its process is gone half way: the next run goes on where it stopped), busy (it waited
+ *   for another run in vain). scope sessions: a run of the agent's hook for the session it ended (its total is 1); every
+ *   hook run after the app's leaves its own Run in index.status.
+ * Count: {found, indexed, waiting, new, changed, agents: {agent: waiting}, ms, at}: the agents' sessions on this
+ *   computer (found), the index's (indexed), and those a run would read (waiting: new, or changed since they were read).
+ *
+ * ── Methods of the index ─────────────────────────────────────────────────────────────────────────────────────────────
+ * Each of search, sessions and tasks answers -32005 while there is no index; -32602 names a parameter that is wrong,
+ * or a project the index does not have.
+ *
+ * search.query {query?: text, project?: key, scope?: "project" | "all", task?: id, paths?: [path], commit?: sha,
+ *   limit?: 1..10 (default 10), cursor?: n} → {status: found | not_found | not_found_in_project, tasks: [SearchTask],
+ *   words_matched?: all | all_but_one | none, next_cursor: n|null, scope: project|all, ms}.
+ *   The search the agents' search_my_work runs (memory.mjs), made to be asked at every key the person presses: query in
+ *   the person's words, Russian or English, matched by the words' stems (another form of a word finds it; a translation
+ *   does not); an identifier's parts too ("matcher" finds TaskMatcher). Tasks best first: those holding every word, and
+ *   those missing one (words_matched all_but_one: the best ones miss a word); a word in a session's title counts more
+ *   than one in its text. scope "project" (the default when project is given) searches that project only, "all" every
+ *   project; task keeps to one task. Without words, with project or task: its tasks, the last active first.
+ *   "Why did this change": paths (relative to the repository), or commit (with project, its folder on this computer is
+ *   asked for the commit's Agent-Session trailers and title), find the sessions that changed the file or made the
+ *   commit, the words (if any) among them.
+ *   Paging: next_cursor, passed back as cursor, gives the next tasks. ms: the time the search took in this process.
+ *   SearchTask: {id, title, project: IndexProject|null, updated_at, agent, agent_name, matched_sessions: [{session_id,
+ *   title, agent, agent_name, at, in: title|text|change, excerpt?: {cursor, text_offset, role, text}, change?: {path,
+ *   commit, op, cursor, request: {cursor, text}|null, found_by: commit|agent_session|path, own}, rejected?: {by, note?},
+ *   superseded?: {reason}, note?}]} (up to three sessions, best first). excerpt is where in the session the words are:
+ *   cursor the turn (open the session there: sessions.turns {cursor}), text_offset where in that turn's text, text about
+ *   320 characters around them ("…" where cut). change: the turn (cursor) that changed the file or made the commit, the
+ *   person's last request before it, own (the session made it, not only saw it). rejected / superseded / note: that
+ *   part of the work was later found wrong (the agent marked its turn, its commit was reverted, the file was deleted or
+ *   its lines rewritten); such a session comes lower, never hidden: show it marked.
+ *
+ * sessions.projects {} → {projects: [IndexProject & {sessions, tasks, last_at}]}: the projects the index has sessions
+ *   of, the last active first. A session in no project (a scratch folder, the home folder) is in no list by project.
+ * sessions.list {project?: key, agent?: agent | [agent], since?: time, until?: time, task?: id, limit?: 1..500 (default
+ *   100), offset?: 0..} → {sessions: [SessionItem], total}. Newest first (by at); since and until (an ISO time or
+ *   milliseconds) bound at, until excluded. Without filters, every session of the index: there is no limit of days. A
+ *   session indexed while the person scrolls comes first and moves the rest down by one; total says how many there are.
+ * sessions.get {id} → {session: SessionItem & {continues: id|null, fork_of: id|null}, stats: {prompts, replies, calls,
+ *   files, started_at, ended_at}, redacted: {values, home_paths}, prompts: [{cursor, n, text}], total}. What the viewer
+ *   shows above the turns, of the whole session: stats as the site's transcriptStats counts them; redacted, how many
+ *   values the privacy check replaced and home folders it shortened when the session was indexed (the viewer's line
+ *   "N values replaced with [REDACTED]"); prompts, each prompt's first line (up to 90 characters) and its turn, the list
+ *   to jump by; total, how many turns there are. The turns come apart: sessions.turns. -32002 for an unknown id.
+ * sessions.turns {id, cursor?: n, before?: n, limit?: 1..500 (default 100)} → {session_id, from, to, total, turns:
+ *   [Turn], next_cursor: n|null, before: n|null}. A part of a session's turns, never all of a long one at once (a
+ *   session can have tens of thousands): turns from..to-1. With cursor (default 0), from it on; with before, the ones
+ *   above it (not both). The viewer draws a run of tool turns as one block (each call with its result), so a part never
+ *   cuts one: it starts where the run its first turn is in starts (from may be less than cursor) and goes on to the run's
+ *   end, up to 400 turns past limit; it also ends early once its text passes 2 million characters. next_cursor, passed as
+ *   cursor, is the part below; before, passed as before, the part above. To open at a search hit, cursor =
+ *   excerpt.cursor, and the turn whose cursor it is holds the words. -32002 for an unknown id.
+ *
+ * tasks.list {project?: key, limit?: 1..500 (default 100), offset?: 0..} → {tasks: [TaskItem & {recent:
+ *   [SessionItem]}], total}: every task (of a project, or of all), the last active first, each with its three newest
+ *   sessions.
+ * tasks.get {id} → {task: TaskItem, sessions: [SessionItem], doubts: [Doubt]}: the task, all its sessions (newest first),
+ *   and the doubts it is in: its own sessions that may belong to another task, and other tasks' sessions that may
+ *   belong to this one. -32002 for an unknown id.
+ * tasks.doubts {project?: key, limit?, offset?} → {doubts: [Doubt], total}: the sessions the grouping left to the person,
+ *   newest first. One answered goes from the list (tasks.decide).
+ *
+ * index.status {} → {enabled, built, sessions, tasks, doubts, agents: [{agent, agent_name, sessions}], bytes, run:
+ *   Run|null, waiting: Count|null, counting}. enabled: whether the agents' hooks keep the index up to date (`keepplain
+ *   index on`); built: whether there is an index (none on a computer where nothing ran yet: sessions 0, the first
+ *   index.run builds it); bytes, the index file with its journal; run, the last or running run (a run in progress is
+ *   also told by notifications from this call on); waiting, the last index.count's answer, null until one came or once
+ *   a run ended since (ask again); counting, whether one goes on. Answers at once, index or not.
+ * index.count {} → {started}: counts what waits (Count), in a process of its own: it lists every agent's folders, which
+ *   takes seconds (2-3 s for 2000 sessions). The answer is index.counted. false when a count goes on already.
+ * index.run {rebuild?: boolean} → {started, run: Run}: starts an index run, in a process of its own as the agents' hooks
+ *   start theirs, and answers at once (run.status starting); index.progress and index.finished follow. Started from the
+ *   app it outlives it: closing the app does not stop it, and the next server finds it in index.status. Only one run
+ *   goes at a time: with one going, started is false and run is that one (its progress is followed from then on).
+ *   rebuild: the index emptied, in place, and every session read again (the agents' links to tasks and the person's
+ *   answers stay); it reads as an empty index that fills up while it goes. The first build reads the oldest first (the
+ *   grouping needs a conversation's earlier part before its continuation), a later one the newest first.
+ *
+ * Decisions of the index (the person's; refused with -32001 in an agent's environment, as the memory's):
+ * tasks.decide {session: id, task: id, same: boolean} → {session: SessionItem, task: TaskItem|null, regrouped}. The
+ *   person's answer to a Doubt: same true, the session is part of task (the candidate's id), and goes into it; false,
+ *   it is not, and is not asked about that task again. The answer is kept in the memory's file (memory.db, task_choices),
+ *   not the index, so a rebuild keeps it, and the grouping is made again at once: session and task are as they are now
+ *   (regrouped false: an index run was writing; the grouping at its end applies the answer). Answering again about the
+ *   same task replaces the answer (an undo). -32002 for an unknown session; -32004 why not_asked: the session is not
+ *   asked about that task, and was never answered about it (data.session, as it is now).
+ * index.enable {on: boolean} → {enabled}. Whether the agents' hooks keep the index up to date (`keepplain index on|off`).
+ *   Written at once; the agents' KeepPlain server (their MCP: the program's own with the index on, the site's with it
+ *   off) follows in a process of its own, since it runs the agents' own programs (seconds): index.refreshed after.
+ *
+ * ── Storage: the space KeepPlain takes, clearing, the keeping time ───────────────────────────────────────────────────
+ * KeepPlain's folder (~/.keepplain) holds five parts. Only KeepPlain's copies are ever removed here: the agents' own
+ * session files are read, never written or removed, and the memory is never cleared.
+ *   index      local.db: the sessions as KeepPlain read them. "Clear" empties it; the next index.run reads back every
+ *              session its agent still keeps. A session whose file its agent removed since (gone: Claude Code removes its
+ *              sessions after 30 days unless told otherwise) is in the index alone and does not come back. The agents'
+ *              links to tasks stay, and the person's answers on doubtful tasks are in the memory.
+ *   memory     memory.db: the records, their history and quotes, the answers on doubtful tasks. Never cleared here.
+ *   snapshots  the state of the working tree at each turn of a session (kept 14 days), what /keepplain:build shows as
+ *              changed per turn. Cleared, it does not come back; a session running now starts its snapshots again.
+ *   readers    the sessions of the agents read through a reader (Copilot, Gemini CLI, OpenCode, ...), as KeepPlain wrote
+ *              them out. Cleared, each is written again from the agent's own store when its session is next listed (an
+ *              index run, a session's start), as long as the agent keeps it; the index keeps what it read either way.
+ *   other      the program itself (bin, plugin), settings and sign-in, logs, small files of the hooks. Not cleared.
+ * PartAgents: [{agent, agent_name, sessions, files?, bytes}]; PartProjects: [{project: IndexProject|null, sessions,
+ *   files?, bytes}] (project null: sessions in no project). The biggest first.
+ *
+ * storage.usage {} → {home, total, parts: {index, memory, snapshots, readers, other}, at, ms}: bytes on disk, by part.
+ *   index: {bytes (the file with its journal), sessions, gone (sessions whose agent's file is no longer on this computer:
+ *   what a clear loses for good), attributed, shared, agents: PartAgents, projects: PartProjects}. A session's bytes are
+ *   its turns as kept (compressed) and its lines' ids: attributed in all; shared, the rest of the file (the words for
+ *   search, the grouping, free pages), which is not any one session's.
+ *   memory: {bytes, records}.
+ *   snapshots, readers: {bytes, files, sessions, agents: PartAgents, projects: PartProjects, not_indexed: {sessions,
+ *   files, bytes}}: each file is its session's (by its name); agent and project as the index has that session. A
+ *   reader's files are by agent always (their folder says), a snapshot's only when its session is in the index; what the
+ *   index does not have is in not_indexed, by no project.
+ *   other: {bytes, items: [{name, bytes, files}]}, the folder's other entries.
+ *   It lists the folder and asks the index; on 2000 sessions (a 350 MB index) it answers in about 120 ms, so it is a
+ *   read like the others, no notification.
+ * storage.keep {} → {days: null | 30 | 90 | 365, choices: [{days, sessions, bytes}], pruning}. How long the index keeps
+ *   a session: days null (the default), every session; otherwise a session whose file last changed more than that many
+ *   days ago goes from the index, and is not read into it again until its agent writes to it again (or the time is
+ *   changed). choices: what each choice would take out of the index now (sessions, and the bytes of their turns), for
+ *   the person to see before choosing. Only the index is kept by this time: the memory's records and their quotes stay,
+ *   and so do the agents' files. pruning: the time is being applied now (storage.pruned follows).
+ *
+ * Decisions of the storage (the person's; refused with -32001 in an agent's environment):
+ * storage.clear {parts: ["index" | "snapshots" | "readers"]} → {cleared: [{part, bytes, files, failed}], usage}. Removes
+ *   those parts of KeepPlain's copies (above: what comes back and what does not), and answers with storage.usage as it
+ *   is after. bytes: what it gave back (the index is emptied in place and made small: other programs hold it open);
+ *   failed: files that could not be removed (held open by a session writing them now). The one answer here that takes
+ *   seconds (3.5 s for a 480 MB index): show the person it is going on. "memory", or anything else, is
+ *   refused (-32602). The index is not cleared while an index run holds it: -32004 why indexing. Show storage.usage first:
+ *   index.gone is what a clear of the index loses for good.
+ * storage.keep {days: null | 30 | 90 | 365} → as storage.keep {}. Sets the keeping time. A shorter one is applied at
+ *   once, in a process of its own (`keepplain index prune`; storage.pruned when it is done), and again at every index
+ *   run and every start of this server.
+ *
+ * ── Statistics: tokens and cost ─────────────────────────────────────────────────────────────────────────────────────
+ * The tokens are counted as the site counts a session's (lib/usage.mjs, from the site's sessionUsage.ts): read from the
+ * session's file when it is indexed, per model and per hour they were spent in. Of each model call: input (what was not
+ * read from the cache), cache_write (put in the cache), cache_read (read from it), output. Codex counts its input with the
+ * cached part in it; here it is apart, as for the others. A session continued from another counts only its own part.
+ * Cursor's files carry no counts (without_tokens says how many sessions gave none). The cost is at list prices, as the
+ * site's ModelPricing has them (pricing.mjs: dollars per million tokens of input, cached input read, output); cache
+ * writes are priced as input, as the site does (the providers charge more for them: Anthropic 1.25 times). A model not in
+ * that table has no price: its tokens are counted, its cost is not (usd null, its tokens in unpriced), never guessed.
+ * Spend: {input, cache_write, cache_read, output, tokens (their sum), usd: dollars of the priced tokens | null when none
+ *   is priced, unpriced: the tokens of models without a price}. usd with unpriced > 0 is a part of the cost.
+ *
+ * stats.usage {since?: time, until?: time, project?: key, agent?: agent | [agent], model?: model | [model], tz?: zone} →
+ *   {period: {since, until, tz}, total: Spend, sessions (how many spent tokens in it), days: [{date: "YYYY-MM-DD"} &
+ *   Spend] (oldest first, days with none left out), projects: [{project: IndexProject|null} & Spend], models: [{model,
+ *   name, price: {input, cache_read, output}|null} & Spend], agents: [{agent, agent_name} & Spend], without_tokens:
+ *   {sessions, agents: [{agent, agent_name, sessions}]}, ms}. Everything the screen shows for a period, at once: the
+ *   lists by the most tokens first. since and until (an ISO time or ms, until excluded) take the hours that start in
+ *   them; without them, everything the index has. project, agent and model narrow every list (model as models[].model
+ *   gives it: the id the agent wrote). tz, the time zone the days are the person's days in (default this computer's): an
+ *   hour belongs to the day it starts in. name: the model as people say it ("Opus 5.5"). without_tokens: the sessions of
+ *   the period (by their last activity) with no counts at all (not given with model). -32005 without an index.
+ *
+ * ── Notifications ────────────────────────────────────────────────────────────────────────────────────────────────────
+ * index.progress {run: Run}: a run going on did more, at most twice a second; listing, then running with done of total.
+ * index.finished {run: Run}: the run is over: done, failed, stopped, or busy. Its sessions, tasks and doubts are in the
+ *   lists from now on (before that too, as they are read: the lists show what the index has at the moment).
+ * index.counted {count: Count|null, error?}: index.count's answer.
+ * index.refreshed {enabled, ok}: the agents' server follows the switch (ok false: the program that did it failed; the
+ *   switch itself is set).
+ * memory.changed {counts: Counts, at}: another program changed the memory (an agent proposed a record or asked to
+ *   archive one, the person answered in an agent's chat or the terminal, an index run checked quotes or let candidates
+ *   expire), at most once a second; counts are the whole memory's. The decisions taken through this server do not send
+ *   it (their answers say what changed). Read again what is on screen.
+ * storage.pruned {removed, keep_days, ms?, busy?, error?}: the keeping time was applied (storage.keep, or this server's
+ *   start): removed sessions went from the index. busy: an index run held the index; it applies the time itself.
+ *
+ * ── The bar against an agent deciding for the person ────────────────────────────────────────────────────────────────
+ * An agent has a shell, and can start `keepplain serve --stdio` and send memory.accept as well as the app can. The
+ * terminal's commands bar that by asking at the keyboard (memory-cli.mjs); a pipe has no keyboard. Here the bar is the
+ * environment: every agent KeepPlain knows marks the commands it runs (lib/agent-env.mjs: CLAUDECODE, CODEX_THREAD_ID,
+ * CURSOR_AGENT, PI_SESSION_ID, ANTIGRAVITY_CONVERSATION_ID, ...), and the app removes exactly those before it starts the
+ * program. With any of them set, this process answers reads and refuses every decision (-32001). It stops an agent that
+ * runs the command as it finds it. It does not stop one that clears the variables first, an agent that sets none of them
+ * (the readers' agents are not known to), nor one that writes memory.db itself: a bar, not a boundary (the memory plan,
+ * section 6). What is left after it is the history: every decision here is written with way "app", the app shows how
+ * each record was confirmed, and an agent's decision through a cleaned environment is indistinguishable from the app's.
+ *
+ * Of the index's methods, two are the person's to take: the answer about a doubtful task (tasks.decide), which no
+ * indexing can read back and which outlives every rebuild, and turning the index on or off (index.enable), which
+ * changes what every agent's hooks do and which server its tools go to. Both are barred like the memory's decisions.
+ * Searching and reading are not decisions. Neither is an index run, a rebuild or a count: they read the agents' files
+ * and write only what can be built from them again (the agents' links to tasks and the person's answers stay), and an
+ * agent's shell can run `keepplain index` the same, so a bar here would bar nothing.
+ *
+ * Of the storage's, both changes are the person's: storage.clear (the index's sessions whose agent's file is gone, the
+ * snapshots: what it removes may not come back) and setting the keeping time (storage.keep with days: it takes sessions
+ * out of the index for good, while it stays). Reading the space taken, the keeping time and the statistics are reads.
+ */
+import { existsSync, statSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+import { agentId } from '../lib/agent.mjs';
+import { agentMarkers } from '../lib/agent-env.mjs';
+import { detectStacks } from '../lib/stacks.mjs';
+import { privacyScan } from '../lib/privacy-settings.mjs';
+import { captureMainBranch, clearCheck, setPinned } from './memory-lifecycle.mjs';
+import {
+    archive, confirm, counts, declineArchive, defer, getMemory, inboxAll, KINDS, personAdd, projectOf, projects, reject, restore, shown, takeBack,
+} from './memory-records.mjs';
+import { chatConfirmOn, setChatConfirm } from './memory-settings.mjs';
+import { memoryPath, openMemory } from './memory-store.mjs';
+import { RpcError, WAY } from './rpc.mjs';
+import { agentName, closeIndex, heldIndex, INDEX_METHODS, stopWatching } from './serve-index.mjs';
+import { pruneAtStart, STORAGE_METHODS } from './serve-storage.mjs';
+
+export { RpcError, WAY };
+
+export const PROTOCOL = 1;
+
+const LIST_LIMIT = 200;
+const STATUSES = ['candidate', 'active', 'superseded', 'archived'];
+/** How often the memory's file is looked at for another process's change (memory.changed). */
+const MEMORY_WATCH_MS = 1000;
+
+/**
+ * The agent an agent's client names ("claude_plugin", "codex-plugin", "cursor_plugin": what it passes the memory's tools),
+ * as an agent id (claude-code, codex, ...); null for nothing.
+ */
+export function clientAgent(client) {
+    const v = String(client ?? '').trim().toLowerCase().replace(/[-_]plugin$/, '').replace(/_/g, '-');
+    if (!v) return null;
+
+    return agentId(v) ?? v;
+}
+
+const iso = (ms) => (ms ? new Date(ms).toISOString() : null);
+const parse = (json) => {
+    try {
+        return json ? JSON.parse(json) : null;
+    } catch {
+        return null;
+    }
+};
+
+/** A record as the app gets it (Record in the header), from a row of memories (shown); $project its Project or null. */
+export function view(m, project = null) {
+    if (!m) return null;
+
+    return {
+        id: m.id, status: m.status, kind: m.kind, scope: m.scope, project: m.scope === 'project' ? project : null, stack: m.stack ?? null,
+        text: m.text, reason: m.reason ?? null, quote: m.quote ?? null, quote_state: m.quote_state ?? null, version: m.version,
+        source: m.source, agent: m.agent ?? null, agent_name: m.agent ? agentName(clientAgent(m.agent)) : null, session_id: m.session ?? null, site_id: m.site_id ?? null,
+        triggers: parse(m.triggers), replaces: m.replaces ?? null, superseded_by: m.superseded_by ?? null,
+        check: m.check_flag ? { reason: m.check_reason } : null, pinned: Boolean(m.pinned), archive_reason: m.archive_reason ?? null,
+        confirmed_by: m.confirmed_by ?? null, confirmed_version: m.confirmed_version ?? null,
+        created_at: iso(m.created_at), updated_at: iso(m.updated_at), confirmed_at: iso(m.confirmed_at),
+    };
+}
+
+/** {agent, agent_name} of an agent id, or nulls. */
+const named = (agent) => ({ agent: agent ?? null, agent_name: agent ? agentName(agent) : null });
+
+/* ── Parameters ── */
+
+const params = (p) => (p === undefined || p === null ? {} : p);
+function id(p) {
+    const n = p.id;
+    if (!Number.isInteger(n) || n < 1) throw new RpcError(-32602, 'id is the number of a record: a whole number from 1.');
+    return n;
+}
+function version(p, required = true) {
+    if (p.version === undefined || p.version === null) {
+        if (required) throw new RpcError(-32602, 'version is the version of the record the person was shown (Record.version): a decision names it.');
+        return null;
+    }
+    if (!Number.isInteger(p.version) || p.version < 1) throw new RpcError(-32602, 'version is a whole number from 1 (Record.version).');
+    return p.version;
+}
+function text(p, name, max) {
+    const v = p[name];
+    if (v === undefined || v === null) return null;
+    if (typeof v !== 'string' || v.length > max) throw new RpcError(-32602, `${name} is a text of at most ${max} characters.`);
+    return v;
+}
+
+/** The sentence for a decision a records function turned down ({why, record}), as the error it is answered with. */
+function turnedDown(n, done, known) {
+    const record = done.record ? view(done.record, done.record.scope === 'project' ? projectOf(known(), done.record.project) : null) : null;
+    switch (done.why) {
+        case 'missing': return new RpcError(-32002, `There is no record #${n}.`, { id: n });
+        case 'stale':
+        case 'changed': return new RpcError(-32003, `#${n} changed since it was shown (it is version ${record?.version} now): show it again and decide on what it says now.`, { record });
+        case 'active': return new RpcError(-32004, `#${n} is in force already.`, { why: done.why, record });
+        case 'candidate': return new RpcError(-32004, `#${n} is still waiting for a decision.`, { why: done.why, record });
+        case 'archived': return new RpcError(-32004, `#${n} is in the archive.`, { why: done.why, record });
+        case 'superseded': return new RpcError(-32004, `#${n} was replaced${record?.superseded_by ? ` by #${record.superseded_by}` : ''}.`, { why: done.why, record });
+        case 'not_confirmed': return new RpcError(-32004, `#${n} was added, not confirmed, so there is no confirmation to take back: archive it instead.`, { why: done.why, record });
+        case 'no_request': return new RpcError(-32004, `No agent asked to archive #${n}, or the request was declined already.`, { why: done.why, record });
+        case 'not_flagged': return new RpcError(-32004, `#${n} has no "check" mark.`, { why: done.why, record });
+        case 'not_site': return new RpcError(-32004, `#${n} is not a rule from the site.`, { why: done.why, record });
+        default: return new RpcError(-32004, `#${n} could not be changed (${done.why}).`, { why: done.why, record });
+    }
+}
+
+/* ── Methods ── */
+
+/**
+ * The methods, by name: run(server, params) answers the result or throws an RpcError; decision: the person's, refused
+ * in an agent's environment (the header). A new group (search, sessions, ...) is a new set of entries here.
+ */
+export const METHODS = {
+    'serve.hello': {
+        run: (s) => ({ server: 'keepplain', version: s.version, protocol: PROTOCOL, methods: Object.keys(METHODS), decisions: s.decisions() }),
+    },
+
+    'memory.inbox': {
+        run: async (s) => {
+            const db = await s.memory();
+            const box = inboxAll(db);
+            const item = (m) => ({
+                ...view(m, m.project), replaces_record: m.replaces_record ? view(m.replaces_record, m.replaces_record.scope === 'project' ? m.project : null) : null,
+                deferred_at: iso(m.deferred_at),
+                ...(m.request ? { request: { at: iso(m.request.at), session_id: m.request.session ?? null, reason: m.request.note ?? null } } : {}),
+            });
+            // The agent that asked: as it named itself, or the agent of the session it asked in.
+            const requests = [];
+            for (const m of box.archive_requests) {
+                const r = item(m);
+                Object.assign(r.request, named(await s.agentOf(m.request.agent, m.request.session)));
+                requests.push(r);
+            }
+
+            return {
+                candidates: box.candidates.map(item),
+                site: { count: box.site.length, records: box.site.map(item) },
+                flagged: box.flagged.map(item),
+                archive_requests: requests,
+                counts: counts(db),
+            };
+        },
+    },
+
+    'memory.list': {
+        run: async (s, p) => {
+            const db = await s.memory();
+            const statuses = p.status === undefined ? ['candidate', 'active'] : p.status === 'all' ? null : [p.status].flat();
+            if (statuses && (!statuses.length || statuses.some((x) => !STATUSES.includes(x)))) throw new RpcError(-32602, `status is "all", or one or more of ${STATUSES.join(', ')}.`);
+            const area = p.area ?? 'all';
+            if (!['all', 'own'].includes(area)) throw new RpcError(-32602, 'area is "all" (the project, its stacks and everywhere) or "own" (the project\'s own records).');
+            const limit = p.limit ?? LIST_LIMIT;
+            const offset = p.offset ?? 0;
+            if (!Number.isInteger(limit) || limit < 1 || limit > 1000) throw new RpcError(-32602, 'limit is a whole number from 1 to 1000.');
+            if (!Number.isInteger(offset) || offset < 0) throw new RpcError(-32602, 'offset is a whole number from 0.');
+            const where = [];
+            const binds = [];
+            if (statuses) {
+                where.push(`status in (${statuses.map(() => '?').join(',')})`);
+                binds.push(...statuses);
+            }
+            if (p.project !== undefined) {
+                const project = s.project(db, p.project);
+                const keys = project.keys.map(() => '?').join(',');
+                if (area === 'own') {
+                    where.push(`(scope = 'project' and project in (${keys}))`);
+                    binds.push(...project.keys);
+                } else {
+                    const stacks = s.stacks(project);
+                    where.push(`((scope = 'project' and project in (${keys}))${stacks.length ? ` or (scope = 'stack' and stack in (${stacks.map(() => '?').join(',')}))` : ''} or scope = 'everywhere')`);
+                    binds.push(...project.keys, ...stacks);
+                }
+            }
+            const sql = where.length ? `where ${where.join(' and ')}` : '';
+            const total = db.query(`select count(*) as n from memories ${sql}`).get(...binds).n;
+            const ids = db.query(`select id from memories ${sql} order by case status when 'candidate' then 0 when 'active' then 1 else 2 end, id desc limit ? offset ?`).all(...binds, limit, offset);
+            const known = projects(db);
+
+            return { records: ids.map(({ id: n }) => { const m = shown(db, n); return view(m, projectOf(known, m.project)); }), total };
+        },
+    },
+
+    'memory.get': {
+        run: async (s, p) => {
+            const n = id(p);
+            const db = await s.memory();
+            const record = getMemory(db, n);
+            if (record.error) throw new RpcError(-32002, `There is no record #${n}.`, { id: n });
+            const m = shown(db, n);
+            // Each step an agent took names the agent: as it named itself, else the one that proposed the record (the
+            // step of its proposal), else the agent of the session the step was taken in, as the index knows it.
+            for (const step of record.history) {
+                const agent = step.by === 'agent' ? await s.agentOf(step.agent ?? (step.event === 'proposed' && step.session_id === m.session ? m.agent : null), step.session_id) : null;
+                Object.assign(step, named(agent));
+            }
+
+            return { ...record, project: m.scope === 'project' ? projectOf(projects(db), m.project) : null };
+        },
+    },
+
+    'memory.counts': {
+        run: async (s, p) => {
+            const db = await s.memory();
+            if (p.project === undefined) return counts(db);
+            const project = s.project(db, p.project);
+
+            return counts(db, { keys: project.keys, stacks: s.stacks(project) });
+        },
+    },
+
+    'memory.projects': {
+        run: async (s) => {
+            const db = await s.memory();
+
+            return {
+                projects: projects(db).map((project) => {
+                    const stacks = s.stacks(project);
+                    return { ...project, here: Boolean(project.root && existsSync(project.root)), stacks, counts: counts(db, { keys: project.keys, stacks }) };
+                }),
+            };
+        },
+    },
+
+    'memory.settings': {
+        // Reading is a read; turning it on or off is the person's (a decision).
+        decision: (p) => p.chat !== undefined,
+        run: (s, p) => {
+            if (p.chat !== undefined) {
+                if (typeof p.chat !== 'boolean') throw new RpcError(-32602, 'chat is true or false.');
+                setChatConfirm(p.chat, s.home);
+            }
+
+            return { chat: chatConfirmOn(s.home) };
+        },
+    },
+
+    'memory.accept': {
+        decision: true,
+        run: async (s, p) => {
+            const n = id(p);
+            const v = version(p);
+            const db = await s.memory({ write: true });
+            const done = confirm(db, n, { way: WAY, version: v });
+            if (!done.ok) throw turnedDown(n, done, () => projects(db));
+            // The "check" mark's anchors are read in the record's own repository, when its folder is on this computer.
+            const project = done.record.scope === 'project' ? projectOf(projects(db), done.record.project) : null;
+            if (project?.root && existsSync(project.root)) captureMainBranch(db, n, project.root);
+
+            return { record: s.record(db, n), superseded: done.superseded ?? null };
+        },
+    },
+
+    'memory.reject': {
+        decision: true,
+        run: async (s, p) => s.decide(p, (db, n) => reject(db, n, { way: WAY, version: version(p) })),
+    },
+
+    'memory.defer': {
+        decision: true,
+        run: async (s, p) => s.decide(p, (db, n) => defer(db, n, { way: WAY, version: version(p, false) })),
+    },
+
+    'memory.acceptSite': {
+        decision: true,
+        run: async (s, p) => {
+            if (!Array.isArray(p.records) || !p.records.length) throw new RpcError(-32602, 'records is the list of the site\'s rules the app showed: [{id, version}].');
+            const wanted = p.records.map((r) => ({ id: id(r ?? {}), version: version(r ?? {}) }));
+            const db = await s.memory({ write: true });
+            const accepted = [];
+            const refused = [];
+            for (const r of wanted) {
+                const m = shown(db, r.id);
+                const done = m && m.source !== 'site' ? { ok: false, why: 'not_site', record: m } : confirm(db, r.id, { way: WAY, version: r.version });
+                if (done.ok) accepted.push(r.id);
+                else {
+                    const e = turnedDown(r.id, done, () => projects(db));
+                    refused.push({ id: r.id, code: e.code, message: e.message });
+                }
+            }
+
+            return { accepted, refused };
+        },
+    },
+
+    'memory.takeBack': {
+        decision: true,
+        run: async (s, p) => {
+            const n = id(p);
+            const db = await s.memory({ write: true });
+            const done = takeBack(db, n, { way: WAY });
+            if (!done.ok) throw turnedDown(n, done, () => projects(db));
+
+            return { record: s.record(db, n), restored: done.restored ?? null };
+        },
+    },
+
+    'memory.archive': {
+        decision: true,
+        run: async (s, p) => {
+            const reason = text(p, 'reason', 200)?.trim() || 'removed';
+
+            return s.decide(p, (db, n) => archive(db, n, { way: WAY, reason, version: version(p, false) }));
+        },
+    },
+
+    'memory.restore': {
+        decision: true,
+        run: async (s, p) => {
+            const n = id(p);
+            const db = await s.memory({ write: true });
+            const done = restore(db, n, { way: WAY, version: version(p, false) });
+            if (!done.ok) throw turnedDown(n, done, () => projects(db));
+
+            return { record: s.record(db, n), superseded: done.superseded ?? null };
+        },
+    },
+
+    'memory.declineArchive': {
+        decision: true,
+        run: async (s, p) => s.decide(p, (db, n) => declineArchive(db, n, { way: WAY })),
+    },
+
+    'memory.clearCheck': {
+        decision: true,
+        run: async (s, p) => s.decide(p, (db, n) => clearCheck(db, n, { way: WAY })),
+    },
+
+    'memory.pin': {
+        decision: true,
+        run: async (s, p) => {
+            if (typeof p.pinned !== 'boolean') throw new RpcError(-32602, 'pinned is true (pin) or false (unpin).');
+
+            return s.decide(p, (db, n) => setPinned(db, n, p.pinned, { way: WAY }));
+        },
+    },
+
+    'memory.add': {
+        decision: true,
+        run: async (s, p) => {
+            const scope = p.scope ?? 'project';
+            if (!['project', 'stack', 'everywhere'].includes(scope)) throw new RpcError(-32602, 'scope is project, stack or everywhere.');
+            if (!KINDS.includes(p.kind)) throw new RpcError(-32602, `kind is one of ${KINDS.join(', ')}.`);
+            const args = { kind: p.kind, scope, text: text(p, 'text', 2000), reason: text(p, 'reason', 2000), quote: text(p, 'quote', 2000), stack: text(p, 'stack', 40) };
+            const db = await s.memory({ write: true });
+            let project = null;
+            if (scope === 'project' && p.project === undefined) throw new RpcError(-32602, 'A record of a project needs project: the key of one of memory.projects.');
+            if (scope === 'stack' && !args.stack) throw new RpcError(-32602, 'A record of a stack needs stack: a slug, as memory.projects lists the stacks of a project.');
+            // A stack's record may name the project it was added from; it holds wherever the stack is.
+            if (scope !== 'everywhere' && p.project !== undefined) project = s.project(db, p.project);
+            const done = personAdd(db, args, { project, newScan: s.newScan, way: WAY });
+            if (done.error) throw new RpcError(-32602, done.error);
+
+            return { record: s.record(db, done.record.id) };
+        },
+    },
+
+    // Search, sessions, tasks and the index: serve-index.mjs.
+    ...INDEX_METHODS,
+
+    // Storage and statistics: serve-storage.mjs.
+    ...STORAGE_METHODS,
+};
+
+/**
+ * The server: the stores it holds and how a request is answered. $home is KeepPlain's folder; $env the environment it was
+ * started in (the bar against an agent's decisions, in the header; the processes it starts get it too); $newScan the
+ * privacy scan of the person's settings; $notify(method, params) sends the app a notification (index runs, counts).
+ */
+export class Server {
+    constructor({ home, version = '0', env = process.env, newScan = privacyScan, notify = () => {} } = {}) {
+        this.home = home;
+        this.version = version;
+        this.env = env;
+        this.newScan = newScan;
+        this.notify = notify;
+        this.markers = agentMarkers(env);
+        this.held = null;
+        // The index (serve-index.mjs): the open store, the run watched, the count of what waits.
+        this.index = null;
+        this.watch = null;
+        this.counting = null;
+        this.lastCount = null;
+        this.refreshing = null;
+        // Storage (serve-storage.mjs): the keeping time applied in a process of its own.
+        this.pruning = null;
+    }
+
+    decisions() {
+        return this.markers.length
+            ? { allowed: false, why: `This keepplain serve was started from an agent's environment (${this.markers.join(', ')}): decisions are the person's, taken in the KeepPlain app.`, variables: this.markers }
+            : { allowed: true };
+    }
+
+    /**
+     * The memory's store, open for as long as the server runs. Hooks, agents' servers and the terminal write it at the
+     * same time; each function of memory-records.mjs is one short transaction, and WAL lets the reads go on beside them. A
+     * store that is not there yet is read as empty and made by the first decision; one replaced on disk (a new file) is
+     * noticed by its inode and opened again.
+     */
+    async memory({ write = false } = {}) {
+        const file = memoryPath(this.home);
+        const stat = statSync(file, { throwIfNoEntry: false });
+        if (!stat && !write) {
+            if (this.held?.ino !== 'empty') {
+                this.held?.db.close();
+                this.held = { db: await openMemory(':memory:'), ino: 'empty' };
+            }
+            return this.held.db;
+        }
+        if (stat && this.held && this.held.ino === stat.ino) return this.held.db;
+        this.held?.db.close();
+        this.held = null;
+        const db = await openMemory(file);
+        this.held = { db, ino: statSync(file).ino };
+
+        return db;
+    }
+
+    /**
+     * The agent (its id) of a step an agent took: the client it named itself ($client), else the agent of $session as the
+     * index has it; null when neither says.
+     */
+    async agentOf(client, session) {
+        const named = clientAgent(client);
+        if (named || !session) return named;
+        try {
+            return (await heldIndex(this)).query('select agent from sessions where id = ?').get(session)?.agent ?? null;
+        } catch {
+            // no index yet
+            return null;
+        }
+    }
+
+    /** The Project a key names (any key it has had), or -32602 when the memory knows no such project. */
+    project(db, key) {
+        if (typeof key !== 'string' || !key) throw new RpcError(-32602, 'project is the key of a project, as memory.projects gives it.');
+        const found = projects(db).find((p) => p.keys.includes(key));
+        if (!found) throw new RpcError(-32602, `The memory knows no project "${key}".`);
+
+        return found;
+    }
+
+    /** The stacks of a project's repository, when its folder is on this computer: its stack records are its sessions'. */
+    stacks(project) {
+        return project.root && existsSync(project.root) ? detectStacks(project.root) : [];
+    }
+
+    /** Record $n as the app gets it. */
+    record(db, n) {
+        const m = shown(db, n);
+
+        return view(m, m?.scope === 'project' ? projectOf(projects(db), m.project) : null);
+    }
+
+    /** A decision on record params.id by $act(db, id), answered with {record}, or the error it was turned down with. */
+    async decide(p, act) {
+        const n = id(p);
+        const db = await this.memory({ write: true });
+        const done = act(db, n);
+        if (!done.ok) throw turnedDown(n, done, () => projects(db));
+
+        return { record: this.record(db, n) };
+    }
+
+    /** The answer to one message (an object parsed from a line), or null for a notification. */
+    async handle(message) {
+        if (!message || typeof message !== 'object' || Array.isArray(message)) {
+            return { jsonrpc: '2.0', id: null, error: { code: -32600, message: Array.isArray(message) ? 'Batches are not taken: send one request a line.' : 'A request is a JSON object.' } };
+        }
+        const { id: rid, method } = message;
+        if (rid === undefined || rid === null) return null;
+        const answer = (body) => ({ jsonrpc: '2.0', id: rid, ...body });
+        if (typeof method !== 'string') return answer({ error: { code: -32600, message: 'A request names its method.' } });
+        const entry = Object.hasOwn(METHODS, method) ? METHODS[method] : null;
+        if (!entry) return answer({ error: { code: -32601, message: `There is no method "${method}".` } });
+        if (message.params !== undefined && message.params !== null && (typeof message.params !== 'object' || Array.isArray(message.params))) {
+            return answer({ error: { code: -32600, message: 'params is an object.' } });
+        }
+        const p = params(message.params);
+        try {
+            const decision = typeof entry.decision === 'function' ? entry.decision(p) : Boolean(entry.decision);
+            if (decision && this.markers.length) throw new RpcError(-32001, `${this.decisions().why} Nothing was changed.`, { variables: this.markers });
+
+            return answer({ result: await entry.run(this, p) });
+        } catch (e) {
+            if (e instanceof RpcError) return answer({ error: { code: e.code, message: e.message, ...(e.data === undefined ? {} : { data: e.data }) } });
+
+            return answer({ error: { code: -32603, message: `KeepPlain could not answer: ${e?.message ?? e}` } });
+        }
+    }
+
+    /**
+     * Tells the app when another process changed the memory (memory.changed): an agent proposed or asked, the person
+     * answered in the chat or the terminal, an index run checked quotes. The file is looked at every MEMORY_WATCH_MS;
+     * this server's own decisions are on its own connection, which `pragma data_version` does not count.
+     */
+    watchMemory() {
+        if (this.memoryWatch) return;
+        const file = memoryPath(this.home);
+        let last = null;
+        const tick = async () => {
+            try {
+                if (!statSync(file, { throwIfNoEntry: false })) {
+                    last = 'none';
+                    return;
+                }
+                const db = await this.memory();
+                const seen = `${this.held.ino}:${db.query('pragma data_version').get().data_version}`;
+                if (last !== null && seen !== last) this.notify('memory.changed', { counts: counts(db), at: new Date().toISOString() });
+                last = seen;
+            } catch {
+                // a memory being made or replaced: looked at again next time
+            }
+        };
+        this.memoryWatch = setInterval(tick, MEMORY_WATCH_MS);
+        this.memoryWatch.unref?.();
+        tick();
+    }
+
+    close() {
+        if (this.memoryWatch) clearInterval(this.memoryWatch);
+        this.memoryWatch = null;
+        this.held?.db.close();
+        this.held = null;
+        stopWatching(this);
+        closeIndex(this);
+    }
+}
+
+/** Serves on $input and $output until $input ends. */
+export async function serve({ home, input = process.stdin, output = process.stdout, version = '0', env = process.env } = {}) {
+    const send = (message) => output.write(`${JSON.stringify(message)}\n`);
+    const server = new Server({ home, version, env, notify: (method, params) => send({ jsonrpc: '2.0', method, params }) });
+    // The keeping time the person set is applied when the app starts (the owner's decision 7), as at every index run.
+    pruneAtStart(server);
+    server.watchMemory();
+    try {
+        for await (const line of createInterface({ input, crlfDelay: Infinity })) {
+            if (!line.trim()) continue;
+            let message;
+            try {
+                message = JSON.parse(line);
+            } catch {
+                send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'The line is not JSON: send one JSON-RPC request a line.' } });
+                continue;
+            }
+            const reply = await server.handle(message);
+            if (reply) send(reply);
+        }
+    } finally {
+        server.close();
+    }
+}
+
+/** `keepplain serve --stdio`, from scripts/keepplain.mjs. */
+export async function main(args, { home, version = '0', Failure = Error } = {}) {
+    if (!args.includes('--stdio')) throw new Failure('keepplain serve --stdio: the process the KeepPlain app reads its data through, JSON-RPC on stdin and stdout. The app starts it; it takes no other way to talk.');
+    const { available } = await import('./store.mjs');
+    const ready = await available();
+    if (!ready.ok) throw new Failure(ready.why.replace('The local index needs', 'keepplain serve needs'));
+    await serve({ home, version });
+}

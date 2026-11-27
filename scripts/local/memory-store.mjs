@@ -12,7 +12,8 @@
  *                    was in the repository's main branch when the record was confirmed (stage M2)
  *   memory_evidence  where it came from: the session, the moment, the person's words as the agent quoted them; the kind
  *                    of link, whether it is dependent and why, and the quote's state (stage M2 adds the dependent flag)
- *   memory_events    its history: every change of status, by whom and by what means, with the text as it then was
+ *   memory_events    its history: every change of status, by whom (the agent's own name for itself, where an agent took
+ *                    the step) and by what means, with the text as it then was
  *   memory_feeds     what a session was shown (a candidate proposed in it), offered (a waiting record listed to the person
  *                    at its start), fed, matched or opened (events, stage M2)
  *   memory_words     the records' stems for search (words.mjs), by the record's id
@@ -20,6 +21,9 @@
  *   turn_marks       what an agent marked wrong about its own turn (mark_turn; stage M1): the one observation a
  *                    transcript cannot be read back into, so it lives here. The behavioural, git and disk observations
  *                    are worked out again at serve time from the index, and are kept nowhere (memory-marks.mjs).
+ *   task_choices     the person's answer where the grouping into tasks was unsure (tasks.mjs): this session is, or is not,
+ *                    part of that task. Not a record of the memory, but a person's decision the index cannot read back
+ *                    from the agents' files, so it lives here and outlives a rebuild of the index.
  */
 import { mkdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -150,6 +154,23 @@ create table memory_generations (
     primary key (session, generation)
 );
 `,
+    // L3 (the app's Tasks screen): the person's answer to a doubtful grouping, one per session, the last one standing.
+    // task is the task asked about (its id is its first session's, tasks.mjs); same 1 joins it, 0 keeps the session apart.
+    `
+create table task_choices (
+    session text primary key,
+    task text not null,
+    same integer not null,
+    way text not null,
+    at integer not null
+);
+`,
+    // L3 (the app's Memory screen): which agent took a step of a record's history (proposed, revised, asked to archive),
+    // as the client it named itself (memories.agent has the proposing one's). Older steps have none: the app finds the
+    // agent by the step's session in the index.
+    `
+alter table memory_events add column agent text;
+`,
 ];
 
 /** ~/.keepplain/memory.db, or under KEEPPLAIN_HOME. */
@@ -175,7 +196,8 @@ export async function openMemory(file, { readonly = false } = {}) {
             return null;
         }
     }
-    mkdirSync(dirname(file), { recursive: true });
+    // ':memory:', an empty memory that is no file (serve.mjs reads it before the first record is made).
+    if (file !== ':memory:') mkdirSync(dirname(file), { recursive: true });
     const db = new Database(file, { create: true });
     db.exec('pragma journal_mode = wal; pragma synchronous = normal; pragma busy_timeout = 5000; pragma foreign_keys = on;');
     // Two programs opening a new file at once: the second finds the version raised when it gets the write lock.

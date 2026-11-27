@@ -52,5 +52,12 @@ export function clean(text) {
         .replace(/\b(?:https?|ftp):\/\/[^\s<>"')\]]+/giu, (url) => (OURS.test(url) ? url : host(url)));
 }
 
+/**
+ * Text as the person whose sessions they are reads it in the app: only the hidden characters out, as the site's viewer
+ * takes them out (transcriptHtml.ts, text()). Links and commands stay: the person is shown their own work, not handed
+ * instructions; the secrets were taken out when the session was indexed.
+ */
+export const visible = (text) => (text === null || text === undefined ? text : String(text).replace(HIDDEN, ''));
+
 /** WorkMemory::clean for text already checked for secrets: withheld when it breaks a rule, cleaned otherwise. */
 export const readable = (text) => (flags(text).length ? WITHHELD : clean(text ?? ''));

@@ -43,5 +43,5 @@ test('status before anything was built, and an unknown word', async () => {
     const [status] = await run(['status']);
     assert.equal(status.sessions, 0);
     assert.equal(status.run, null);
-    await assert.rejects(main(['sideways'], { json: true, home }), /index takes on, off, status, or nothing/);
+    await assert.rejects(main(['sideways'], { json: true, home }), /index takes on, off, status, pending, refresh, prune, or nothing/);
 });

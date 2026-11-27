@@ -235,7 +235,9 @@ export function expireCandidates(memory, { now = Date.now() } = {}) {
     const expired = [];
     for (const m of stale) {
         const lastLink = memory.query('select max(at) as a from memory_evidence where memory = ?').get(m.id).a ?? 0;
-        if (Math.max(m.created_at, lastLink) >= cutoff) continue;
+        // A candidate the person took out of the archive waits its full time again from then.
+        const back = memory.query("select max(at) as a from memory_events where memory = ? and event = 'unarchived'").get(m.id).a ?? 0;
+        if (Math.max(m.created_at, lastLink, back) >= cutoff) continue;
         memory.transaction(() => {
             const done = memory.query("update memories set status = 'archived', archive_reason = 'expired', updated_at = ? where id = ? and status = 'candidate'").run(now, m.id);
             if (!done.changes) return;

@@ -1,0 +1,641 @@
+/**
+ * The methods of `keepplain serve` over the local index (store.mjs): search, sessions, tasks and the index itself. Their
+ * description for the app is the header of serve.mjs (the one place it is written); this file is how they are answered.
+ *
+ * The index is held open as the memory is (Server.memory): one connection while the server runs, opened again when the
+ * file was replaced. Another connection writes beside it (the indexer, an agent's attach, this server's own regrouping),
+ * and what this one caches is kept only while `pragma data_version` says nobody did.
+ *
+ * Nothing slow runs in this process: answers are one at a time, in order (serve.mjs), and the app asks while the person
+ * types. Indexing, the count of what waits (it lists every agent's folders: seconds), and making the agents' servers follow
+ * the on/off switch (it runs the agents' own programs) are processes of their own, as the agents' hooks start them; this
+ * server watches them and tells the app by notifications.
+ */
+import { spawn } from 'node:child_process';
+import { existsSync, statSync } from 'node:fs';
+import { basename } from 'node:path';
+import { AGENTS } from '../lib/agent.mjs';
+import { selfCommand } from '../lib/runtime.mjs';
+import { localOn, setLocal } from './cli.mjs';
+import { RpcError, WAY } from './rpc.mjs';
+import { visible } from './safety.mjs';
+import { dbPath, openStore } from './store.mjs';
+import { chooseTask, groupTasks, taskChoices } from './tasks.mjs';
+
+/**
+ * The engine, loaded on the first call: the indexer and the search need Bun (its zstd), and serve.mjs is loaded under Node
+ * too, to refuse there in a sentence (serve.mjs, main).
+ */
+let engine = null;
+async function load() {
+    if (!engine) {
+        const [{ alive, indexState }, { search, turnsOf }, { commitFacts }] = await Promise.all([import('./index.mjs'), import('./memory.mjs'), import('./mcp.mjs')]);
+        engine = { alive, indexState, search, turnsOf, commitFacts };
+    }
+
+    return engine;
+}
+
+const iso = (ms) => (ms === null || ms === undefined ? null : new Date(ms).toISOString());
+const firstLine = (text) => String(text ?? '').split('\n').map((l) => l.trim()).find(Boolean)?.slice(0, 120) ?? '';
+export const agentName = (id) => AGENTS[id]?.name ?? id;
+
+/** Turns given in one answer of sessions.turns at most, by default, and a run of tool turns let past that. */
+const TURNS_LIMIT = 100;
+const TURNS_MAX = 500;
+const TOOL_RUN_EXTRA = 400;
+/** An answer stops growing once its turns' text passes this many characters: a turn can be a long diff or a log. */
+const TURNS_CHARS = 2_000_000;
+const LIST_LIMIT = 100;
+const LIST_MAX = 500;
+/** How often a running index run's state is read for the app's progress. */
+const WATCH_MS = 500;
+
+/* ── Parameters ── */
+
+function integer(p, name, { min = 0, max = Number.MAX_SAFE_INTEGER, fallback } = {}) {
+    const v = p[name];
+    if (v === undefined || v === null) return fallback;
+    if (!Number.isInteger(v) || v < min || v > max) throw new RpcError(-32602, `${name} is a whole number from ${min}${max < Number.MAX_SAFE_INTEGER ? ` to ${max}` : ''}.`);
+    return v;
+}
+function string(p, name, { max = 200, required = false } = {}) {
+    const v = p[name];
+    if (v === undefined || v === null) {
+        if (required) throw new RpcError(-32602, `${name} is required.`);
+        return null;
+    }
+    if (typeof v !== 'string' || !v || v.length > max) throw new RpcError(-32602, `${name} is a text of 1 to ${max} characters.`);
+    return v;
+}
+/** A time: an ISO date or milliseconds since the epoch. */
+function time(p, name) {
+    const v = p[name];
+    if (v === undefined || v === null) return null;
+    const ms = typeof v === 'number' ? v : typeof v === 'string' ? Date.parse(v) : NaN;
+    if (!Number.isFinite(ms)) throw new RpcError(-32602, `${name} is a time: an ISO date ("2026-11-01" or "2026-11-01T09:00:00Z") or milliseconds since 1970.`);
+    return ms;
+}
+const page = (p) => ({ limit: integer(p, 'limit', { min: 1, max: LIST_MAX, fallback: LIST_LIMIT }), offset: integer(p, 'offset', { fallback: 0 }) });
+
+/* ── The index held open ── */
+
+/** The index as the server holds it, or null when it is not built yet. */
+export async function heldIndex(s) {
+    await load();
+    const file = dbPath(s.home);
+    const stat = statSync(file, { throwIfNoEntry: false });
+    if (!stat) {
+        closeIndex(s);
+        return null;
+    }
+    if (s.index && s.index.ino === stat.ino) return s.index.db;
+    closeIndex(s);
+    const { db } = await openStore(file);
+    s.index = { db, ino: stat.ino, catalog: null };
+
+    return db;
+}
+
+export function closeIndex(s) {
+    s.index?.db.close();
+    s.index = null;
+}
+
+/** The index, or -32005 when there is none yet: the app then offers the first run (index.run). */
+export async function index(s) {
+    const db = await heldIndex(s);
+    if (!db) throw new RpcError(-32005, 'The index of this computer\'s sessions is not built yet.', { built: false });
+
+    return db;
+}
+
+/**
+ * What the lists name: the index's projects ({key, name, root, here}) and its tasks' titles, read again only when another
+ * connection changed the index. A project's name is the one the memory knows its key by (its repository's folder), else
+ * the folder most of its sessions ran in.
+ */
+export async function catalog(s, db) {
+    const version = db.query('pragma data_version').get().data_version;
+    if (s.index.catalog?.version === version) return s.index.catalog;
+    const memory = await s.memory();
+    const named = new Map();
+    try {
+        for (const r of memory.query('select key, name, root from project_keys order by seen_at').all()) named.set(r.key, r);
+    } catch {
+        // an empty memory
+    }
+    const projects = new Map();
+    for (const r of db.query('select project, cwd, count(*) as n from sessions where project is not null group by project, cwd order by n').all()) {
+        const root = r.cwd ? String(r.cwd).replace(/[\\/]\.claude[\\/]worktrees[\\/].*$/, '') : null;
+        projects.set(r.project, { key: r.project, name: named.get(r.project)?.name ?? (root ? basename(root) : null), root: root ?? null });
+    }
+    for (const p of projects.values()) p.here = Boolean(p.root && existsSync(p.root));
+    const tasks = new Map(db.query('select id, title from tasks').all().map((t) => [t.id, t.title]));
+    s.index.catalog = { version, projects, tasks };
+
+    return s.index.catalog;
+}
+
+const SESSION = 'id, agent, cwd, project, title, first_prompt, started_at, ended_at, source_mtime, turns, task, task_link, maybe_task, task_score';
+const AT = 'coalesce(ended_at, started_at, source_mtime)';
+
+/** A session as the lists give it (SessionItem in serve.mjs). */
+function sessionItem(row, cat) {
+    return {
+        id: row.id, agent: row.agent, agent_name: agentName(row.agent),
+        title: visible(row.title || firstLine(row.first_prompt)) || null, title_from: row.title ? 'agent' : row.first_prompt ? 'prompt' : null,
+        project: row.project ? cat.projects.get(row.project) ?? { key: row.project, name: null, root: null, here: false } : null, cwd: row.cwd ?? null,
+        started_at: iso(row.started_at), ended_at: iso(row.ended_at), at: iso(row.ended_at ?? row.started_at ?? row.source_mtime), turns: row.turns,
+        task: row.task ? { id: row.task, title: visible(cat.tasks.get(row.task) ?? null) } : null, task_link: row.task_link ?? null,
+        doubt: row.maybe_task ? { task: row.maybe_task, title: visible(cat.tasks.get(row.maybe_task) ?? null), score: row.task_score } : null,
+    };
+}
+
+const TASK = `select t.id, t.project, t.title, t.created_at, t.updated_at, count(s.id) as sessions, group_concat(distinct s.agent) as agents,
+    sum(s.maybe_task is not null) as doubts from tasks t join sessions s on s.task = t.id`;
+
+/** A task as the lists give it (TaskItem in serve.mjs). */
+function taskItem(row, cat) {
+    return {
+        id: row.id, title: visible(row.title) || 'Untitled task', project: row.project ? cat.projects.get(row.project) ?? null : null,
+        created_at: iso(row.created_at), updated_at: iso(row.updated_at), sessions: row.sessions, agents: String(row.agents ?? '').split(',').filter(Boolean), doubts: row.doubts ?? 0,
+    };
+}
+
+const taskRow = (db, id) => db.query(`${TASK} where t.id = ? group by t.id`).get(id);
+const recent = (db, task, cat, n = 3) => db.query(`select ${SESSION} from sessions where task = ? order by ${AT} desc, id limit ?`).all(task, n).map((r) => sessionItem(r, cat));
+
+/** A project key the app passed: one the index has, or -32602. */
+function projectKey(p, cat) {
+    const key = string(p, 'project', { max: 200 });
+    if (key !== null && !cat.projects.has(key)) throw new RpcError(-32602, `The index has no project "${key}": take its key from sessions.projects.`);
+    return key;
+}
+
+/** The doubtful grouping of a session, for the Tasks screen (Doubt in serve.mjs). */
+function doubtOf(db, row, cat) {
+    const here = taskRow(db, row.task);
+    const there = taskRow(db, row.maybe_task);
+
+    return {
+        session: sessionItem(row, cat), task: here ? taskItem(here, cat) : null,
+        candidate: there ? { ...taskItem(there, cat), recent: recent(db, there.id, cat) } : null, score: row.task_score,
+    };
+}
+
+/* ── Index runs: processes of their own, watched ── */
+
+/** The run the index state file describes, as the app gets it (Run in serve.mjs). */
+export function runView(home) {
+    const st = engine.indexState(home);
+    if (!st) return null;
+    const going = st.status === 'running' || st.status === 'listing';
+
+    return {
+        status: going && !(st.pid && engine.alive(st.pid)) ? 'stopped' : st.status, pid: st.pid ?? null, scope: st.scope ?? (st.total === 1 ? 'sessions' : 'all'), rebuild: Boolean(st.rebuild),
+        started_at: iso(st.started_at), finished_at: iso(st.finished_at), total: st.total ?? 0, done: st.done ?? 0, indexed: st.indexed ?? 0, failed: st.failed ?? 0,
+        error: st.error ?? st.last_error ?? null,
+    };
+}
+const going = (run) => run && (run.status === 'running' || run.status === 'listing');
+
+/** The run this server started, while its process has not written its state yet (it waits for the lock, or loads). */
+function starting(s) {
+    const child = s.watch?.child;
+    if (!child || s.watch.own || child.exitCode !== null || child.signalCode !== null || engine.indexState(s.home)?.pid === child.pid) return null;
+
+    return { status: 'starting', pid: child.pid ?? null, scope: 'all', rebuild: child.rebuild, started_at: iso(child.startedAt), finished_at: null, total: 0, done: 0, indexed: 0, failed: 0, error: null };
+}
+
+/** `keepplain <args>` as a process of its own, as the agents' hooks start one: it outlives this server ($detached). */
+export function program(s, args, { detached }) {
+    const [command, argv] = selfCommand(args);
+    const child = spawn(command, argv, { detached, stdio: ['ignore', detached ? 'ignore' : 'pipe', 'ignore'], windowsHide: true, env: s.env });
+    if (detached) child.unref();
+
+    return child;
+}
+
+/**
+ * Watches the index's state file while a run goes on, and tells the app: index.progress when what it did changed (at
+ * most every WATCH_MS), index.finished once it ended. $started: the process this server started, whose end is also
+ * noticed when it never got to write the state (another run held the index for longer than it waited).
+ */
+function watchRuns(s, started = null) {
+    const w = (s.watch ??= { timer: null, last: null, child: null, own: null });
+    if (started) Object.assign(w, { child: started, own: null });
+    if (w.timer) return;
+    const progress = (run) => {
+        const key = `${run.pid}:${run.status}:${run.done}:${run.indexed}:${run.failed}:${run.total}`;
+        if (key === w.last) return;
+        w.last = key;
+        s.notify('index.progress', { run });
+    };
+    const finish = (run) => {
+        // What was counted as waiting before the run is not what waits after it: counted again on request.
+        s.lastCount = null;
+        s.notify('index.finished', { run });
+        clearInterval(w.timer);
+        s.watch = null;
+    };
+    const tick = () => {
+        const run = runView(s.home);
+        if (w.child) {
+            if (run?.pid === w.child.pid) w.own = run;
+            const ended = w.child.exitCode !== null || w.child.signalCode !== null;
+            if (!ended) {
+                // Ours, as it goes; until it writes its state (another run's lock it waits for) nothing is said.
+                if (going(w.own) && run?.pid === w.child.pid) progress(run);
+                return;
+            }
+            const ok = w.child.exitCode === 0;
+            // Its own last word; or, when a later run wrote over it meanwhile, what it was last seen doing. Ended without
+            // a word: it waited for another run in vain (busy), or failed before it began.
+            if (w.own) return finish(run?.pid === w.child.pid ? run : { ...w.own, status: ok ? 'done' : 'failed' });
+            return finish({ ...(run ?? {}), status: ok ? 'busy' : 'failed', pid: w.child.pid });
+        }
+        // A run this server did not start (the app's earlier server, the terminal): followed while it goes.
+        if (going(run)) return progress(run);
+        if (w.last !== null) return finish(run);
+        clearInterval(w.timer);
+        s.watch = null;
+    };
+    w.timer = setInterval(tick, WATCH_MS);
+    w.timer.unref?.();
+}
+
+export function stopWatching(s) {
+    if (s.watch?.timer) clearInterval(s.watch.timer);
+    s.watch = null;
+}
+
+/** The count of what waits, in a process of its own: index.counted when it is done. */
+function count(s) {
+    if (s.counting) return false;
+    const child = program(s, ['index', 'pending', '--json'], { detached: false });
+    s.counting = child;
+    let out = '';
+    child.stdout.setEncoding('utf8').on('data', (d) => { out += d; });
+    child.on('close', (code) => {
+        s.counting = null;
+        const line = out.trim().split('\n').pop();
+        let counted = null;
+        try {
+            counted = code === 0 ? JSON.parse(line) : null;
+        } catch {
+            // said nothing readable
+        }
+        if (counted) s.lastCount = { found: counted.found, indexed: counted.indexed, waiting: counted.waiting, new: counted.new, changed: counted.changed, agents: counted.agents, ms: counted.ms, at: iso(Date.now()) };
+        s.notify('index.counted', counted ? { count: s.lastCount } : { count: null, error: `keepplain index pending stopped (${code}).` });
+    });
+    child.on('error', () => { s.counting = null; });
+
+    return true;
+}
+
+/** The agents' servers made to follow the switch, one process at a time; the last switch wins. index.refreshed after. */
+function refreshAgents(s) {
+    if (s.refreshing) {
+        s.refreshAgain = true;
+        return;
+    }
+    const child = program(s, ['index', 'refresh', '--json'], { detached: false });
+    s.refreshing = child;
+    child.stdout.resume();
+    const done = (code) => {
+        if (s.refreshing !== child) return;
+        s.refreshing = null;
+        if (s.refreshAgain) {
+            s.refreshAgain = false;
+            refreshAgents(s);
+            return;
+        }
+        s.notify('index.refreshed', { enabled: localOn(s.home), ok: code === 0 });
+    };
+    child.on('close', done);
+    child.on('error', () => done(-1));
+}
+
+/* ── The methods ── */
+
+export const INDEX_METHODS = {
+    'search.query': {
+        run: async (s, p) => {
+            const t0 = performance.now();
+            const db = await index(s);
+            const cat = await catalog(s, db);
+            const query = typeof p.query === 'string' ? p.query.slice(0, 500) : p.query === undefined || p.query === null ? '' : null;
+            if (query === null) throw new RpcError(-32602, 'query is the text the person typed.');
+            const project = projectKey(p, cat);
+            const scope = p.scope ?? (project ? 'project' : 'all');
+            if (!['project', 'all'].includes(scope)) throw new RpcError(-32602, 'scope is "project" (the project given) or "all".');
+            if (scope === 'project' && !project) throw new RpcError(-32602, 'scope "project" needs project: the key of one of sessions.projects.');
+            const paths = p.paths === undefined || p.paths === null ? [] : p.paths;
+            if (!Array.isArray(paths) || paths.length > 20 || paths.some((x) => typeof x !== 'string' || !x || x.length > 500)) throw new RpcError(-32602, 'paths is a list of up to 20 file paths, relative to the repository.');
+            const commit = string(p, 'commit', { max: 40 });
+            if (commit !== null && !/^[0-9a-f]{7,40}$/i.test(commit)) throw new RpcError(-32602, 'commit is a commit sha: 7 to 40 hex characters.');
+            const task = string(p, 'task', { max: 200 });
+            const limit = integer(p, 'limit', { min: 1, max: 10, fallback: 10 });
+            const cursor = integer(p, 'cursor', { min: 0, max: 10000, fallback: 0 });
+            if (!query.trim() && !paths.length && !commit && !project && !task) throw new RpcError(-32602, 'Give a query, paths or a commit; or a project or a task to list its tasks.');
+            // A commit without its trailers: its repository says which sessions made it, when it is on this computer.
+            let facts = {};
+            if (commit) {
+                const root = project ? cat.projects.get(project)?.root : null;
+                if (root && existsSync(root)) facts = engine.commitFacts(commit, root);
+            }
+            const args = {
+                query, project_key: project ?? undefined, scope, task_id: task ?? undefined, paths, commit: commit ?? undefined, limit, cursor: String(cursor),
+                ...(facts.agent_sessions?.length ? { agent_sessions: facts.agent_sessions } : {}), ...(facts.subject ? { subject: facts.subject } : {}),
+            };
+            const found = engine.search(db, args, { memory: await s.memory(), cwd: null, show: visible });
+            const at = db.query(`select agent, ${AT} as at from sessions where id = ?`);
+            const tasks = found.tasks.map((t) => ({
+                id: t.id, title: t.title, project: t.project_id ? cat.projects.get(t.project_id) ?? null : null, updated_at: t.updated_at, agent: t.agent, agent_name: t.agent ? agentName(t.agent) : null,
+                matched_sessions: (t.matched_sessions ?? []).map(({ session_id: id, title, in: where, excerpt, change, rejected, superseded, note }) => {
+                    const row = at.get(id);
+                    return {
+                        session_id: id, title, agent: row?.agent ?? null, agent_name: row ? agentName(row.agent) : null, at: iso(row?.at), in: where,
+                        ...(excerpt ? { excerpt } : {}), ...(change ? { change } : {}), ...(rejected ? { rejected } : {}), ...(superseded ? { superseded } : {}), ...(note ? { note } : {}),
+                    };
+                }),
+            }));
+
+            return {
+                status: found.status, tasks, ...(found.words_matched ? { words_matched: found.words_matched } : {}),
+                next_cursor: found.next_cursor === null ? null : Number(found.next_cursor), scope: found.scope, ms: Math.round(performance.now() - t0),
+            };
+        },
+    },
+
+    'sessions.projects': {
+        run: async (s) => {
+            const db = await index(s);
+            const cat = await catalog(s, db);
+            const rows = db.query(`select project, count(*) as sessions, count(distinct task) as tasks, max(${AT}) as at from sessions where project is not null group by project order by at desc`).all();
+
+            return { projects: rows.map((r) => ({ ...cat.projects.get(r.project), sessions: r.sessions, tasks: r.tasks, last_at: iso(r.at) })) };
+        },
+    },
+
+    'sessions.list': {
+        run: async (s, p) => {
+            const db = await index(s);
+            const cat = await catalog(s, db);
+            const where = [];
+            const binds = [];
+            const project = projectKey(p, cat);
+            if (project) {
+                where.push('project = ?');
+                binds.push(project);
+            }
+            if (p.agent !== undefined) {
+                const agents = [p.agent].flat();
+                if (!agents.length || agents.some((a) => typeof a !== 'string' || !a)) throw new RpcError(-32602, 'agent is an agent\'s id (claude-code, codex, cursor, pi, ...) or a list of them.');
+                where.push(`agent in (${agents.map(() => '?').join(',')})`);
+                binds.push(...agents);
+            }
+            const since = time(p, 'since');
+            const until = time(p, 'until');
+            if (since !== null) {
+                where.push(`${AT} >= ?`);
+                binds.push(since);
+            }
+            if (until !== null) {
+                where.push(`${AT} < ?`);
+                binds.push(until);
+            }
+            const task = string(p, 'task');
+            if (task) {
+                where.push('task = ?');
+                binds.push(task);
+            }
+            const { limit, offset } = page(p);
+            const sql = where.length ? `where ${where.join(' and ')}` : '';
+            const total = db.query(`select count(*) as n from sessions ${sql}`).get(...binds).n;
+            const rows = db.query(`select ${SESSION} from sessions ${sql} order by ${AT} desc, id limit ? offset ?`).all(...binds, limit, offset);
+
+            return { sessions: rows.map((r) => sessionItem(r, cat)), total };
+        },
+    },
+
+    'sessions.get': {
+        run: async (s, p) => {
+            const id = string(p, 'id', { required: true });
+            const db = await index(s);
+            const cat = await catalog(s, db);
+            const row = db.query(`select ${SESSION}, continues, fork_of, redacted, home_paths from sessions where id = ?`).get(id);
+            if (!row) throw new RpcError(-32002, `There is no session ${id} in the index.`, { id });
+            const turns = engine.turnsOf(db, id);
+            // transcriptStats (the site's transcriptHtml.ts), over the whole session, for the viewer's head.
+            const files = new Set();
+            const stats = { prompts: 0, replies: 0, calls: 0, files: 0, started_at: null, ended_at: null };
+            let [first, last] = [null, null];
+            const prompts = [];
+            turns.forEach((t, cursor) => {
+                const flags = t.flags ?? [];
+                if (t.role === 'user' && !flags.includes('interrupted')) {
+                    stats.prompts++;
+                    prompts.push({ cursor, n: stats.prompts, text: gist(t.text, 90) });
+                } else if (t.role === 'assistant') stats.replies++;
+                else if (t.call) stats.calls++;
+                if (t.change) files.add(`${t.change.root ?? ''}/${t.change.path}`);
+                if (typeof t.at === 'number') [first, last] = [first === null ? t.at : Math.min(first, t.at), last === null ? t.at : Math.max(last, t.at)];
+            });
+            Object.assign(stats, { files: files.size, started_at: iso(first), ended_at: iso(last) });
+
+            return {
+                session: { ...sessionItem(row, cat), continues: row.continues ?? null, fork_of: row.fork_of ?? null },
+                stats, redacted: { values: row.redacted ?? 0, home_paths: row.home_paths ?? 0 }, prompts, total: turns.length,
+            };
+        },
+    },
+
+    'sessions.turns': {
+        run: async (s, p) => {
+            const id = string(p, 'id', { required: true });
+            const limit = integer(p, 'limit', { min: 1, max: TURNS_MAX, fallback: TURNS_LIMIT });
+            const db = await index(s);
+            if (!db.query('select 1 from sessions where id = ?').get(id)) throw new RpcError(-32002, `There is no session ${id} in the index.`, { id });
+            const turns = engine.turnsOf(db, id);
+            const total = turns.length;
+            if (p.cursor !== undefined && p.before !== undefined) throw new RpcError(-32602, 'Give cursor (turns from it on) or before (turns before it), not both.');
+            const tool = (i) => turns[i]?.role === 'tool';
+            // A run of tool turns is drawn as one block (calls with their results): an answer never starts inside one.
+            const back = (i) => {
+                let at = i;
+                for (let n = 0; at > 0 && tool(at) && tool(at - 1) && n < TOOL_RUN_EXTRA; n++) at--;
+                return at;
+            };
+            let start;
+            if (p.before !== undefined) {
+                const end = Math.min(integer(p, 'before', { fallback: total }), total);
+                start = back(Math.max(0, end - limit));
+                return answerTurns(id, turns, start, end, total);
+            }
+            start = back(Math.min(integer(p, 'cursor', { fallback: 0 }), total));
+            let end = start;
+            let chars = 0;
+            while (end < total) {
+                const boundary = end === start || !(tool(end - 1) && tool(end));
+                if (boundary && end - start >= limit) break;
+                if (end - start >= limit + TOOL_RUN_EXTRA) break;
+                if (chars >= TURNS_CHARS) break;
+                chars += String(turns[end].text ?? '').length;
+                end++;
+            }
+
+            return answerTurns(id, turns, start, end, total);
+        },
+    },
+
+    'tasks.list': {
+        run: async (s, p) => {
+            const db = await index(s);
+            const cat = await catalog(s, db);
+            const project = projectKey(p, cat);
+            const { limit, offset } = page(p);
+            const sql = project ? 'where t.project = ?' : '';
+            const binds = project ? [project] : [];
+            const total = db.query(`select count(*) as n from tasks t ${sql}`).get(...binds).n;
+            const rows = db.query(`${TASK} ${sql} group by t.id order by t.updated_at desc, t.id limit ? offset ?`).all(...binds, limit, offset);
+
+            return { tasks: rows.map((r) => ({ ...taskItem(r, cat), recent: recent(db, r.id, cat) })), total };
+        },
+    },
+
+    'tasks.get': {
+        run: async (s, p) => {
+            const id = string(p, 'id', { required: true });
+            const db = await index(s);
+            const cat = await catalog(s, db);
+            const row = taskRow(db, id);
+            if (!row) throw new RpcError(-32002, `There is no task ${id} in the index.`, { id });
+            const sessions = db.query(`select ${SESSION} from sessions where task = ? order by ${AT} desc, id`).all(id);
+            const asked = db.query(`select ${SESSION} from sessions where maybe_task is not null and (task = ? or maybe_task = ?) order by ${AT} desc, id`).all(id, id);
+
+            return { task: taskItem(row, cat), sessions: sessions.map((r) => sessionItem(r, cat)), doubts: asked.map((r) => doubtOf(db, r, cat)) };
+        },
+    },
+
+    'tasks.doubts': {
+        run: async (s, p) => {
+            const db = await index(s);
+            const cat = await catalog(s, db);
+            const project = projectKey(p, cat);
+            const { limit, offset } = page(p);
+            const sql = `where maybe_task is not null${project ? ' and project = ?' : ''}`;
+            const binds = project ? [project] : [];
+            const total = db.query(`select count(*) as n from sessions ${sql}`).get(...binds).n;
+            const rows = db.query(`select ${SESSION} from sessions ${sql} order by ${AT} desc, id limit ? offset ?`).all(...binds, limit, offset);
+
+            return { doubts: rows.map((r) => doubtOf(db, r, cat)), total };
+        },
+    },
+
+    'tasks.decide': {
+        decision: true,
+        run: async (s, p) => {
+            const session = string(p, 'session', { required: true });
+            const task = string(p, 'task', { required: true });
+            if (typeof p.same !== 'boolean') throw new RpcError(-32602, 'same is true (the session is part of the task) or false (it is not).');
+            const db = await index(s);
+            const row = db.query(`select ${SESSION} from sessions where id = ?`).get(session);
+            if (!row) throw new RpcError(-32002, `There is no session ${session} in the index.`, { id: session });
+            const memory = await s.memory({ write: true });
+            const before = taskChoices(memory).get(session);
+            // What the person can answer: the task the grouping asked about, or one they answered about already (to undo).
+            if (row.maybe_task !== task && before?.task !== task) {
+                throw new RpcError(-32004, `Session ${session} is not asked about task ${task}.`, { why: 'not_asked', session: sessionItem(row, await catalog(s, db)) });
+            }
+            chooseTask(memory, { session, task, same: p.same, way: WAY });
+            // The grouping made again at once, on a connection of its own: the held one then sees the change (data_version).
+            let regrouped = true;
+            const { db: writer } = await openStore(dbPath(s.home));
+            try {
+                groupTasks(writer, undefined, { choices: taskChoices(memory) });
+            } catch (e) {
+                // The index is busy (a run writes it): the answer is kept, and that run's grouping applies it.
+                if (!/busy|locked/i.test(String(e?.message ?? e))) throw e;
+                regrouped = false;
+            } finally {
+                writer.close();
+            }
+            const cat = await catalog(s, db);
+            const now = db.query(`select ${SESSION} from sessions where id = ?`).get(session);
+            const where = now?.task ? taskRow(db, now.task) : null;
+
+            return { session: now ? sessionItem(now, cat) : null, task: where ? taskItem(where, cat) : null, regrouped };
+        },
+    },
+
+    'index.status': {
+        run: async (s) => {
+            const file = dbPath(s.home);
+            const db = await heldIndex(s);
+            const counts = db
+                ? db.query('select (select count(*) from sessions) as sessions, (select count(*) from tasks) as tasks, (select count(*) from sessions where maybe_task is not null) as doubts').get()
+                : { sessions: 0, tasks: 0, doubts: 0 };
+            const agents = db ? db.query('select agent, count(*) as n from sessions group by agent order by n desc').all().map((r) => ({ agent: r.agent, agent_name: agentName(r.agent), sessions: r.n })) : [];
+            const bytes = ['', '-wal', '-shm'].reduce((n, suffix) => n + (statSync(`${file}${suffix}`, { throwIfNoEntry: false })?.size ?? 0), 0);
+            const run = starting(s) ?? runView(s.home);
+            if (going(run)) watchRuns(s);
+
+            return { enabled: localOn(s.home), built: Boolean(db), ...counts, agents, bytes, run, waiting: s.lastCount ?? null, counting: Boolean(s.counting) };
+        },
+    },
+
+    'index.enable': {
+        decision: true,
+        run: async (s, p) => {
+            if (typeof p.on !== 'boolean') throw new RpcError(-32602, 'on is true (the agents keep the index up to date) or false.');
+            // The setting now; the agents' servers follow in a process of its own (index.refreshed).
+            const enabled = await setLocal(p.on, { home: s.home });
+            refreshAgents(s);
+
+            return { enabled };
+        },
+    },
+
+    'index.run': {
+        run: async (s, p) => {
+            if (p.rebuild !== undefined && typeof p.rebuild !== 'boolean') throw new RpcError(-32602, 'rebuild is true (read every session again) or false.');
+            await load();
+            const now = starting(s) ?? runView(s.home);
+            if (going(now) || now?.status === 'starting') {
+                watchRuns(s);
+                return { started: false, run: now };
+            }
+            // It waits a minute for a hook's run of one session to end, rather than give up on the person's run.
+            const child = program(s, ['index', '--json', '--wait=60', ...(p.rebuild ? ['--rebuild'] : [])], { detached: true });
+            child.startedAt = Date.now();
+            child.rebuild = Boolean(p.rebuild);
+            watchRuns(s, child);
+
+            return { started: true, run: starting(s) };
+        },
+    },
+
+    'index.count': {
+        run: async (s) => ({ started: count(s) }),
+    },
+};
+
+/** A part of a session's turns: each as the index keeps it (TranscriptTurn), with its place and its prompt's number. */
+function answerTurns(id, turns, start, end, total) {
+    let n = 0;
+    for (let i = 0; i < start; i++) if (isPrompt(turns[i])) n++;
+    const part = turns.slice(start, end).map((t, k) => ({ cursor: start + k, ...t, ...(isPrompt(t) ? { prompt: ++n } : {}) }));
+
+    return { session_id: id, from: start, to: end, total, turns: part, next_cursor: end < total ? end : null, before: start > 0 ? start : null };
+}
+
+const isPrompt = (t) => t.role === 'user' && !(t.flags ?? []).includes('interrupted');
+
+/** A prompt's first line, as the viewer's list of prompts has it (transcriptHtml.ts, gist). */
+function gist(value, max) {
+    const line = (String(value ?? '').split('\n').find((l) => l.trim() !== '') ?? '').trim().replace(/`/g, '').replace(/\s+/g, ' ');
+
+    return visible(line.length > max ? `${line.slice(0, max).trimEnd()}…` : line);
+}

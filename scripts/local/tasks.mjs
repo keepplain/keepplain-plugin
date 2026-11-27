@@ -8,14 +8,38 @@
  * the candidate (sessions.maybe_task) for the person to join it in one click: precision over recall, as on the site.
  *
  * The whole grouping is made again after each indexing run, in the order the sessions began: it is cheap, and a task's
- * id is its first session's, so ids stay put from one run to the next. What a person chose will be kept apart (L3).
+ * id is its first session's, so ids stay put from one run to the next.
+ *
+ * The person's answers to those doubtful cases (the app's Tasks screen) are kept in the memory's file (memory-store.mjs,
+ * task_choices), not in the index: a rebuild of the index cannot read them back from the agents' files. Each is for one
+ * session and the task it was asked about. "The same task" puts the session there (task_link 'person') before anything
+ * else, when that task still exists; "not the same" keeps it out of that task, whatever the scores say later, and it is
+ * not asked about that task again. A task the answer names that no longer exists (its first session now went elsewhere)
+ * leaves the session to the scores.
  */
 import { GROUPING_CONFIG, decide, scoreTask } from '../lib/grouping.mjs';
 
 const DAY = 86_400_000;
 
-/** Groups every session of the index into tasks. {tasks, sessions, attached, asked}. */
-export function groupTasks(db, config = GROUPING_CONFIG) {
+/** The person's answers, from the memory's store ($memory, or null when there is none): Map session → {task, same}. */
+export function taskChoices(memory) {
+    if (!memory) return new Map();
+    try {
+        return new Map(memory.query('select session, task, same from task_choices').all().map((r) => [r.session, { task: r.task, same: Boolean(r.same) }]));
+    } catch {
+        // A memory read-only and older than the table: no answers yet.
+        return new Map();
+    }
+}
+
+/** Keeps the person's answer for $session: it is ($same) or is not part of $task. $way: how it was given (app). */
+export function chooseTask(memory, { session, task, same, way, now = Date.now() }) {
+    memory.query('insert into task_choices (session, task, same, way, at) values (?, ?, ?, ?, ?) on conflict (session) do update set task = excluded.task, same = excluded.same, way = excluded.way, at = excluded.at')
+        .run(session, task, same ? 1 : 0, way, now);
+}
+
+/** Groups every session of the index into tasks; $choices, the person's answers (taskChoices). {tasks, sessions, attached, asked}. */
+export function groupTasks(db, config = GROUPING_CONFIG, { choices = new Map() } = {}) {
     const sessions = db.query('select id, project, title, first_prompt, started_at, source_mtime, signals, continues, fork_of from sessions order by coalesce(started_at, source_mtime), id').all();
     const taskOf = new Map();
     const tasks = new Map();
@@ -35,12 +59,16 @@ export function groupTasks(db, config = GROUPING_CONFIG) {
         let maybe = null;
         // A certain link: the session it continues or forks, grouped before it.
         const linked = [s.continues, s.fork_of].map((id) => (id ? taskOf.get(id) : null)).find(Boolean);
-        if (chosen.has(s.id) && tasks.has(chosen.get(s.id))) {
+        const person = choices.get(s.id);
+        if (person?.same && tasks.has(person.task)) {
+            [task, link, score] = [tasks.get(person.task), 'person', null];
+        } else if (chosen.has(s.id) && tasks.has(chosen.get(s.id))) {
             [task, link, score] = [tasks.get(chosen.get(s.id)), 'agent', null];
         } else if (linked) {
             [task, link, score] = [tasks.get(linked), s.continues && taskOf.get(s.continues) === linked ? 'continues' : 'fork', 1];
         } else if (s.project) {
-            const open = (byProject.get(s.project) ?? []).filter((t) => at - t.last_at < config.window_days * DAY && at >= t.first_at);
+            // A task the person said this session is not part of is not offered to it.
+            const open = (byProject.get(s.project) ?? []).filter((t) => at - t.last_at < config.window_days * DAY && at >= t.first_at && !(person && !person.same && t.id === person.task));
             const scored = open.map((t) => ({ task: t, score: scoreTask(session, signalsOf(t), config) }));
             const decision = decide(scored, config);
             if (decision.action === 'attach') {

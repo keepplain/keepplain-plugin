@@ -24,9 +24,11 @@ import { allSessions, sessionCwd } from '../lib/sessions.mjs';
 import { readSidecar } from '../lib/sidecar.mjs';
 import { slimLine } from '../lib/slim.mjs';
 import { transcriptTurns } from '../lib/turns.mjs';
+import { keepCutoff, keepDays } from './cli.mjs';
 import { changesOf } from './changes.mjs';
-import { dbPath, openStore, packJson, packTurns, unpackJson } from './store.mjs';
-import { groupTasks } from './tasks.mjs';
+import { clearIndex, dbPath, openStore, packJson, packTurns, unpackJson } from './store.mjs';
+import { groupTasks, taskChoices } from './tasks.mjs';
+import { HourlyUsage } from './usage-hours.mjs';
 import { indexText } from './words.mjs';
 
 /** WorkMemory::CHUNK and TURN_CHARS. */
@@ -38,11 +40,15 @@ export const PER_SESSION = 1_000_000;
 export const passageId = (rowid, position) => rowid * PER_SESSION + position;
 export const sessionOfPassage = (id) => Math.floor(id / PER_SESSION);
 
-/** Sessions of the last ten years: all of them, short of a limit the person sets (L3). */
+/** Sessions of the last ten years: all of them, short of the keeping time the person sets (cli.mjs, keepDays). */
 const ALL_DAYS = 3650;
 
 /** A lock older than this whose holder does not answer is taken over. */
 const STALE_LOCK_MS = 10 * 60_000;
+
+/** The state is written every this many sessions, or sooner when a second has gone by: the app shows it as progress. */
+const STATE_EVERY = 25;
+const STATE_MS = 1000;
 
 const lockFile = (home) => join(home, 'local.lock');
 const stateFile = (home) => join(home, 'index-state.json');
@@ -89,7 +95,7 @@ export function takeLock(home, now = Date.now()) {
 
 export const releaseLock = (home) => rmSync(lockFile(home), { force: true });
 
-function alive(pid) {
+export function alive(pid) {
     try {
         process.kill(pid, 0);
         return true;
@@ -101,28 +107,48 @@ function alive(pid) {
 /**
  * Indexes every session that changed since it was last read. {indexed, unchanged, failed, total, ms}, or
  * {busy: true} when another indexer runs. $sessions, [{agent, id, path}], reads those only (a hook's own session) instead of
- * listing every agent's.
+ * listing every agent's. $rebuild empties the index first (clearIndex) and reads every session again. $wait: how long to
+ * wait for another indexer's lock before giving up (a hook's run of one session takes about a second).
  */
-export async function indexAll({ home, env = process.env, now = Date.now(), sessions = null, limit = Infinity, onSession = null } = {}) {
+export async function indexAll({ home, env = process.env, now = Date.now(), sessions = null, limit = Infinity, onSession = null, rebuild = false, wait = 0 } = {}) {
     mkdirSync(home, { recursive: true });
-    if (!takeLock(home, now)) return { busy: true };
+    for (let taken = takeLock(home, now), until = Date.now() + wait; !taken; taken = takeLock(home)) {
+        if (Date.now() >= until) return { busy: true };
+        await new Promise((resolve) => setTimeout(resolve, 250));
+    }
     const started = Date.now();
-    const { db } = await openStore(dbPath(home));
-    const counts = { indexed: 0, unchanged: 0, failed: 0, total: 0 };
-    // The memory (memory.db), when it is there: the indexer checks the records' source quotes against the sessions it
-    // reads (memory-records.mjs, verifyCitations). It is a file of its own; a session never read into it is left alone.
-    const memory = await openMemoryIfAny(home);
+    let db;
     try {
+        ({ db } = await openStore(dbPath(home)));
+    } catch (e) {
+        releaseLock(home);
+        throw e;
+    }
+    const counts = { indexed: 0, unchanged: 0, failed: 0, total: 0, removed: 0 };
+    // The memory (memory.db), when it is there: the indexer checks the records' source quotes against the sessions it
+    // reads (memory-records.mjs, verifyCitations), and the grouping keeps the person's answers on doubtful tasks
+    // (tasks.mjs). It is a file of its own; a session never read into it is left alone.
+    const memory = await openMemoryIfAny(home);
+    const scope = sessions ? 'sessions' : 'all';
+    // The keeping time the person set (cli.mjs, keepDays): what is older goes first, and is not read again.
+    const cutoff = keepCutoff(home, now);
+    try {
+        if (rebuild) clearIndex(db);
+        if (cutoff !== null) counts.removed = pruneIndex(db, cutoff);
         const known = new Map(db.query('select id, source_mtime, source_size from sessions').all().map((r) => [r.id, r]));
-        let listed = (sessions ?? allSessions({ env, now, days: ALL_DAYS })).slice(0, limit);
+        const state = { status: 'running', pid: process.pid, scope, rebuild, started_at: started, total: 0, done: 0, indexed: 0, failed: 0, removed: counts.removed };
+        // Listing every agent's sessions takes seconds: the app is told the run has begun before.
+        writeState(home, { ...state, status: 'listing' });
+        let listed = (sessions ?? allSessions({ env, now, days: ALL_DAYS })).filter((s) => kept(s, cutoff)).slice(0, limit);
         // The first build goes from the oldest: a continued Claude Code conversation is then always read after the one it
         // copies, whose lines it leaves out (readSession). Later runs, newest first: that one was read long ago.
         if (!known.size) listed = [...listed].sort((a, b) => a.mtimeMs - b.mtimeMs);
         counts.total = listed.length;
         const titles = codexTitles(env);
         const projects = new Map();
-        const state = { status: 'running', pid: process.pid, started_at: started, total: listed.length, done: 0, indexed: 0, failed: 0 };
+        state.total = listed.length;
         writeState(home, state);
+        let written = Date.now();
         for (const s of listed) {
             const stat = statSync(s.path, { throwIfNoEntry: false });
             const before = known.get(s.id);
@@ -140,14 +166,19 @@ export async function indexAll({ home, env = process.env, now = Date.now(), sess
             state.done++;
             state.indexed = counts.indexed;
             state.failed = counts.failed;
-            if (state.done % 25 === 0) writeState(home, state);
+            if (state.done % STATE_EVERY === 0 || Date.now() - written >= STATE_MS) {
+                writeState(home, state);
+                written = Date.now();
+            }
             onSession?.(s, state);
         }
         // The tasks again, with the sessions just read: the grouping is cheap and only now has all of them.
-        if (counts.indexed) groupTasks(db);
+        if (counts.indexed || counts.removed || rebuild) groupTasks(db, undefined, { choices: taskChoices(memory) });
+        // Sessions taken out for their age: their space given back.
+        if (counts.removed) compact(db);
         writeState(home, { ...state, status: 'done', finished_at: Date.now() });
     } catch (e) {
-        writeState(home, { status: 'failed', error: String(e?.message ?? e), finished_at: Date.now() });
+        writeState(home, { status: 'failed', pid: process.pid, scope, rebuild, started_at: started, error: String(e?.message ?? e), finished_at: Date.now() });
         throw e;
     } finally {
         db.close();
@@ -156,6 +187,85 @@ export async function indexAll({ home, env = process.env, now = Date.now(), sess
     }
 
     return { ...counts, ms: Date.now() - started };
+}
+
+/**
+ * Whether session $s (with its file's mtimeMs, or its path) is within the keeping time ($cutoff, null for everything):
+ * a session is as old as its file's last change, the same time the index keeps as source_mtime and pruneIndex goes by,
+ * so one that went for its age is not listed again until its agent writes to it again.
+ */
+function kept(s, cutoff) {
+    if (cutoff === null) return true;
+    const mtime = s.mtimeMs ?? statSync(s.path, { throwIfNoEntry: false })?.mtimeMs ?? 0;
+
+    return mtime >= cutoff;
+}
+
+/**
+ * Takes out of the index the sessions older than $cutoff (their file last changed before it): the keeping time the
+ * person set. Only the index's copy goes: the agents' files are left as they are, and the memory (memory.db) keeps its
+ * records and their quotes, a file of its own. How many went; the caller groups the tasks again.
+ */
+export function pruneIndex(db, cutoff) {
+    const old = db.query('select id from sessions where source_mtime < ?').all(cutoff).map((r) => r.id);
+    for (let i = 0; i < old.length; i += 100) {
+        db.transaction(() => {
+            for (const id of old.slice(i, i + 100)) forget(db, id);
+        }).immediate();
+    }
+
+    return old.length;
+}
+
+/**
+ * Gives back the space sessions taken out of the index held. The words' index (FTS5, contentless) does not shrink when
+ * rows go: it writes their deletion as more data. On the owner's machine taking out 362 of 2000 sessions grew the file
+ * from 349 to 478 MB; merging the words' index and VACUUM brought it to 312 MB, in about 8 s. Run by the processes that
+ * take sessions out for their age (an index run, `index prune`), never by `serve`, which answers the app. Best effort:
+ * with another program writing, the space stays and is reused.
+ */
+export function compact(db) {
+    try {
+        db.exec("insert into passage_words(passage_words) values('optimize')");
+        db.exec("insert into title_words(title_words) values('optimize')");
+        db.exec('vacuum');
+        db.query('pragma wal_checkpoint(truncate)').get();
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * `keepplain index prune`: the keeping time applied now, as an index run applies it (`serve` starts it when it starts
+ * and when the person sets the time). {removed, keep_days, ms}, or {busy} when an index run holds the index (that run
+ * applies it itself).
+ */
+export async function pruneOld({ home, now = Date.now(), wait = 0 } = {}) {
+    const cutoff = keepCutoff(home, now);
+    if (cutoff === null || !existsSync(dbPath(home))) return { removed: 0, keep_days: keepDays(home), ms: 0 };
+    for (let taken = takeLock(home, now), until = Date.now() + wait; !taken; taken = takeLock(home)) {
+        if (Date.now() >= until) return { busy: true };
+        await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    const t0 = Date.now();
+    let db = null;
+    let memory = null;
+    try {
+        ({ db } = await openStore(dbPath(home)));
+        const removed = pruneIndex(db, cutoff);
+        if (removed) {
+            memory = await openMemoryIfAny(home);
+            groupTasks(db, undefined, { choices: taskChoices(memory) });
+            compact(db);
+        }
+
+        return { removed, keep_days: keepDays(home), ms: Date.now() - t0 };
+    } finally {
+        db?.close();
+        memory?.close();
+        releaseLock(home);
+    }
 }
 
 /** The memory store open for writing, when the file is there and Bun runs us; null otherwise. Citation checks need it. */
@@ -193,7 +303,9 @@ function codexTitles(env) {
 export async function indexSession(db, s, { stat = statSync(s.path), titles = new Map(), projects = new Map(), memory = null } = {}) {
     const t0 = Date.now();
     const read = await readSession(s, { earlier: (first) => earlierOf(db, s.id, first) });
-    const title = read.title ?? (s.agent === 'codex' ? titles.get(s.id) ?? null : null);
+    // Codex's name for a thread is read from its own index, not the session's file: checked here, as the file's is there.
+    const codexTitle = !read.title && s.agent === 'codex' ? titles.get(s.id) ?? null : null;
+    const title = read.title ?? (codexTitle ? privacyScan().text(codexTitle) : null);
     const cwd = s.cwd ?? read.cwd;
     let project = null;
     if (cwd) {
@@ -214,9 +326,9 @@ export async function indexSession(db, s, { stat = statSync(s.path), titles = ne
 
     db.transaction(() => {
         forget(db, s.id);
-        db.query('insert into sessions (id, agent, path, cwd, project, title, first_prompt, started_at, ended_at, turns, source_mtime, source_size, indexed_at, index_ms, signals, continues, fork_of, first_uuid) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+        db.query('insert into sessions (id, agent, path, cwd, project, title, first_prompt, started_at, ended_at, turns, source_mtime, source_size, indexed_at, index_ms, signals, continues, fork_of, first_uuid, redacted, home_paths) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
             .run(s.id, s.agent, s.path, cwd ?? null, project, title, firstPrompt?.slice(0, 2000) ?? null, times.length ? Math.min(...times) : null, times.length ? Math.max(...times) : null, read.turns.length,
-                Math.floor(stat.mtimeMs), stat.size, Date.now(), Date.now() - t0, JSON.stringify(signals), read.continues, read.forkOf, read.uuids[0] ?? null);
+                Math.floor(stat.mtimeMs), stat.size, Date.now(), Date.now() - t0, JSON.stringify(signals), read.continues, read.forkOf, read.uuids[0] ?? null, read.redacted ?? 0, read.homePaths ?? 0);
         if (read.uuids.length) db.query('insert into session_uuids (session, data) values (?, ?)').run(s.id, packJson(read.uuids));
         const rowid = db.query('select rowid from sessions where id = ?').get(s.id).rowid;
         db.query('insert into title_words (rowid, stems) values (?, ?)').run(rowid, indexText(`${title ?? ''}\n${firstPrompt?.slice(0, 500) ?? ''}`));
@@ -231,6 +343,8 @@ export async function indexSession(db, s, { stat = statSync(s.path), titles = ne
         });
         const change = db.query('insert into changes (session, kind, value, op, own, cursor, request_cursor, request, turn_at) values (?,?,?,?,?,?,?,?,?)');
         for (const c of changes) change.run(s.id, c.kind, c.value, c.op ?? null, c.own ? 1 : 0, c.cursor ?? null, c.request_cursor ?? null, c.request ?? null, c.turn_at ?? null);
+        const spent = db.query('insert into usage (session, hour, model, input, output, cache_read, cache_write) values (?,?,?,?,?,?,?)');
+        for (const u of read.usage.rows(stat.mtimeMs)) spent.run(s.id, u.hour, u.model, u.input, u.output, u.cache_read, u.cache_write);
     })();
     // The records' source quotes from this session, now that its text is read, are checked against it (plan, section 3).
     if (memory) {
@@ -281,6 +395,8 @@ export async function readSession({ agent, id, path }, { earlier = () => [] } = 
     let [branch, headStart, forkOf, continues] = [null, null, null, null];
     if (agent === 'claude-code') headStart = readSidecar(id)?.head ?? null;
     let own = 0;
+    const usage = new HourlyUsage();
+    const spent = [];
     for (const { path: file, until } of agent === 'codex' ? rolloutFiles(path) : [{ path, until: null }]) {
         for await (const line of createInterface({ input: streamOf(file), crlfDelay: Infinity })) {
             let d;
@@ -314,6 +430,10 @@ export async function readSession({ agent, id, path }, { earlier = () => [] } = 
             }
             if (d.type === 'user' || d.type === 'assistant') own++;
             if (d.isCompactSummary === true) continue;
+            // The tokens, read before slimming drops them; a Claude Code line only once it is known not to be a copy.
+            if (agent === 'claude-code') {
+                if (d.type === 'assistant' && d.message?.usage) spent.push([typeof d.uuid === 'string' ? d.uuid : null, { type: 'assistant', timestamp: d.timestamp, message: { id: d.message.id, model: d.message.model, usage: d.message.usage } }]);
+            } else usage.add(d);
             const out = slimLine(d, ctx);
             if (out) lines.push([typeof d.uuid === 'string' ? d.uuid : null, JSON.stringify(out)]);
         }
@@ -330,10 +450,18 @@ export async function readSession({ agent, id, path }, { earlier = () => [] } = 
         if (best) [continues, inherited] = [best.id, best.uuids];
     }
     const kept = lines.filter(([uuid]) => !uuid || !inherited.has(uuid)).map(([, json]) => json);
-    const checked = privacyScan().jsonl(kept.join('\n'));
+    for (const [uuid, d] of spent) if (!uuid || !inherited.has(uuid)) usage.add(d);
+    const scan = privacyScan();
+    const checked = scan.jsonl(kept.join('\n'));
     const turns = (transcriptTurns(checked) ?? []).filter((t) => !t.rewound);
+    // The agent's name for the session is shown and searched like its text: checked the same way.
+    const shownTitle = title ? scan.text(title) : null;
+    const { found, paths } = scan.summary();
 
-    return { turns, title, cwd, branch, headStart, forkOf: forkOf === continues ? null : forkOf, continues, uuids };
+    return {
+        turns, title: shownTitle, cwd, branch, headStart, forkOf: forkOf === continues ? null : forkOf, continues, uuids,
+        redacted: Object.values(found).reduce((n, c) => n + c, 0), homePaths: paths, usage,
+    };
 }
 
 /**
@@ -387,3 +515,30 @@ export function passageText(turns, offsets) {
 
 /** Whether the index exists at all yet. */
 export const indexed = (home) => existsSync(dbPath(home));
+
+/**
+ * What waits to be read: every agent's sessions on this computer against the index, as a run would see them.
+ * {found, indexed, waiting, new, changed, agents: {agent: waiting}, ms}. It lists the agents' folders, which takes seconds
+ * on months of sessions (2-3 s for 2000 on the owner's machine): the app asks for it in a process of its own.
+ */
+export async function pendingSessions(home, { env = process.env, now = Date.now() } = {}) {
+    const t0 = Date.now();
+    const file = dbPath(home);
+    const opened = existsSync(file) ? await openStore(file, { readonly: true }) : null;
+    const known = new Map((opened?.db.query('select id, source_mtime, source_size from sessions').all() ?? []).map((r) => [r.id, r]));
+    opened?.db.close();
+    const counts = { found: 0, indexed: known.size, waiting: 0, new: 0, changed: 0, agents: {} };
+    const cutoff = keepCutoff(home, now);
+    for (const s of allSessions({ env, now, days: ALL_DAYS }).filter((x) => kept(x, cutoff))) {
+        const stat = statSync(s.path, { throwIfNoEntry: false });
+        if (!stat) continue;
+        counts.found++;
+        const before = known.get(s.id);
+        if (before && before.source_mtime === Math.floor(stat.mtimeMs) && before.source_size === stat.size) continue;
+        counts.waiting++;
+        counts[before ? 'changed' : 'new']++;
+        counts.agents[s.agent] = (counts.agents[s.agent] ?? 0) + 1;
+    }
+
+    return { ...counts, ms: Date.now() - t0 };
+}

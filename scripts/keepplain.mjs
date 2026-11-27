@@ -34,6 +34,8 @@
  *   node keepplain.mjs whoami | logout
  *   node keepplain.mjs mcp-call <tool> [--json='{…}' | --stdin]   one call of the KeepPlain library's MCP tools, for agents
  *                                                 that have no MCP of their own (Pi's extension registers the tools and runs this)
+ *   keepplain serve --stdio                   the one process the KeepPlain app reads its data through: JSON-RPC on stdin
+ *                                                 and stdout, the methods in local/serve.mjs (the installed program only)
  *   node keepplain.mjs mcp-headers            what Claude Code runs for the plugin's MCP server (.mcp.json, headersHelper; a fixed https://keepplain.com/mcp):
  *                                                 prints {"Authorization": "Bearer …"} for the saved sign-in, or {}
  *   node keepplain.mjs nudge [on|off]         the Stop hook's suggestion to share a session that used the library
@@ -232,6 +234,7 @@ try {
     else if (command === 'index') await (await import('./local/cli.mjs')).main(args.slice(args.indexOf('index') + 1), { json: JSON_OUT, Failure, site, version: VERSION });
     else if (command === 'memory') await (await import('./local/memory-cli.mjs')).main(args.slice(args.indexOf('memory') + 1), { json: JSON_OUT, Failure, interactive: TERMINAL });
     else if (command === 'mcp') await localMcp();
+    else if (command === 'serve') await (await import('./local/serve.mjs')).main(args.slice(args.indexOf('serve') + 1), { home: credentialsHome(), version: VERSION, Failure });
     else if (command === 'limits') await (await import('./limits/cli.mjs')).main(args.slice(args.indexOf('limits') + 1), limitsHooks());
     else if (command === 'build') await build(argId);
     else if (command === 'use') await use(argId);
@@ -286,10 +289,11 @@ function help() {
         ['logout', 'forget the sign-in on this computer'],
         ['nudge [on|off]', 'the suggestion to share a session that used the library'],
         ['mcp', 'the MCP server of this computer: work memory from the local index, the library from the site (stdio)'],
+        ['serve --stdio', 'what the KeepPlain app reads your memory, sessions and tasks through (JSON-RPC on stdin and stdout); the app starts it'],
         ['memory [list|confirm <number>]', 'what the agents remember of this project: the records waiting for your decision and in force; confirm asks at the keyboard'],
         ['memory review', 'the records the agents proposed, one at a time: keep, drop or skip, asked at the keyboard'],
         ['memory chat [on|off]', 'have an agent name each record as it proposes it, for your "keep N" in its chat (off by default: agents propose silently, and what waits is listed at the start of a session and in memory review)'],
-        ['index [status|on|off] [--rebuild]', "the local index of this computer's sessions: build it, see it, or let the agents keep it up to date"],
+        ['index [status|pending|on|off] [--rebuild]', "the local index of this computer's sessions: build it, see it, or let the agents keep it up to date"],
         ['handoff [agent] [--open]', "a brief of this session for another agent here: in the clipboard and a file, with the command to start it"],
         ['handoff on|off|<percent>', 'the offer to continue elsewhere when a limit passes the percent (90 by default)'],
         ['privacy', 'the words hidden in every session'],

@@ -1,27 +1,73 @@
 /**
  * `keepplain index`: the local index of this computer's sessions (docs/local-app-plan.md on the site).
  *
- *   keepplain index [--rebuild]             reads the sessions changed since the last run (all of them with --rebuild)
+ *   keepplain index [--rebuild] [--wait=<s>]   reads the sessions changed since the last run (all of them again with
+ *                                           --rebuild, which empties the index in place: other processes hold the file
+ *                                           open); --wait: for another run's lock, up to that many seconds
  *   keepplain index --session=<id> --agent=<agent>   one session: what the agents' hooks start in the background
  *   keepplain index status                  sessions, tasks, size on disk, and what the last or running run did
+ *   keepplain index pending                 how many sessions on this computer the index has not read yet, or read
+ *                                           before they changed (it lists every agent's folders: seconds)
  *   keepplain index on|off                  whether the agents' hooks keep the index up to date
+ *   keepplain index refresh                 the agents' KeepPlain server set again to follow on|off as it is (the app's
+ *                                           switch writes the setting and leaves this to a process of its own)
+ *   keepplain index prune [--wait=<s>]      the sessions older than the keeping time the person set in the app taken out
+ *                                           of the index now (every run does it first; `serve` starts this at its start)
  *
  * Every form takes --json. The index needs the program as Bun runs it (store.mjs); under Node it says so.
  */
-import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { home as keepplainHome } from '../lib/credentials.mjs';
 import { sessionPath } from '../lib/sessions.mjs';
 
 const settingsFile = (home) => join(home, 'local.json');
 
+/** The index's settings as kept (local.json): {enabled, keep_days}. */
+function settings(home) {
+    try {
+        const s = JSON.parse(readFileSync(settingsFile(home), 'utf8'));
+        return s && typeof s === 'object' && !Array.isArray(s) ? s : {};
+    } catch {
+        return {};
+    }
+}
+
+function writeSettings(home, change) {
+    mkdirSync(home, { recursive: true });
+    writeFileSync(settingsFile(home), JSON.stringify({ ...settings(home), ...change }));
+}
+
 /** Whether the agents' hooks keep the local index up to date (`index on`). Off until the person or the app turns it on. */
 export function localOn(home = keepplainHome()) {
-    try {
-        return JSON.parse(readFileSync(settingsFile(home), 'utf8'))?.enabled === true;
-    } catch {
-        return false;
-    }
+    return settings(home).enabled === true;
+}
+
+/**
+ * How long the index keeps a session (the owner's decision 7: everything, unless the person sets 30, 90 or 365 days):
+ * a session whose file last changed longer ago than this goes from the index at the next run and is not read into it
+ * again while the setting stays. null: everything.
+ */
+export const KEEP_DAYS = [30, 90, 365];
+export function keepDays(home = keepplainHome()) {
+    const days = settings(home).keep_days;
+
+    return KEEP_DAYS.includes(days) ? days : null;
+}
+
+/** Sets the keeping time: one of KEEP_DAYS, or null for everything. */
+export function setKeepDays(days, home = keepplainHome()) {
+    if (days !== null && !KEEP_DAYS.includes(days)) throw new Error(`The index keeps everything, or ${KEEP_DAYS.join(', ')} days.`);
+    writeSettings(home, { keep_days: days });
+
+    return keepDays(home);
+}
+
+/** The time before which a session is older than the keeping time, or null when everything is kept. */
+export function keepCutoff(home = keepplainHome(), now = Date.now()) {
+    const days = keepDays(home);
+
+    return days === null ? null : now - days * 86_400_000;
 }
 
 /** When the hooks last started an index run for each session: a running session is read again at most every five minutes. */
@@ -49,16 +95,32 @@ export function indexDue(id, { final = false, home = keepplainHome(), now = Date
     return true;
 }
 
+/**
+ * Turns the agents' keeping of the index on or off (`index on|off`, the app's switch). KeepPlain's folder is made when it
+ * is not there yet: on a computer where nothing ran before, this is the first thing written. With $site and $version the
+ * agents' KeepPlain server follows: the program's own with the index on, the site's with it off.
+ */
+export async function setLocal(on, { home = keepplainHome(), site = null, version = null } = {}) {
+    writeSettings(home, { enabled: on });
+    if (site && version) (await import('../lib/enable.mjs')).refresh({ site, version });
+
+    return localOn(home);
+}
+
 export async function main(args, { json = false, home = keepplainHome(), Failure = Error, site = null, version = null } = {}) {
     const out = (data, text) => console.log(json ? JSON.stringify(data) : text);
     const option = (name) => args.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3);
     const [what] = args.filter((a) => !a.startsWith('--'));
 
     if (what === 'on' || what === 'off') {
-        writeFileSync(settingsFile(home), JSON.stringify({ enabled: what === 'on' }));
-        // The agents' KeepPlain server follows: the program's own with the index on, the site's with it off.
-        if (site && version) (await import('../lib/enable.mjs')).refresh({ site, version });
+        await setLocal(what === 'on', { home, site, version });
         return out({ enabled: what === 'on' }, what === 'on' ? 'The agents keep the local index of this computer up to date.' : 'The agents no longer update the local index. What it holds stays; `keepplain index` reads new sessions by hand.');
+    }
+    // The agents' KeepPlain server made to follow the setting as it is now: what `serve` starts after the app's switch,
+    // which writes the setting itself and must not wait for the agents' programs.
+    if (what === 'refresh') {
+        if (site && version) (await import('../lib/enable.mjs')).refresh({ site, version });
+        return out({ enabled: localOn(home) }, 'The agents\' KeepPlain server follows the local index setting.');
     }
 
     const { available, dbPath, openStore } = await import('./store.mjs');
@@ -80,10 +142,21 @@ export async function main(args, { json = false, home = keepplainHome(), Failure
             data.run ? `Last run: ${data.run.status}, ${data.run.done ?? 0}/${data.run.total ?? 0} looked at, ${data.run.indexed ?? 0} read${data.run.failed ? `, ${data.run.failed} failed (${data.run.last_error})` : ''}.` : 'Not built yet: keepplain index',
         ].join('\n'));
     }
-    if (what !== undefined && what !== 'run') throw new Failure(`index takes on, off, status, or nothing: not "${what}".`);
+    if (what === 'pending') {
+        const { pendingSessions } = await import('./index.mjs');
+        const counts = await pendingSessions(home);
+        return out(counts, `${counts.found} sessions on this computer, ${counts.indexed} in the index; ${counts.waiting} to read (${counts.new} new, ${counts.changed} changed since).`);
+    }
+    if (what !== undefined && what !== 'run' && what !== 'prune') throw new Failure(`index takes on, off, status, pending, refresh, prune, or nothing: not "${what}".`);
 
-    const { indexAll } = await import('./index.mjs');
-    if (args.includes('--rebuild')) for (const suffix of ['', '-wal', '-shm']) rmSync(`${dbPath(home)}${suffix}`, { force: true });
+    const { indexAll, pruneOld } = await import('./index.mjs');
+    const wait = Number(option('wait') ?? 0);
+    if (!Number.isFinite(wait) || wait < 0) throw new Failure('--wait is a number of seconds.');
+    if (what === 'prune') {
+        const done = await pruneOld({ home, wait: wait * 1000 });
+        if (done.busy) return out({ busy: true }, 'An index run is going on; it applies the keeping time itself.');
+        return out(done, done.keep_days === null ? 'The index keeps every session: nothing to remove.' : `${done.removed} sessions older than ${done.keep_days} days removed from the index.`);
+    }
     const id = option('session');
     const agent = option('agent') ?? 'claude-code';
     let sessions = null;
@@ -92,7 +165,7 @@ export async function main(args, { json = false, home = keepplainHome(), Failure
         if (!path) throw new Failure(`No session ${id} of ${agent} on this computer.`);
         sessions = [{ agent, id, path }];
     }
-    const result = await indexAll({ home, sessions, onSession: json ? (s, state) => state.done % 50 === 0 && console.log(JSON.stringify({ event: 'progress', done: state.done, total: state.total })) : null });
+    const result = await indexAll({ home, sessions, rebuild: args.includes('--rebuild'), wait: wait * 1000, onSession: json ? (s, state) => state.done % 50 === 0 && console.log(JSON.stringify({ event: 'progress', done: state.done, total: state.total })) : null });
     if (result.busy) return out({ busy: true }, 'Another index run is going on; this one stops here.');
 
     return out(result, `${result.indexed} sessions read, ${result.unchanged} unchanged${result.failed ? `, ${result.failed} failed` : ''}, in ${Math.round(result.ms / 1000)} s.`);

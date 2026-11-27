@@ -16,6 +16,8 @@ import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, 
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { commandIn } from './agent.mjs';
+// What an agent tells the commands it runs about itself: a window opened from one is not that agent's session.
+import { AGENT_VARIABLES } from './agent-env.mjs';
 import { detectAgents } from './detect.mjs';
 import { home, writePrivate } from './credentials.mjs';
 import { cursorPrompt } from './cursor.mjs';
@@ -226,8 +228,6 @@ export function copyToClipboard(text, platform = process.platform) {
     return false;
 }
 
-/** What an agent tells the commands it runs about itself: a window opened from one is not that agent's session. */
-const AGENT_VARIABLES = ['CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_SESSION_ID', 'CLAUDE_CODE_ENTRYPOINT', 'CODEX_THREAD_ID', 'PI_SESSION_ID', 'PI_SESSION_FILE', 'CURSOR_AGENT', 'CURSOR_TRACE_ID', 'CURSOR_TRANSCRIPT_PATH', 'ANTIGRAVITY_CONVERSATION_ID'];
 
 /**
  * The environment of the terminal handoff opens, without the agent's own variables: the next agent and the person in

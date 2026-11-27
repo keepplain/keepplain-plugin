@@ -62,9 +62,10 @@ export const line = (m) => `#${m.id} (${m.kind}) ${m.text}${m.reason ? ` Why: ${
 export function allowedThisSession(db, now = Date.now()) {
     void now;
     const recent = db.query(`select status, archive_reason from memories where source = 'agent' and status in ('active', 'superseded', 'archived')
-        and (status != 'archived' or archive_reason in ('rejected', 'crowded_out')) order by coalesce(confirmed_at, updated_at) desc limit ?`).all(RECENT_DECIDED);
-    // Only decisions the person made count: a candidate pushed out of the queue (crowded_out) is not one.
-    const decided = recent.filter((m) => m.status !== 'archived' || m.archive_reason === 'rejected');
+        and (status != 'archived' or archive_reason in ('rejected', 'taken_back', 'crowded_out')) order by coalesce(confirmed_at, updated_at) desc limit ?`).all(RECENT_DECIDED);
+    // Only decisions the person made count: a candidate pushed out of the queue (crowded_out) is not one. A confirmation
+    // taken back is the person's no, as a rejection is.
+    const decided = recent.filter((m) => m.status !== 'archived' || m.archive_reason === 'rejected' || m.archive_reason === 'taken_back');
     if (decided.length < RECENT_DECIDED) return PER_SESSION;
     const accepted = decided.filter((m) => m.status === 'active' || m.status === 'superseded').length;
 
@@ -170,7 +171,7 @@ export function remember(db, args, { project, keys, stacks = [], newScan, origin
             .get(args.kind, scope, project.key, stack, checked.text, checked.reason ?? null, triggers.value ? JSON.stringify(triggers.value) : null, replaces, args.client ?? null, session, key, origin.branch ?? null, origin.sha ?? null, now, now);
         db.query("insert into memory_evidence (memory, session, at, commit_sha, kind, quote, quote_state) values (?, ?, ?, ?, 'source', ?, 'agent_said')").run(id, session, now, origin.sha ?? null, checked.quote);
         if (replaces) db.query("insert into memory_evidence (memory, session, at, kind, dependent, dependent_basis) values (?, ?, ?, 'replaces', 0, ?)").run(id, session, now, `proposed to replace #${replaces}`);
-        db.query("insert into memory_events (memory, at, event, version, text, by, way, session) values (?, ?, 'proposed', 1, ?, 'agent', 'mcp', ?)").run(id, now, checked.text, session);
+        db.query("insert into memory_events (memory, at, event, version, text, by, way, session, agent) values (?, ?, 'proposed', 1, ?, 'agent', 'mcp', ?, ?)").run(id, now, checked.text, session, args.client ?? null);
         db.query("insert into memory_feeds (session, memory, version, event, at) values (?, ?, 1, 'shown', ?)").run(session, id, now);
         db.query('insert into memory_words (rowid, stems) values (?, ?)').run(id, indexText(`${checked.text} ${checked.reason ?? ''}`));
         for (const a of anchors.value) db.query('insert into memory_anchors (memory, type, value, role) values (?, ?, ?, ?)').run(id, a.type, a.value, a.role);
@@ -321,20 +322,20 @@ export function reviseMemory(db, args, { newScan, chat = false, now = Date.now()
         if (own) {
             if (archive) {
                 db.query("update memories set status = 'archived', archive_reason = 'revised', updated_at = ? where id = ?").run(now, id);
-                db.query("insert into memory_events (memory, at, event, version, text, by, way, session, note) values (?, ?, 'rejected', ?, ?, 'agent', 'mcp', ?, ?)").run(id, now, m.version, m.text, session, reason || null);
+                db.query("insert into memory_events (memory, at, event, version, text, by, way, session, note, agent) values (?, ?, 'rejected', ?, ?, 'agent', 'mcp', ?, ?, ?)").run(id, now, m.version, m.text, session, reason || null, args.client ?? null);
 
                 return { revised: true, id, archived: true, next: `Your candidate #${id} was dropped.` };
             }
             const version = m.version + 1;
             db.query('update memories set text = ?, text_key = ?, version = ?, updated_at = ? where id = ?').run(newText, textKey(newText), version, now, id);
             db.query('update memory_words set stems = ? where rowid = ?').run(indexText(`${newText} ${m.reason ?? ''}`), id);
-            db.query("insert into memory_events (memory, at, event, version, text, by, way, session, note) values (?, ?, 'revised', ?, ?, 'agent', 'mcp', ?, ?)").run(id, now, version, newText, session, reason || null);
+            db.query("insert into memory_events (memory, at, event, version, text, by, way, session, note, agent) values (?, ?, 'revised', ?, ?, 'agent', 'mcp', ?, ?, ?)").run(id, now, version, newText, session, reason || null, args.client ?? null);
 
             return { revised: true, id, version, text: newText, next: `Your candidate #${id} now reads as given; it is still a candidate until the person confirms it.` };
         }
         // In force: nothing changes. A new text is a replacement candidate; archive is a request in the inbox.
         if (archive) {
-            db.query("insert into memory_events (memory, at, event, version, by, way, session, note) values (?, ?, 'archive_proposed', ?, 'agent', 'mcp', ?, ?)").run(id, now, m.version, session, reason || null);
+            db.query("insert into memory_events (memory, at, event, version, by, way, session, note, agent) values (?, ?, 'archive_proposed', ?, 'agent', 'mcp', ?, ?, ?)").run(id, now, m.version, session, reason || null, args.client ?? null);
 
             return { revised: true, id, proposed: 'archive', next: `An archive of #${id} is in the inbox for the person; it keeps being given to sessions until they decide.` };
         }
@@ -342,7 +343,7 @@ export function reviseMemory(db, args, { newScan, chat = false, now = Date.now()
             values (?, ?, ?, ?, ?, ?, 'candidate', 'agent', ?, ?, ?, ?, ?, ?) returning id`)
             .get(m.kind, m.scope, m.project, m.stack, newText, reason || m.reason, args.client ?? null, session, textKey(newText), id, now, now);
         db.query("insert into memory_evidence (memory, session, at, kind, dependent_basis) values (?, ?, ?, 'replaces', ?)").run(newId, session, now, `proposed to replace #${id}`);
-        db.query("insert into memory_events (memory, at, event, version, text, by, way, session) values (?, ?, 'proposed', 1, ?, 'agent', 'mcp', ?)").run(newId, now, newText, session);
+        db.query("insert into memory_events (memory, at, event, version, text, by, way, session, agent) values (?, ?, 'proposed', 1, ?, 'agent', 'mcp', ?, ?)").run(newId, now, newText, session, args.client ?? null);
         db.query("insert into memory_feeds (session, memory, version, event, at) values (?, ?, 1, 'shown', ?)").run(session, newId, now);
         db.query('insert into memory_words (rowid, stems) values (?, ?)').run(newId, indexText(`${newText} ${reason}`));
 
@@ -418,8 +419,8 @@ export function getMemory(db, id) {
         evidence: db.query('select session, at, turn, commit_sha, kind, dependent, dependent_basis, quote, quote_state from memory_evidence where memory = ? order by id').all(m.id)
             // The person's words as an agent may read them: what a past session's text goes through (safety.mjs).
             .map((e) => ({ kind: e.kind, session_id: e.session, at: iso(e.at), turn: e.turn, commit: e.commit_sha, ...(e.dependent ? { dependent: true, dependent_basis: e.dependent_basis } : {}), quote: e.quote === null ? null : readable(e.quote), quote_state: e.quote_state })),
-        history: db.query('select at, event, version, text, by, way, session, note from memory_events where memory = ? order by id').all(m.id)
-            .map((e) => ({ at: iso(e.at), event: e.event, version: e.version, by: e.by, way: e.way, session_id: e.session, text: e.text, ...(e.note ? { note: e.note } : {}) })),
+        history: db.query('select at, event, version, text, by, way, session, note, agent from memory_events where memory = ? order by id').all(m.id)
+            .map((e) => ({ at: iso(e.at), event: e.event, version: e.version, by: e.by, way: e.way, session_id: e.session, text: e.text, ...(e.note ? { note: e.note } : {}), ...(e.agent ? { agent: e.agent } : {}) })),
     };
 }
 
@@ -536,19 +537,92 @@ export function drop(db, id, { way, session, now = Date.now() }) {
             if (!last || last.way !== 'chat' || last.session !== session) return { ok: false, why: 'confirmed_elsewhere', record: m };
             event = 'unconfirmed';
         }
-        db.query("update memories set status = 'archived', archive_reason = 'rejected', updated_at = ? where id = ?").run(now, m.id);
+        db.query("update memories set status = 'archived', archive_reason = ?, updated_at = ? where id = ?").run(event === 'unconfirmed' ? 'taken_back' : 'rejected', now, m.id);
         db.query("insert into memory_events (memory, at, event, version, text, by, way, session) values (?, ?, ?, ?, ?, 'person', ?, ?)").run(m.id, now, event, m.version, m.text, way, session);
-        let restored = null;
-        if (event === 'unconfirmed' && m.replaces) {
-            const target = db.query("select id, version, text from memories where id = ? and status = 'superseded' and superseded_by = ?").get(m.replaces, m.id);
-            if (target) {
-                db.query("update memories set status = 'active', superseded_by = null, archive_reason = null, updated_at = ? where id = ?").run(now, target.id);
-                db.query("insert into memory_events (memory, at, event, version, text, by, way, session, note) values (?, ?, 'restored', ?, ?, 'person', ?, ?, ?)").run(target.id, now, target.version, target.text, way, session, `#${m.id}, which replaced it, was taken back`);
-                restored = target.id;
-            }
-        }
+        const restored = event === 'unconfirmed' ? restoreReplaced(db, m, { way, session, now }) : null;
 
         return { ok: true, undone: event === 'unconfirmed', record: shown(db, m.id), ...(restored ? { restored } : {}) };
+    }).immediate();
+}
+
+/** The record $m superseded when it was confirmed, in force again now that $m was taken back; its id, or null. */
+function restoreReplaced(db, m, { way, session = null, now }) {
+    if (!m.replaces) return null;
+    const target = db.query("select id, version, text from memories where id = ? and status = 'superseded' and superseded_by = ?").get(m.replaces, m.id);
+    if (!target) return null;
+    db.query("update memories set status = 'active', superseded_by = null, archive_reason = null, updated_at = ? where id = ?").run(now, target.id);
+    db.query("insert into memory_events (memory, at, event, version, text, by, way, session, note) values (?, ?, 'restored', ?, ?, 'person', ?, ?, ?)").run(target.id, now, target.version, target.text, way, session, `#${m.id}, which replaced it, was taken back`);
+
+    return target.id;
+}
+
+/**
+ * A person takes back a record they confirmed, wherever they confirmed it (the app: `memory.takeBack`, serve.mjs). It
+ * goes to the archive (archive_reason taken_back), and a replacement taken back puts the record it superseded in force
+ * again ({restored}), as drop does for a reply in the chat. A record the person added themself or that was never
+ * confirmed is not "taken back": it is archived. {ok, record, restored?} or {ok: false, why}.
+ */
+export function takeBack(db, id, { way, now = Date.now() }) {
+    return db.transaction(() => {
+        const m = shown(db, id);
+        if (!m) return { ok: false, why: 'missing' };
+        if (m.status !== 'active') return { ok: false, why: m.status, record: m };
+        if (!db.query("select 1 from memory_events where memory = ? and event = 'confirmed' limit 1").get(m.id)) return { ok: false, why: 'not_confirmed', record: m };
+        // taken_back, not rejected: the app tells a confirmation undone from a proposal turned down.
+        db.query("update memories set status = 'archived', archive_reason = 'taken_back', updated_at = ? where id = ? and status = 'active'").run(now, m.id);
+        db.query("insert into memory_events (memory, at, event, version, text, by, way) values (?, ?, 'unconfirmed', ?, ?, 'person', ?)").run(m.id, now, m.version, m.text, way);
+        const restored = restoreReplaced(db, m, { way, now });
+
+        return { ok: true, record: shown(db, m.id), ...(restored ? { restored } : {}) };
+    }).immediate();
+}
+
+/**
+ * A person rejects candidate $id at the $version they were shown (the app): it goes to the archive, where nothing is fed
+ * from. A text the agent changed since is not what they rejected ({why: 'stale'}). {ok, record} or {ok: false, why}.
+ */
+export function reject(db, id, { way, version, now = Date.now() }) {
+    return db.transaction(() => {
+        const m = shown(db, id);
+        if (!m) return { ok: false, why: 'missing' };
+        if (m.status !== 'candidate') return { ok: false, why: m.status, record: m };
+        if (Number(version) !== m.version) return { ok: false, why: 'stale', record: m };
+        db.query("update memories set status = 'archived', archive_reason = 'rejected', updated_at = ? where id = ? and status = 'candidate' and version = ?").run(now, m.id, m.version);
+        db.query("insert into memory_events (memory, at, event, version, text, by, way) values (?, ?, 'rejected', ?, ?, 'person', ?)").run(m.id, now, m.version, m.text, way);
+
+        return { ok: true, record: shown(db, m.id) };
+    }).immediate();
+}
+
+/**
+ * A person leaves a record of the inbox for later (skip): nothing changes but its place, after what they have not looked
+ * at yet (inboxAll). Only the version they skipped: an agent's new text of the candidate brings it back up.
+ */
+export function defer(db, id, { way, version = null, now = Date.now() }) {
+    return db.transaction(() => {
+        const m = shown(db, id);
+        if (!m) return { ok: false, why: 'missing' };
+        if (!['candidate', 'active'].includes(m.status)) return { ok: false, why: m.status, record: m };
+        if (version !== null && Number(version) !== m.version) return { ok: false, why: 'stale', record: m };
+        db.query("insert into memory_events (memory, at, event, version, by, way) values (?, ?, 'deferred', ?, 'person', ?)").run(m.id, now, m.version, way);
+
+        return { ok: true, record: m };
+    }).immediate();
+}
+
+/** The open archive request of an agent on record $id (revise_memory with archive): the latest one no person declined. */
+const openArchiveRequest = (db, id) => db.query(`select e.at, e.session, e.note, e.agent from memory_events e where e.memory = ? and e.event = 'archive_proposed'
+    and not exists (select 1 from memory_events d where d.memory = e.memory and d.event = 'archive_declined' and d.id > e.id) order by e.id desc limit 1`).get(Number(id)) ?? null;
+
+/** A person keeps a record an agent asked to archive: the request leaves the inbox, the record stays in force. */
+export function declineArchive(db, id, { way, now = Date.now() }) {
+    return db.transaction(() => {
+        const m = shown(db, id);
+        if (!m) return { ok: false, why: 'missing' };
+        if (m.status !== 'active' || !openArchiveRequest(db, m.id)) return { ok: false, why: 'no_request', record: m };
+        db.query("insert into memory_events (memory, at, event, version, by, way) values (?, ?, 'archive_declined', ?, 'person', ?)").run(m.id, now, m.version, way);
+
+        return { ok: true, record: m };
     }).immediate();
 }
 
@@ -556,11 +630,13 @@ export function drop(db, id, { way, session, now = Date.now() }) {
  * A person archives record $id (plan, section 3): a candidate, an active or a superseded record goes to the archive,
  * where nothing is fed from. $reason is kept. The archive is restorable; only the retention sweep and "Clear" delete.
  */
-export function archive(db, id, { way = 'cli', reason = 'removed', session = null, now = Date.now() } = {}) {
+export function archive(db, id, { way = 'cli', reason = 'removed', session = null, version = null, now = Date.now() } = {}) {
     return db.transaction(() => {
         const m = shown(db, id);
         if (!m) return { ok: false, why: 'missing' };
         if (m.status === 'archived') return { ok: false, why: 'archived', record: m };
+        // $version: the text the person was shown (the app); one changed since is not what they archived.
+        if (version !== null && Number(version) !== m.version) return { ok: false, why: 'stale', record: m };
         db.query("update memories set status = 'archived', archive_reason = ?, updated_at = ? where id = ?").run(reason, now, m.id);
         db.query("insert into memory_events (memory, at, event, version, text, by, way, session, note) values (?, ?, 'archived', ?, ?, 'person', ?, ?, ?)").run(m.id, now, m.version, m.text, way, session, reason);
 
@@ -568,14 +644,66 @@ export function archive(db, id, { way = 'cli', reason = 'removed', session = nul
     }).immediate();
 }
 
+/** The events that send a record to the archive, whoever took them. */
+const TO_ARCHIVE = ['rejected', 'unconfirmed', 'archived', 'crowded_out', 'expired'];
+
+/**
+ * What record $id was when it went to the archive (candidate, active or superseded), read from its history: every change
+ * of status writes a step there. null when it is not in the archive, or its history does not say.
+ */
+export function statusBeforeArchive(db, id) {
+    let status = null;
+    let before = null;
+    for (const e of db.query('select event, note from memory_events where memory = ? order by id').all(Number(id))) {
+        if (e.event === 'proposed') status = 'candidate';
+        else if (['added', 'confirmed', 'restored'].includes(e.event)) status = 'active';
+        else if (e.event === 'superseded') status = 'superseded';
+        else if (e.event === 'unarchived') status = e.note === 'candidate' || e.note === 'superseded' ? e.note : 'active';
+        else if (TO_ARCHIVE.includes(e.event)) [before, status] = [status, 'archived'];
+    }
+
+    return status === 'archived' ? before : null;
+}
+
+/**
+ * A person takes record $id out of the archive (the app: `memory.restore`, serve.mjs): it goes back to what it was when
+ * it went there. A candidate turned down, crowded out or expired waits for the person's decision again; a record in force
+ * (archived, or its confirmation taken back) is in force again, and when it replaces a record that is in force again now,
+ * that one is superseded once more, as confirming it did. {ok, record, status, superseded?} or {ok: false, why}.
+ */
+export function restore(db, id, { way, version = null, now = Date.now() }) {
+    return db.transaction(() => {
+        const m = shown(db, id);
+        if (!m) return { ok: false, why: 'missing' };
+        if (m.status !== 'archived') return { ok: false, why: m.status, record: m };
+        if (version !== null && Number(version) !== m.version) return { ok: false, why: 'stale', record: m };
+        const status = statusBeforeArchive(db, m.id) ?? (m.confirmed_at ? 'active' : 'candidate');
+        db.query('update memories set status = ?, archive_reason = null, updated_at = ? where id = ?').run(status, now, m.id);
+        db.query("insert into memory_events (memory, at, event, version, text, by, way, note) values (?, ?, 'unarchived', ?, ?, 'person', ?, ?)").run(m.id, now, m.version, m.text, way, status);
+        let superseded = null;
+        if (status === 'active' && m.replaces) {
+            const target = db.query("select id, version, text from memories where id = ? and status = 'active'").get(m.replaces);
+            if (target) {
+                db.query("update memories set status = 'superseded', superseded_by = ?, archive_reason = 'superseded', updated_at = ? where id = ?").run(m.id, now, target.id);
+                db.query("insert into memory_events (memory, at, event, version, text, by, way, note) values (?, ?, 'superseded', ?, ?, 'person', ?, ?)").run(target.id, now, target.version, target.text, way, `replaced by #${m.id}, taken out of the archive`);
+                superseded = target.id;
+            }
+        }
+
+        return { ok: true, record: shown(db, m.id), status, ...(superseded ? { superseded } : {}) };
+    }).immediate();
+}
+
 /**
  * A person adds a record of their own, confirmed at once (plan, section 3: `keepplain memory add`). $args: kind, text,
- * reason, scope, stack, quote. $project is the folder's project; $newScan a privacy scan. {error} or {ok, record}.
+ * reason, scope, stack, quote. $project is the folder's project; $newScan a privacy scan; $way where the person added it
+ * (cli, app). {error} or {ok, record}.
  */
-export function personAdd(db, args, { project, newScan, note = null, now = Date.now() }) {
+export function personAdd(db, args, { project, newScan, note = null, way = 'cli', now = Date.now() }) {
     const scope = args.scope ?? 'project';
     if (![...SCOPES, 'everywhere'].includes(scope)) return { error: 'scope is project, stack or everywhere.' };
-    if (scope !== 'everywhere' && !project?.key) return { error: 'This folder is not a project KeepPlain can name.' };
+    // A stack's record holds wherever that stack is: the project it was added from is only where it came from.
+    if (scope === 'project' && !project?.key) return { error: 'This folder is not a project KeepPlain can name.' };
     if (!KINDS.includes(args.kind)) return { error: `kind is one of ${KINDS.join(', ')}.` };
     if (args.kind === 'decision' && !String(args.reason ?? '').trim()) return { error: 'A decision needs its reason.' };
     const stack = scope === 'stack' ? String(args.stack ?? '').toLowerCase().trim() : null;
@@ -591,11 +719,11 @@ export function personAdd(db, args, { project, newScan, note = null, now = Date.
 
     return db.transaction(() => {
         const { id } = db.query(`insert into memories (kind, scope, project, stack, text, reason, status, source, text_key, version, confirmed_version, confirmed_by, confirmed_at, created_at, updated_at)
-            values (?, ?, ?, ?, ?, ?, 'active', 'person', ?, 1, 1, 'cli', ?, ?, ?) returning id`)
-            .get(args.kind, scope, scope === 'everywhere' ? 'everywhere' : project.key, stack, checked.text, checked.reason ?? null, key, now, now, now);
+            values (?, ?, ?, ?, ?, ?, 'active', 'person', ?, 1, 1, ?, ?, ?, ?) returning id`)
+            .get(args.kind, scope, scope === 'everywhere' ? 'everywhere' : project?.key ?? 'stack', stack, checked.text, checked.reason ?? null, key, way, now, now, now);
         if (checked.quote) db.query("insert into memory_evidence (memory, at, kind, quote, quote_state) values (?, ?, 'source', ?, 'person_said')").run(id, now, checked.quote);
         // $note: the agents' variables found in the command's environment, as for confirm (memory-cli.mjs, noteEnv).
-        db.query("insert into memory_events (memory, at, event, version, text, by, way, note) values (?, ?, 'added', 1, ?, 'person', 'cli', ?)").run(id, now, checked.text, note);
+        db.query("insert into memory_events (memory, at, event, version, text, by, way, note) values (?, ?, 'added', 1, ?, 'person', ?, ?)").run(id, now, checked.text, way, note);
         db.query('insert into memory_words (rowid, stems) values (?, ?)').run(id, indexText(`${checked.text} ${checked.reason ?? ''}`));
 
         return { ok: true, record: shown(db, id) };
@@ -787,12 +915,102 @@ export function inbox(db, keys, stacks = []) {
             return m.replaces ? { ...m, replaces_record: shown(db, m.replaces) } : m;
         });
     const flagged = db.query(`select id from memories where status = 'active' and check_flag = 1 and ${area.sql} order by id`).all(...area.binds).map((r) => shown(db, r.id));
-    // An active record whose latest archive_proposed has no later decision is an open request.
-    const archiveRequests = db.query(`select id from memories where status = 'active' and ${area.sql}
-        and exists (select 1 from memory_events e where e.memory = memories.id and e.event = 'archive_proposed')`).all(...area.binds)
+    // An active record with an archive_proposed the person has not declined since is an open request.
+    const archiveRequests = db.query(`select id from memories where status = 'active' and ${area.sql} and ${OPEN_REQUEST} order by id`).all(...area.binds)
         .map((r) => shown(db, r.id));
 
     return { candidates, flagged, archive_requests: archiveRequests };
+}
+
+/** An agent's archive request on the record (memories.id) that no person declined after it: a where-clause. */
+const OPEN_REQUEST = `exists (select 1 from memory_events e where e.memory = memories.id and e.event = 'archive_proposed'
+    and not exists (select 1 from memory_events d where d.memory = e.memory and d.event = 'archive_declined' and d.id > e.id))`;
+
+/**
+ * The projects the memory knows, each once (the app's list of projects): a project's key is its origin's address, so the
+ * clones of one repository share it, and a folder whose key changed (an origin added, a rename) has had several; keys
+ * linked by a shared folder are one project. {key, keys, name, root}: key and name and root as last seen. Keys of records
+ * whose folder was never noted are a project each, nameless.
+ */
+export function projects(db) {
+    const rows = db.query('select key, root, name, seen_at from project_keys order by seen_at desc, key').all();
+    const parent = new Map();
+    const find = (k) => {
+        while (parent.get(k) !== k) k = parent.get(k);
+        return k;
+    };
+    const add = (k) => { if (!parent.has(k)) parent.set(k, k); };
+    const byRoot = new Map();
+    for (const r of rows) {
+        add(r.key);
+        if (byRoot.has(r.root)) parent.set(find(r.key), find(byRoot.get(r.root)));
+        else byRoot.set(r.root, r.key);
+    }
+    for (const r of db.query("select distinct project from memories where scope = 'project'").all()) add(r.project);
+    const groups = new Map();
+    // Rows come newest first: the first seen of a group gives its key, name and folder.
+    for (const k of [...rows.map((r) => r.key), ...parent.keys()]) {
+        const top = find(k);
+        if (!groups.has(top)) {
+            const last = rows.find((r) => find(r.key) === top) ?? null;
+            groups.set(top, { key: last?.key ?? k, keys: [], name: last?.name ?? null, root: last?.root ?? null });
+        }
+        const g = groups.get(top);
+        if (!g.keys.includes(k)) g.keys.push(k);
+    }
+
+    return [...groups.values()];
+}
+
+/** The project of a key among $list (projects above), or a nameless one of that key alone. */
+export const projectOf = (list, key) => list.find((p) => p.keys.includes(key)) ?? { key, keys: [key], name: null, root: null };
+
+/**
+ * When a person last left record $m for later at its current version (defer), or null: the inbox puts such records after
+ * the ones they have not looked at.
+ */
+const deferredAt = (db, m) => db.query("select max(at) as at from memory_events where memory = ? and event = 'deferred' and version = ?").get(m.id, m.version).at ?? null;
+
+/**
+ * Everything that waits for the person, in every project at once (the app's inbox; plan, section 3): the candidates the
+ * agents proposed (a replacement with the record it would replace), the site's rules as one group, the records in force
+ * flagged "check", and the agents' requests to archive a record in force ({request: {at, session, note}}). Each record
+ * with its project ({key, keys, name, root}, null for a stack's or everywhere's) and deferred_at; in each list what the
+ * person has not looked at comes first, the oldest first, then what they left for later.
+ */
+export function inboxAll(db) {
+    const known = projects(db);
+    const item = (m) => ({ ...withReplaced(db, m), project: m.scope === 'project' ? projectOf(known, m.project) : null, deferred_at: deferredAt(db, m) });
+    const ordered = (list) => [...list].sort((a, b) => (a.deferred_at ?? 0) - (b.deferred_at ?? 0) || a.id - b.id);
+    const ids = (sql) => db.query(sql).all().map((r) => shown(db, r.id));
+
+    return {
+        candidates: ordered(ids("select id from memories where status = 'candidate' and source != 'site' order by id").map(item)),
+        site: ordered(ids("select id from memories where status = 'candidate' and source = 'site' order by id").map(item)),
+        flagged: ordered(ids("select id from memories where status = 'active' and check_flag = 1 order by id").map(item)),
+        archive_requests: ordered(ids(`select id from memories where status = 'active' and ${OPEN_REQUEST} order by id`)
+            .map((m) => ({ ...item(m), request: openArchiveRequest(db, m.id) }))),
+    };
+}
+
+/**
+ * The counters of the memory (the app's): what waits (the agents' candidates; the site's rules apart), what is in force,
+ * flagged "check", asked to be archived, and how many records in force did not fit a budget (skippedCount). With $keys,
+ * of that project, its $stacks and everywhere, as a session there is given them; without, of the whole memory.
+ */
+export function counts(db, { keys = null, stacks = [] } = {}) {
+    const area = keys?.length ? areaWhere(keys, stacks) : { sql: '1 = 1', binds: [] };
+    const n = (where) => db.query(`select count(*) as n from memories where ${where} and ${area.sql}`).get(...area.binds).n;
+
+    return {
+        waiting: n("status = 'candidate' and source != 'site'"),
+        site_waiting: n("status = 'candidate' and source = 'site'"),
+        active: n("status = 'active'"),
+        flagged: n("status = 'active' and check_flag = 1"),
+        archive_requests: n(`status = 'active' and ${OPEN_REQUEST}`),
+        skipped: db.query(`select count(distinct f.memory) as n from memory_feeds f join memories on memories.id = f.memory
+            where f.event = 'skipped' and memories.status = 'active' and ${area.sql}`).get(...area.binds).n,
+    };
 }
 
 /**

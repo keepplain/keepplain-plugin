@@ -42,28 +42,45 @@ function catalog(db) {
     const byRowid = new Map(sessions.map((s) => [s.rowid, s]));
     const byId = new Map(sessions.map((s) => [s.id, s]));
     const tasks = new Map(db.query('select id, project, title, updated_at from tasks').all().map((t) => [t.id, t]));
+    // A session read since the last grouping (the grouping runs at the end of an index run: during a first build, most
+    // of them) is a task of its own until then, under the id the grouping gives a session that begins one. Without this
+    // they all fell into one task with no id, and a search during the first build read every session's turns (2.5 s).
+    for (const s of sessions) {
+        if (s.task && tasks.has(s.task)) continue;
+        s.task = `t-${s.id}`;
+        if (!tasks.has(s.task)) tasks.set(s.task, { id: s.task, project: s.project, title: s.title || firstLine(s.first_prompt) || 'Untitled session', updated_at: s.at });
+    }
     const value = { byRowid, byId, tasks };
     catalogs.set(db, { version, value });
 
     return value;
 }
 
-const turnsCache = new Map();
-function turnsOf(db, id) {
-    if (!turnsCache.has(id)) {
+/**
+ * A session's turns, unpacked, the last 64 kept per open store. Kept only while no other connection wrote the index
+ * (pragma data_version, as the catalog): a session read again by the indexer is not served as it was before.
+ */
+const turnsCaches = new WeakMap();
+export function turnsOf(db, id) {
+    const version = db.query('pragma data_version').get().data_version;
+    let kept = turnsCaches.get(db);
+    if (!kept || kept.version !== version) turnsCaches.set(db, (kept = { version, turns: new Map() }));
+    if (!kept.turns.has(id)) {
         const row = db.query('select data from turns where session = ?').get(id);
-        if (turnsCache.size > 64) turnsCache.delete(turnsCache.keys().next().value);
-        turnsCache.set(id, row ? unpackTurns(row.data) : []);
+        if (kept.turns.size > 64) kept.turns.delete(kept.turns.keys().next().value);
+        kept.turns.set(id, row ? unpackTurns(row.data) : []);
     }
 
-    return turnsCache.get(id);
+    return kept.turns.get(id);
 }
 
 /**
  * search_my_work: {status, tasks, words_matched, choice_required, next_cursor, scope, personal_history_enabled}. Args as
  * the site's: query, project_key, task_id, scope (project|all), paths, commit, agent_sessions, subject, cursor, limit.
+ * $show is what the texts shown go through: for an agent, readable (safety.mjs); the app shows its person their own
+ * sessions as they are kept, already checked for secrets.
  */
-export function search(db, args = {}, { memory = null, cwd = null } = {}) {
+export function search(db, args = {}, { memory = null, cwd = null, show = readable } = {}) {
     const { byRowid, byId, tasks } = catalog(db);
     const key = args.project_key ?? null;
     const byCommit = Boolean(args.commit || args.agent_sessions?.length);
@@ -76,7 +93,7 @@ export function search(db, args = {}, { memory = null, cwd = null } = {}) {
     const offset = Math.max(0, Math.min(10000, Number(args.cursor ?? 0)));
 
     // "Why was this changed": only the sessions behind the file or commit, the words (if any) among them.
-    const changes = byCommit || args.paths?.length ? changesBehind(db, args, byId) : null;
+    const changes = byCommit || args.paths?.length ? changesBehind(db, args, byId, show) : null;
     const behind = changes ? new Set(Object.keys(changes)) : null;
     const eligible = (s) => allowed(s) && (!behind || behind.has(s.id));
 
@@ -194,7 +211,7 @@ export function search(db, args = {}, { memory = null, cwd = null } = {}) {
         const sessions = [...byId.values()].filter((s) => s.task === taskId && eligible(s));
         const matched = sessions
             .map((s) => {
-                const excerpt = bestPassage.has(s.id) ? locate(db, s.id, bestPassage.get(s.id).id, words) : null;
+                const excerpt = bestPassage.has(s.id) ? locate(db, s.id, bestPassage.get(s.id).id, words, show) : null;
                 const cursors = bestPassage.has(s.id) ? coveredTurns(bestPassage.get(s.id).id) : changes?.[s.id]?.cursor != null ? [changes[s.id].cursor] : [];
                 return { s, excerpt, found: verdictOf(s, cursors), sure: changes?.[s.id] ? (changes[s.id].own ? 2 : 1) : 0, title: inTitle.has(s.id) ? 1 : 0, weight: (perSession.get(s.id) ?? []).reduce((a, b) => a + b, 0), best: bestPassage.get(s.id)?.n ?? 0 };
             })
@@ -204,10 +221,10 @@ export function search(db, args = {}, { memory = null, cwd = null } = {}) {
         const last = sessions.sort((a, b) => b.at - a.at)[0];
 
         return {
-            id: taskId, title: readable(task?.title ?? 'Task'), project_id: task?.project ?? null, project: null, space: { type: 'personal' }, status: 'open',
+            id: taskId, title: show(task?.title ?? 'Task'), project_id: task?.project ?? null, project: null, space: { type: 'personal' }, status: 'open',
             updated_at: task ? new Date(task.updated_at).toISOString() : null, agent: last?.agent ?? null, url: null,
             ...(matched.length ? { matched_sessions: matched.map(({ s, excerpt, found }) => ({
-                session_id: s.id, title: readable(s.title || firstLine(s.first_prompt)),
+                session_id: s.id, title: show(s.title || firstLine(s.first_prompt)),
                 in: inTitle.has(s.id) ? 'title' : (perSession.get(s.id) ?? []).some(Boolean) ? 'text' : 'change',
                 ...(excerpt ? { excerpt } : {}),
                 ...(changes?.[s.id] ? { change: changes[s.id] } : {}),
@@ -250,11 +267,11 @@ function knowledgeSection(memory, cwd) {
  * sessions its Agent-Session trailer names, with its title as subject), or paths alone. Per session: {path, commit, op,
  * cursor, times, request, found_by, own}.
  */
-export function changesBehind(db, args, byId) {
+export function changesBehind(db, args, byId, show = readable) {
     const found = {};
     const describe = (row, extra) => ({
         path: row?.kind === 'file' ? row.value : null, commit: row?.kind === 'commit' ? row.value : args.commit?.toLowerCase() ?? null, op: row?.op ?? null, cursor: row?.cursor ?? null,
-        times: null, request: row && row.request_cursor !== null ? { cursor: row.request_cursor, text: readable(row.request ?? '') } : null, ...extra,
+        times: null, request: row && row.request_cursor !== null ? { cursor: row.request_cursor, text: show(row.request ?? '') } : null, ...extra,
     });
     const paths = (args.paths ?? []).map((p) => String(p).replace(/\\/g, '/').replace(/^(\.\/)+/, '').replace(/^\/+/, ''));
     const lastEdit = (session) => (paths.length ? db.query(`select * from changes where session = ? and kind = 'file' and value in (${paths.map(() => '?').join(',')}) order by cursor desc limit 1`).get(session, ...paths) : null);
@@ -292,7 +309,7 @@ function sameSubject(a, key) {
 }
 
 /** SessionSearch::locate: where in a passage the words are, as the turn and the offset in it, and the text there. */
-function locate(db, sessionId, passageIdValue, words) {
+function locate(db, sessionId, passageIdValue, words, show = readable) {
     const row = db.query('select offsets from passages where id = ?').get(passageIdValue);
     const turns = turnsOf(db, sessionId);
     const offsets = JSON.parse(row?.offsets ?? '[]');
@@ -321,7 +338,7 @@ function locate(db, sessionId, passageIdValue, words) {
     const from = Math.max(start, anchor - LEAD);
     const length = Math.min(SNIPPET, end - from);
 
-    return { cursor, text_offset: inTurn + from - start, role, text: readable(`${from > start ? '…' : ''}${text.slice(from, from + length).trim()}${from + length < end ? '…' : ''}`) };
+    return { cursor, text_offset: inTurn + from - start, role, text: show(`${from > start ? '…' : ''}${text.slice(from, from + length).trim()}${from + length < end ? '…' : ''}`) };
 }
 
 const firstLine = (text) => String(text ?? '').split('\n').map((l) => l.trim()).find(Boolean)?.slice(0, 120) ?? '';

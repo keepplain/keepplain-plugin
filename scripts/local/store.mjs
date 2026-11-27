@@ -12,15 +12,28 @@
  *     turns); passage_words: its stems for search (words.mjs), contentless;
  *   - title_words: the stems of the name the agent gave it and its first prompt, by the session's rowid;
  *   - changes: the files it changed and the commits it made, at their turn (changes.mjs);
- *   - tasks: the pieces of work sessions are grouped into (tasks.mjs).
+ *   - tasks: the pieces of work sessions are grouped into (tasks.mjs);
+ *   - usage: the tokens its model calls spent (lib/usage.mjs, as the site counts them), per hour and model: the app's
+ *     statistics (serve-storage.mjs);
+ *   - session_links: the sessions an agent attached to a task (attach_session_to_task). Nothing in the agents' files says
+ *     so, so they are kept through everything that empties the index: a rebuild in place (clearIndex), the app's
+ *     "Clear", and a change of schema (openStore carries them over).
  *
- * A version of the schema below this one's is rebuilt from the sessions' files: the index holds nothing they do not.
+ * Every text kept went through the privacy check first: the turns, and the agent's name for the session (title). How
+ * many values the check replaced and how many home folders it shortened are kept beside the session (redacted,
+ * home_paths), for the viewer's "N values replaced" line.
+ *
+ * A version of the schema below this one's is rebuilt from the sessions' files: the index holds nothing they do not, but
+ * the agents' links.
  */
 import { mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
-/** Raised when the schema or what words.mjs makes of a text changes: the index is then built again. */
-export const SCHEMA = 2;
+/**
+ * Raised when the schema or what words.mjs makes of a text changes: the index is then built again. 3: the agent's name for
+ * a session goes through the privacy check, and the check's counts are kept. 4: the tokens a session spent (usage).
+ */
+export const SCHEMA = 4;
 
 /** contentless_delete, which the passages' index needs, came in SQLite 3.43 (macOS 14's own). */
 const OLDEST_SQLITE = [3, 43, 0];
@@ -48,7 +61,9 @@ create table if not exists sessions (
     task text,
     task_link text,
     maybe_task text,
-    task_score real
+    task_score real,
+    redacted integer not null default 0,
+    home_paths integer not null default 0
 );
 create index if not exists sessions_project on sessions(project, started_at);
 create index if not exists sessions_task on sessions(task);
@@ -84,6 +99,17 @@ create table if not exists changes (
 );
 create index if not exists changes_value on changes(kind, value);
 create index if not exists changes_session on changes(session);
+create table if not exists usage (
+    session text not null references sessions(id) on delete cascade,
+    hour integer not null,
+    model text not null,
+    input integer not null default 0,
+    output integer not null default 0,
+    cache_read integer not null default 0,
+    cache_write integer not null default 0
+);
+create index if not exists usage_hour on usage(hour);
+create index if not exists usage_session on usage(session);
 create table if not exists session_links (
     session text primary key,
     client text,
@@ -140,11 +166,14 @@ export async function openStore(file, { readonly = false } = {}) {
     const version = db.query('pragma user_version').get().user_version;
     let rebuilt = false;
     if (version !== SCHEMA) {
-        // Older (or another program's newer) index: dropped and built again from the sessions' files.
-        // An FTS5 table takes its shadow tables with it.
+        // Older (or another program's newer) index: dropped and built again from the sessions' files. The agents' links
+        // are in no file of theirs: carried over.
         db.transaction(() => {
-            for (const name of ['turns', 'session_uuids', 'passages', 'changes', 'sessions', 'session_links', 'tasks', 'passage_words', 'title_words']) db.exec(`drop table if exists "${name}"`);
+            const links = keptLinks(db);
+            drop(db, [...BUILT, 'session_links']);
             db.exec(TABLES);
+            const insert = db.query('insert or ignore into session_links (session, client, task, continues, at) values (?, ?, ?, ?, ?)');
+            for (const l of links) insert.run(l.session, l.client ?? null, l.task, l.continues ?? null, l.at ?? 0);
             db.exec(`pragma user_version = ${SCHEMA}`);
         })();
         rebuilt = version !== 0;
@@ -153,6 +182,38 @@ export async function openStore(file, { readonly = false } = {}) {
     }
 
     return { db, rebuilt };
+}
+
+/** What the index builds from the sessions' files: everything but the agents' links. */
+const BUILT = ['usage', 'turns', 'session_uuids', 'passages', 'changes', 'sessions', 'tasks', 'passage_words', 'title_words'];
+
+/**
+ * The agents' links of an index of any schema, by the columns every schema had (session, task) and those it has of the
+ * rest; [] when it has none.
+ */
+function keptLinks(db) {
+    const columns = new Set(db.query("select name from pragma_table_info('session_links')").all().map((c) => c.name));
+    if (!columns.has('session') || !columns.has('task')) return [];
+    const pick = ['session', 'task', ...['client', 'continues', 'at'].filter((c) => columns.has(c))];
+
+    return db.query(`select ${pick.join(', ')} from session_links where session is not null and task is not null`).all();
+}
+
+/** An FTS5 table takes its shadow tables with it. */
+const drop = (db, names) => {
+    for (const name of names) db.exec(`drop table if exists "${name}"`);
+};
+
+/**
+ * Empties what the index built, in the file as it is (`keepplain index --rebuild`, the app's rebuild): the agents'
+ * links to tasks stay. The file is not removed, because other processes hold it open (each agent's `keepplain mcp`, the
+ * app's `serve`) and Windows does not remove an open file; they read an index that fills again as the run goes on.
+ */
+export function clearIndex(db) {
+    db.transaction(() => {
+        drop(db, BUILT);
+        db.exec(TABLES);
+    }).immediate();
 }
 
 /** A session's turns as kept: zstd of their JSON. */
