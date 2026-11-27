@@ -258,6 +258,13 @@ async function held(home) {
     return opened.db;
 }
 
+/** Closes the index held for $home, when one is. */
+function release(home) {
+    const file = dbPath(home);
+    open.get(file)?.db.close();
+    open.delete(file);
+}
+
 const error = (text) => ({ content: [{ type: 'text', text }], isError: true });
 
 /**
@@ -267,43 +274,49 @@ const error = (text) => ({ content: [{ type: 'text', text }], isError: true });
 export async function serve({ home, input = process.stdin, output = process.stdout, library = null, version = '0', agent = null } = {}) {
     const send = (message) => output.write(`${JSON.stringify(message)}\n`);
     let libraryTools = null;
-    for await (const line of createInterface({ input, crlfDelay: Infinity })) {
-        if (!line.trim()) continue;
-        let message;
-        try {
-            message = JSON.parse(line);
-        } catch {
-            send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
-            continue;
-        }
-        const { id, method, params } = message;
-        if (id === undefined || id === null) continue; // a notification: initialized, cancelled
-        try {
-            if (method === 'initialize') {
-                send({ jsonrpc: '2.0', id, result: {
-                    protocolVersion: typeof params?.protocolVersion === 'string' ? params.protocolVersion : PROTOCOL,
-                    capabilities: { tools: { listChanged: false } },
-                    serverInfo: { name: 'keepplain', version },
-                    instructions: instructions(chatFor(agent, home)),
-                } });
-            } else if (method === 'ping') {
-                send({ jsonrpc: '2.0', id, result: {} });
-            } else if (method === 'tools/list') {
-                if (library && libraryTools === null) libraryTools = await library.list().catch(() => []);
-                const chat = chatFor(agent, home);
-                send({ jsonrpc: '2.0', id, result: { tools: [...[...MEMORY, ...RECORDS].map((tool) => listed(tool, chat)), ...(libraryTools ?? [])] } });
-            } else if (method === 'tools/call') {
-                const name = params?.name;
-                if (RECORDS.some((t) => t.name === name)) send({ jsonrpc: '2.0', id, result: await callRecord(home, name, params.arguments, { agent }) });
-                else if (MEMORY.some((t) => t.name === name)) send({ jsonrpc: '2.0', id, result: await callMemory(home, name, params.arguments) });
-                else if (library && LIBRARY.includes(name)) send({ jsonrpc: '2.0', id, result: await library.call(name, params.arguments ?? {}) });
-                else send({ jsonrpc: '2.0', id, error: { code: -32602, message: `Unknown tool: ${name}` } });
-            } else {
-                send({ jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } });
+    try {
+        for await (const line of createInterface({ input, crlfDelay: Infinity })) {
+            if (!line.trim()) continue;
+            let message;
+            try {
+                message = JSON.parse(line);
+            } catch {
+                send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
+                continue;
             }
-        } catch (e) {
-            send({ jsonrpc: '2.0', id, result: error(`KeepPlain could not answer: ${e?.message ?? e}`) });
+            const { id, method, params } = message;
+            if (id === undefined || id === null) continue; // a notification: initialized, cancelled
+            try {
+                if (method === 'initialize') {
+                    send({ jsonrpc: '2.0', id, result: {
+                        protocolVersion: typeof params?.protocolVersion === 'string' ? params.protocolVersion : PROTOCOL,
+                        capabilities: { tools: { listChanged: false } },
+                        serverInfo: { name: 'keepplain', version },
+                        instructions: instructions(chatFor(agent, home)),
+                    } });
+                } else if (method === 'ping') {
+                    send({ jsonrpc: '2.0', id, result: {} });
+                } else if (method === 'tools/list') {
+                    if (library && libraryTools === null) libraryTools = await library.list().catch(() => []);
+                    const chat = chatFor(agent, home);
+                    send({ jsonrpc: '2.0', id, result: { tools: [...[...MEMORY, ...RECORDS].map((tool) => listed(tool, chat)), ...(libraryTools ?? [])] } });
+                } else if (method === 'tools/call') {
+                    const name = params?.name;
+                    if (RECORDS.some((t) => t.name === name)) send({ jsonrpc: '2.0', id, result: await callRecord(home, name, params.arguments, { agent }) });
+                    else if (MEMORY.some((t) => t.name === name)) send({ jsonrpc: '2.0', id, result: await callMemory(home, name, params.arguments) });
+                    else if (library && LIBRARY.includes(name)) send({ jsonrpc: '2.0', id, result: await library.call(name, params.arguments ?? {}) });
+                    else send({ jsonrpc: '2.0', id, error: { code: -32602, message: `Unknown tool: ${name}` } });
+                } else {
+                    send({ jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } });
+                }
+            } catch (e) {
+                send({ jsonrpc: '2.0', id, result: error(`KeepPlain could not answer: ${e?.message ?? e}`) });
+            }
         }
+    } finally {
+        // The index held open for the calls (held) is let go with the server: one that ended must not keep KeepPlain's
+        // folder busy (Windows removes no folder with an open file in it).
+        release(home);
     }
 }
 
