@@ -23,6 +23,18 @@ const versionOf = (id) => {
     }
 };
 
+// Waits as a command that does not answer does; a minute at most, so none outlives the tests.
+const hang = () => {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60_000);
+    process.exit(1);
+};
+
+// FAKE_AGENT_HANG=<agent>: that agent's command says nothing, whatever it is asked.
+if (process.env.FAKE_AGENT_HANG === agent) hang();
+// FAKE_AGENT_REMOTE_CATALOG=slow: as Codex 0.166 does with an old copy of OpenAI's remote plugin catalog, `plugin list`
+// fetches it first (about 100 MB, minutes through a VPN), unless the account's remote plugins are left out.
+if (process.env.FAKE_AGENT_REMOTE_CATALOG === 'slow' && agent === 'codex' && a === 'plugin' && b === 'list' && !args.includes('features.remote_plugin=false')) hang();
+
 // FAKE_AGENT_BROKEN=<agent>: that agent fails to install anything, the way a full disk or a permission does.
 if (process.env.FAKE_AGENT_BROKEN === agent && a === 'plugin' && ['install', 'update', 'add'].includes(b)) {
     console.error('Error: EACCES: permission denied, mkdir plugins/cache');

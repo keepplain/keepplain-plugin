@@ -305,6 +305,38 @@ test('status --json says how things are, per agent; disable of one agent keeps t
     assert.equal(existsSync(plugin()), false);
 });
 
+test("status answers in seconds while Codex's list would fetch OpenAI's remote plugin catalog first", async () => {
+    await cli(['enable', '--yes']);
+    env.FAKE_AGENT_REMOTE_CATALOG = 'slow';
+    const began = Date.now();
+    const status = JSON.parse((await cli(['status', '--json'])).out);
+    assert.ok(Date.now() - began < 20_000, `status took ${Date.now() - began} ms`);
+    const codex = status.agents.find((a) => a.id === 'codex');
+    assert.equal(codex.managed, true, 'KeepPlain is found without the remote catalog');
+    assert.equal(codex.unanswered, undefined);
+});
+
+test("an agent's command that does not answer holds status no longer than a read may take; the others are shown as usual", async () => {
+    await cli(['enable', '--yes']);
+    env.FAKE_AGENT_HANG = 'codex';
+    env.KEEPPLAIN_CLI_READ_TIMEOUT_MS = '3000';
+    const began = Date.now();
+    const r = await cli(['status', '--json']);
+    assert.ok(Date.now() - began < 20_000, `status took ${Date.now() - began} ms`);
+    assert.equal(r.ok, true, r.out);
+    const status = JSON.parse(r.out);
+    const codex = status.agents.find((a) => a.id === 'codex');
+    assert.equal(codex.unanswered, true);
+    assert.equal(codex.connected, false);
+    assert.equal(codex.can_install, true, 'not "needs a manual step": its command is there');
+    assert.match(codex.notes[0], /^Its command did not answer within 3 seconds, so whether KeepPlain is in it is not known\./);
+    const claude = status.agents.find((a) => a.id === 'claude-code');
+    assert.equal(claude.managed, true);
+    assert.equal(claude.unanswered, undefined);
+
+    assert.match((await cli(['status'])).out, /Codex +its command did not answer within 3 seconds \(\S+ plugin list\), so the plugins cannot be listed/);
+});
+
 test("a sign-in takes the plugin's server out of Claude Code's needs-authorization note, and nothing else", async () => {
     const { forgetMcpNeedsAuth, PLUGIN_MCP_SERVER } = await import('../scripts/lib/agents.mjs');
     const config = mkdtempSync(join(tmpdir(), 'ct-needs-auth-'));

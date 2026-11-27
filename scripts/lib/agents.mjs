@@ -17,6 +17,7 @@ import { MARKETPLACE, PLUGIN_ID } from './plugin.mjs';
 import { hooksPresent } from './readers/hooks.mjs';
 import { configDir } from './session.mjs';
 import { claudeAppData, detectAgents, findProgram } from './detect.mjs';
+import { ranOutOfTime } from './programs.mjs';
 
 export { detectAgents, findProgram };
 
@@ -63,18 +64,31 @@ export function piPackages(env = process.env) {
 }
 
 /**
- * Runs the agent's CLI: {ok, out, stdout}; out has stderr too. A .cmd from npm needs a shell on Windows; everything passed here is ours (fixed
- * words and paths), quoted for it.
+ * How long an agent's command may take. One that only reads (plugin list, marketplace list) answered in 0.3 to 4.5
+ * seconds here (Windows 11, claude.exe and Codex 0.166 started cold), and status asks two of them, one after the other:
+ * 30 seconds each keeps status within the desktop app's 120 seconds even when both say nothing. One that installs
+ * (plugin install, marketplace add, pi install) took 0.3 to 9.4 seconds, and may fetch a package: two minutes.
+ * KEEPPLAIN_CLI_READ_TIMEOUT_MS shortens the first, for the tests.
  */
-export function runCli(cli, args, { env = process.env, cwd } = {}) {
+export const readTimeoutMs = (env = process.env) => Number(env.KEEPPLAIN_CLI_READ_TIMEOUT_MS) || 30_000;
+export const INSTALL_TIMEOUT_MS = 120_000;
+
+/**
+ * Runs the agent's CLI: {ok, out, stdout, timedOut}; out has stderr too. A .cmd from npm needs a shell on Windows;
+ * everything passed here is ours (fixed words and paths), quoted for it. timeoutMs: readTimeoutMs() for a command that
+ * only reads. Past it, what the command started is stopped too (on Windows the shell's node would go on).
+ */
+export function runCli(cli, args, { env = process.env, cwd, timeoutMs = INSTALL_TIMEOUT_MS } = {}) {
     const shell = /\.(cmd|bat)$/i.test(cli);
     const quote = (a) => (/[\s&^|<>()"]/.test(a) ? `"${a}"` : a);
+    const since = Date.now();
     const r = shell
-        ? spawnSync([cli, ...args].map(quote).join(' '), { shell: true, env, cwd, encoding: 'utf8', timeout: 120_000, windowsHide: true })
-        : spawnSync(cli, args, { env, cwd, encoding: 'utf8', timeout: 120_000, windowsHide: true });
-    const out = `${r.stdout ?? ''}${r.stderr ?? ''}`.trim() || (r.error ? r.error.message : '');
+        ? spawnSync([cli, ...args].map(quote).join(' '), { shell: true, env, cwd, encoding: 'utf8', timeout: timeoutMs, windowsHide: true })
+        : spawnSync(cli, args, { env, cwd, encoding: 'utf8', timeout: timeoutMs, windowsHide: true });
+    const timedOut = ranOutOfTime(r.error, since, { env });
+    const out = `${r.stdout ?? ''}${r.stderr ?? ''}`.trim() || (timedOut ? `${cli} ${args.join(' ')} did not answer within ${Math.round(timeoutMs / 1000)} seconds.` : r.error ? r.error.message : '');
 
-    return { ok: r.status === 0, out, stdout: r.stdout ?? '' };
+    return { ok: r.status === 0, out, stdout: r.stdout ?? '', timedOut };
 }
 
 /** The JSON a --json command printed, or null. Codex writes warnings next to it. */
@@ -129,7 +143,49 @@ function enabledVersion(agent, env) {
 }
 
 /** The KeepPlain plugins installed in the agent: [{id, version, marketplace}] (empty when it cannot tell). */
-export function installedPlugins(agent, env = process.env) {
+export const installedPlugins = (agent, env = process.env) => pluginState(agent, env).plugins;
+
+/**
+ * Codex's `plugin list` also lists the plugins of the person's ChatGPT account (the remote_plugin feature), and for that
+ * it first fetches OpenAI's whole remote catalog whenever its copy (<CODEX_HOME>/cache/remote_plugin_catalog) is old:
+ * about 100 MB from chatgpt.com, which took five and a half minutes through a VPN (Codex 0.166, Windows 11). KeepPlain
+ * is not one of those: it comes from a marketplace on disk or in git. So the list is asked for without them; a Codex
+ * that does not know the feature ignores the setting (where --disable would fail on it).
+ */
+const CODEX_LOCAL_ONLY = ['-c', 'features.remote_plugin=false'];
+
+/**
+ * installedPlugins, and whether the agent's command answered: {plugins, unanswered}. unanswered: it said nothing
+ * within readTimeoutMs, so what is installed is not known (plugins is empty).
+ */
+export function pluginState(agent, env = process.env) {
+    if (agent.cli && !agent.reads && (agent.id === 'claude-code' || agent.id === 'codex')) {
+        const r = runCli(agent.cli, ['plugin', 'list', '--json', ...(agent.id === 'codex' ? CODEX_LOCAL_ONLY : [])], { env, timeoutMs: readTimeoutMs(env) });
+
+        return r.timedOut ? { plugins: [], unanswered: true } : { plugins: listedPlugins(agent, jsonOf(r), env), unanswered: false };
+    }
+
+    return { plugins: filePlugins(agent, env), unanswered: false };
+}
+
+/** What `plugin list --json` of Claude Code or Codex said, as installedPlugins gives it. */
+function listedPlugins(agent, list, env) {
+    if (agent.id === 'claude-code') {
+        const found = (Array.isArray(list) ? list : [])
+            .filter((p) => typeof p.id === 'string' && p.id.startsWith('keepplain@'))
+            .map((p) => ({ id: p.id, version: p.version ?? null, marketplace: p.id.slice('keepplain@'.length) }));
+        const app = found.some((p) => p.marketplace === 'synced') ? null : appDirectoryPlugin(env);
+
+        return app ? [...found, { id: 'keepplain@synced', version: app.version, marketplace: 'synced' }] : found;
+    }
+
+    return (Array.isArray(list?.installed) ? list.installed : [])
+        .filter((p) => p.name === 'keepplain' && p.installed !== false)
+        .map((p) => ({ id: p.pluginId ?? `keepplain@${p.marketplaceName}`, version: p.version ?? null, marketplace: p.marketplaceName }));
+}
+
+/** The agents whose plugin is files: read from them, no command run. */
+function filePlugins(agent, env) {
     if (agent.id === 'pi') return piPackages(env);
     // An agent read through a reader has no plugin: ours is the hooks in its own file (lib/readers/hooks.mjs).
     // Some of them count: what is there is ours to show, take out and write again (partial says the rest is missing).
@@ -150,22 +206,9 @@ export function installedPlugins(agent, env = process.env) {
 
         return cursorInstalled(env, { id: PLUGIN_ID, marketplace: MARKETPLACE, version });
     }
-    if (!agent.cli) return [];
-    if (agent.id === 'claude-code') {
-        const list = jsonOf(runCli(agent.cli, ['plugin', 'list', '--json'], { env }));
 
-        const found = (Array.isArray(list) ? list : [])
-            .filter((p) => typeof p.id === 'string' && p.id.startsWith('keepplain@'))
-            .map((p) => ({ id: p.id, version: p.version ?? null, marketplace: p.id.slice('keepplain@'.length) }));
-        const app = found.some((p) => p.marketplace === 'synced') ? null : appDirectoryPlugin(env);
-
-        return app ? [...found, { id: 'keepplain@synced', version: app.version, marketplace: 'synced' }] : found;
-    }
-    const list = jsonOf(runCli(agent.cli, ['plugin', 'list', '--json'], { env }));
-
-    return (Array.isArray(list?.installed) ? list.installed : [])
-        .filter((p) => p.name === 'keepplain' && p.installed !== false)
-        .map((p) => ({ id: p.pluginId ?? `keepplain@${p.marketplaceName}`, version: p.version ?? null, marketplace: p.marketplaceName }));
+    // Claude Code or Codex without its command: nothing to ask.
+    return [];
 }
 
 const isOurServer = (url, site) => typeof url === 'string' && (url.replace(/\/+$/, '') === `${site}/mcp` || /^https:\/\/keepplain\.com\/mcp\/?$/.test(url));

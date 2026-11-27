@@ -33,7 +33,7 @@ import { createInterface } from 'node:readline/promises';
 import { AGENT_IDS, agentId } from './agent.mjs';
 import { hooksInstalled, hooksSupported, installHooks as installAgentHooks, removeHooks as removeAgentHooks } from './readers/hooks.mjs';
 import { READERS, readerAgents } from './readers/index.mjs';
-import { detectAgents as pluginAgents, findProgram, installedPlugins, manualMcpServers, piPackageDir, removeMcpServer, runCli } from './agents.mjs';
+import { detectAgents as pluginAgents, findProgram, installedPlugins, manualMcpServers, piPackageDir, pluginState, readTimeoutMs, removeMcpServer, runCli } from './agents.mjs';
 import { autoMode, inBackground, setAutoMode } from './auto.mjs';
 import { manualHookLines as antigravityHookLines, manualServerLines as antigravityServerLines, installAntigravity, SKILLS as ANTIGRAVITY_SKILLS, uninstallAntigravity } from './antigravity-install.mjs';
 import { manualHookLines as cursorHookLines, installCursor, SKILLS as CURSOR_SKILLS, uninstallCursor } from './cursor-install.mjs';
@@ -434,7 +434,7 @@ export function status({ site, version }) {
             lines.push(`${agent.name.padEnd(13)} not found`);
             continue;
         }
-        const plugins = installedPlugins(agent);
+        const { plugins, unanswered } = pluginState(agent);
         const ours = plugins.find((p) => p.marketplace === MARKETPLACE);
         if (agent.reads) {
             // Nothing but hooks goes into an agent read through a reader, and those only where the plugin can put them.
@@ -446,6 +446,7 @@ export function status({ site, version }) {
         }
         const notes = [];
         if (!agent.cli && !agent.native) notes.push('its command is not in PATH, so the plugins cannot be listed');
+        else if (unanswered) notes.push(`its command did not answer within ${Math.round(readTimeoutMs() / 1000)} seconds (${agent.cli} plugin list), so the plugins cannot be listed`);
         else if (!plugins.length) notes.push('no KeepPlain plugin (keepplain enable)');
         for (const p of plugins) {
             const from = p.marketplace === SYNCED ? " (from Claude's plugin directory)" : '';
@@ -473,18 +474,20 @@ export function status({ site, version }) {
 
 /**
  * status --json's agents: what status says of each, as data. connected: a KeepPlain plugin is in it, from wherever;
- * managed: ours (keepplain@keepplain-local), the one enable and disable put in and take out.
+ * managed: ours (keepplain@keepplain-local), the one enable and disable put in and take out. unanswered: its command
+ * did not answer in time, so connected and managed are not known (both false, and a note says why).
  */
 export function agentStatus({ site, version }) {
     return detectAgents().map((agent) => {
         const about = { id: agent.id, name: agent.name, present: agent.present, cli: agent.cli ?? null, home: agent.home, restart: restartOf(agent), ...(agent.reads ? { reads: true } : {}) };
         if (!agent.present) return { ...about, can_install: false, connected: false, managed: false, outdated: false, plugins: [], mcp_by_hand: [], auto: 'off', notes: [] };
-        const plugins = installedPlugins(agent);
+        const { plugins, unanswered } = pluginState(agent);
         const ours = plugins.find((p) => p.marketplace === MARKETPLACE);
         const servers = manualMcpServers(agent, site);
         const notes = [];
         if (agent.reads && !installable(agent)) notes.push(onlyRead(agent));
         else if (!installable(agent)) notes.push(`Its command is not in PATH, so its plugins cannot be listed or installed from here. ${manualSteps(agent)}`);
+        else if (unanswered) notes.push(`Its command did not answer within ${Math.round(readTimeoutMs() / 1000)} seconds, so whether KeepPlain is in it is not known. ${agent.cli} plugin list --json is what was asked.`);
         const withHooks = plugins.filter((p) => p.marketplace !== SYNCED);
         if (withHooks.length > 1) notes.push('Two KeepPlain plugins: their hooks run twice. Connecting it again keeps one.');
         if (ours && agent.id === 'cursor' && !ours.hooks) notes.push('Its hooks are missing from ~/.cursor/hooks.json: connect it again.');
@@ -495,6 +498,7 @@ export function agentStatus({ site, version }) {
 
         return {
             ...about,
+            ...(unanswered ? { unanswered: true } : {}),
             can_install: installable(agent),
             connected: plugins.length > 0,
             managed: Boolean(ours),
@@ -563,12 +567,12 @@ function installPlugin(agent, ours, { quiet = false, site, version, mcp = {} } =
     }
     if (agent.id === 'codex') {
         // A local marketplace is read where it is; adding the plugin again installs the version it has now.
-        const added = runCli(agent.cli, ['plugin', 'marketplace', 'list', '--json']);
+        const added = runCli(agent.cli, ['plugin', 'marketplace', 'list', '--json'], { timeoutMs: readTimeoutMs() });
         if (!added.out.includes(MARKETPLACE)) run(['plugin', 'marketplace', 'add', pluginDir()]);
         run(['plugin', 'add', PLUGIN_ID]);
         return [];
     }
-    const added = runCli(agent.cli, ['plugin', 'marketplace', 'list', '--json']);
+    const added = runCli(agent.cli, ['plugin', 'marketplace', 'list', '--json'], { timeoutMs: readTimeoutMs() });
     if (!added.out.includes(`"${MARKETPLACE}"`)) run(['plugin', 'marketplace', 'add', pluginDir()]);
     run(ours ? ['plugin', 'update', PLUGIN_ID] : ['plugin', 'install', PLUGIN_ID]);
 
