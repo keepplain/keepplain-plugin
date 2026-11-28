@@ -28,7 +28,8 @@
  *   -32004  the record is not in a state this decision applies to; data: {why, record}. why is its status (active,
  *           candidate, archived, superseded) or: not_confirmed (takeBack of a record nobody confirmed), no_request
  *           (declineArchive with no agent request open), not_flagged (clearCheck on a record with no mark), not_site
- *           (acceptSite on a record that is not a site rule), not_asked (tasks.decide: data {why, session}), indexing
+ *           (acceptSite on a record that is not a site rule), not_asked (tasks.decide: data {why, session}),
+ *           not_answered (tasks.withdraw: data {why, session}), indexing
  *           (storage.clear of the index while an index run holds it: data {why, run}; clear once it is over)
  *   -32005  the index of this computer's sessions is not built yet; data: {built: false}. Every method of search,
  *           sessions, tasks and stats answers it until the first index.run is done; index.status says how far it is.
@@ -250,7 +251,8 @@
  *   and the doubts it is in: its own sessions that may belong to another task, and other tasks' sessions that may
  *   belong to this one. -32002 for an unknown id.
  * tasks.doubts {project?: key, limit?, offset?} → {doubts: [Doubt], total}: the sessions the grouping left to the person,
- *   newest first. One answered goes from the list (tasks.decide).
+ *   newest first. One answered goes from the list (tasks.decide), and is back when the answer is taken back
+ *   (tasks.withdraw).
  *
  * index.status {} → {enabled, built, sessions, tasks, doubts, agents: [{agent, agent_name, sessions}], bytes, run:
  *   Run|null, waiting: Count|null, counting}. enabled: whether the agents' hooks keep the index up to date (`keepplain
@@ -274,8 +276,15 @@
  *   it is not, and is not asked about that task again. The answer is kept in the memory's file (memory.db, task_choices),
  *   not the index, so a rebuild keeps it, and the grouping is made again at once: session and task are as they are now
  *   (regrouped false: an index run was writing; the grouping at its end applies the answer). Answering again about the
- *   same task replaces the answer (an undo). -32002 for an unknown session; -32004 why not_asked: the session is not
- *   asked about that task, and was never answered about it (data.session, as it is now).
+ *   same task replaces the answer with the other one; to undo it, tasks.withdraw. -32002 for an unknown session; -32004
+ *   why not_asked: the session is not asked about that task, and was never answered about it (data.session, as it is
+ *   now).
+ * tasks.withdraw {session: id, task: id} → {session: SessionItem, task: TaskItem|null, regrouped}, as tasks.decide. The
+ *   person takes back their answer about that task: it is removed from memory.db, so the grouping, made again at once
+ *   (regrouped false as above), and every rebuild after are as if they had never answered; a doubt the scores leave is
+ *   in tasks.doubts again. No history of answers is kept: task_choices holds the last answer only. -32002 for an
+ *   unknown session; -32004 why not_answered: there is no answer about that task to take back (none, or one about
+ *   another task; data.session, as it is now).
  * index.enable {on: boolean} → {enabled}. Whether the agents' hooks keep the index up to date (`keepplain index on|off`).
  *   Written at once; the agents' KeepPlain server (their MCP: the program's own with the index on, the site's with it
  *   off) follows in a process of its own, since it runs the agents' own programs (seconds): index.refreshed after.
@@ -377,7 +386,8 @@
  * section 6). What is left after it is the history: every decision here is written with way "app", the app shows how
  * each record was confirmed, and an agent's decision through a cleaned environment is indistinguishable from the app's.
  *
- * Of the index's methods, two are the person's to take: the answer about a doubtful task (tasks.decide), which no
+ * Of the index's methods, two are the person's to take: the answer about a doubtful task (tasks.decide, and taking it
+ * back, tasks.withdraw), which no
  * indexing can read back and which outlives every rebuild, and turning the index on or off (index.enable), which
  * changes what every agent's hooks do and which server its tools go to. Both are barred like the memory's decisions.
  * Searching and reading are not decisions. Neither is an index run, a rebuild or a count: they read the agents' files

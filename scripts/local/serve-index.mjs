@@ -20,7 +20,7 @@ import { localOn, setLocal } from './cli.mjs';
 import { RpcError, WAY } from './rpc.mjs';
 import { visible } from './safety.mjs';
 import { dbPath, openStore } from './store.mjs';
-import { chooseTask, groupTasks, taskChoices } from './tasks.mjs';
+import { chooseTask, groupTasks, taskChoices, withdrawChoice } from './tasks.mjs';
 import { isMessage, isPrompt, sameBlock, transcriptStats } from './viewer.mjs';
 
 /**
@@ -184,6 +184,29 @@ function doubtOf(db, row, cat) {
         session: sessionItem(row, cat), task: here ? taskItem(here, cat) : null,
         candidate: there ? { ...taskItem(there, cat), recent: recent(db, there.id, cat) } : null, score: row.task_score,
     };
+}
+
+/**
+ * The grouping made again with the person's answers as they now are (tasks.decide, tasks.withdraw), at once, on a
+ * connection of its own: the held one ($db) then sees the change (data_version). {session, task, regrouped} for $session.
+ */
+async function regroup(s, db, memory, session) {
+    let regrouped = true;
+    const { db: writer } = await openStore(dbPath(s.home));
+    try {
+        groupTasks(writer, undefined, { choices: taskChoices(memory) });
+    } catch (e) {
+        // The index is busy (a run writes it): the answers are kept, and that run's grouping applies them.
+        if (!/busy|locked/i.test(String(e?.message ?? e))) throw e;
+        regrouped = false;
+    } finally {
+        writer.close();
+    }
+    const cat = await catalog(s, db);
+    const now = db.query(`select ${SESSION} from sessions where id = ?`).get(session);
+    const where = now?.task ? taskRow(db, now.task) : null;
+
+    return { session: now ? sessionItem(now, cat) : null, task: where ? taskItem(where, cat) : null, regrouped };
 }
 
 /* ── Index runs: processes of their own, watched ── */
@@ -547,23 +570,28 @@ export const INDEX_METHODS = {
                 throw new RpcError(-32004, `Session ${session} is not asked about task ${task}.`, { why: 'not_asked', session: sessionItem(row, await catalog(s, db)) });
             }
             chooseTask(memory, { session, task, same: p.same, way: WAY });
-            // The grouping made again at once, on a connection of its own: the held one then sees the change (data_version).
-            let regrouped = true;
-            const { db: writer } = await openStore(dbPath(s.home));
-            try {
-                groupTasks(writer, undefined, { choices: taskChoices(memory) });
-            } catch (e) {
-                // The index is busy (a run writes it): the answer is kept, and that run's grouping applies it.
-                if (!/busy|locked/i.test(String(e?.message ?? e))) throw e;
-                regrouped = false;
-            } finally {
-                writer.close();
-            }
-            const cat = await catalog(s, db);
-            const now = db.query(`select ${SESSION} from sessions where id = ?`).get(session);
-            const where = now?.task ? taskRow(db, now.task) : null;
 
-            return { session: now ? sessionItem(now, cat) : null, task: where ? taskItem(where, cat) : null, regrouped };
+            return regroup(s, db, memory, session);
+        },
+    },
+
+    'tasks.withdraw': {
+        decision: true,
+        run: async (s, p) => {
+            const session = string(p, 'session', { required: true });
+            const task = string(p, 'task', { required: true });
+            const db = await index(s);
+            const row = db.query(`select ${SESSION} from sessions where id = ?`).get(session);
+            if (!row) throw new RpcError(-32002, `There is no session ${session} in the index.`, { id: session });
+            const memory = await s.memory({ write: true });
+            if (!withdrawChoice(memory, { session, task })) {
+                const other = taskChoices(memory).get(session);
+                throw new RpcError(-32004, other
+                    ? `Session ${session} was answered about task ${other.task}, not ${task}: nothing was taken back.`
+                    : `Session ${session} has no answer about task ${task} to take back.`, { why: 'not_answered', session: sessionItem(row, await catalog(s, db)) });
+            }
+
+            return regroup(s, db, memory, session);
         },
     },
 

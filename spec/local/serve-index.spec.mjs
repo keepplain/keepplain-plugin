@@ -258,6 +258,51 @@ test('a doubtful task is the person\'s: their answer moves the session, outlives
     }
 });
 
+test('the person takes their answer back: all is as before they answered, after a rebuild too; nothing to take back is said so', { timeout: 120_000 }, async () => {
+    const w = world('withdraw');
+    const blog = repository(join(w.root, 'blog'));
+    claudeSession(w.claude, 'w1', { cwd: blog, at: T0, steps: [{ prompt: 'Add the comments form', writes: ['a.php', 'b.php', 'c.php'] }] });
+    claudeSession(w.claude, 'w2', { cwd: blog, at: T0 + H, steps: [{ prompt: 'Comments need a captcha', writes: ['a.php', 'b.php', 'd.php'] }] });
+    const app = start(w);
+    const agent = start(w, { agent: { CLAUDECODE: '1' } });
+    // What the Tasks screen shows of the doubt: the list, both tasks with their doubts and counts, the status's count.
+    const seen = async () => {
+        const tasks = {};
+        for (const t of (await ok(app, 'tasks.list')).tasks) {
+            const got = await ok(app, 'tasks.get', { id: t.id });
+            tasks[t.id] = { doubts: t.doubts, sessions: got.sessions.map((s) => [s.id, s.task_link]), asked: got.doubts.map((d) => [d.session.id, d.candidate?.id]) };
+        }
+        return { doubts: (await ok(app, 'tasks.doubts')).doubts.map((d) => [d.session.id, d.task?.id, d.candidate?.id, d.score]), tasks, status: (await ok(app, 'index.status')).doubts };
+    };
+    try {
+        await indexRun(app);
+        const before = await seen();
+        assert.equal(before.doubts.length, 1, JSON.stringify(before));
+        const [[session, , candidate]] = before.doubts;
+
+        assert.equal((await app.send('tasks.withdraw', { session, task: candidate })).error.data.why, 'not_answered', 'nothing to take back');
+        for (const same of [true, false]) {
+            await ok(app, 'tasks.decide', { session, task: candidate, same });
+            assert.notDeepEqual(await seen(), before, `the answer ${same} changed the grouping`);
+            assert.equal((await agent.send('tasks.withdraw', { session, task: candidate })).error.code, -32001, "an agent's shell cannot take it back");
+            const back = await ok(app, 'tasks.withdraw', { session, task: candidate });
+            assert.equal(back.regrouped, true);
+            assert.deepEqual(await seen(), before, `the answer ${same} taken back`);
+            assert.equal((await app.send('tasks.withdraw', { session, task: candidate })).error.data.why, 'not_answered', 'taken back once');
+        }
+
+        // Taken back, then the index built again: the answer does not come back.
+        await ok(app, 'tasks.decide', { session, task: candidate, same: true });
+        await ok(app, 'tasks.withdraw', { session, task: candidate });
+        const { finished } = await indexRun(app, { rebuild: true });
+        assert.deepEqual([finished.status, finished.rebuild], ['done', true]);
+        assert.deepEqual(await seen(), before);
+    } finally {
+        await agent.close();
+        assert.equal(await app.close(), 0, app.stderr());
+    }
+});
+
 test('on a computer where nothing ran yet: switched on, counted, built from the app while it answers, read again for nothing', { timeout: 120_000 }, async () => {
     // The terminal's switch makes KeepPlain's folder when it is not there yet.
     const fresh = join(temp, 'never', 'kp');

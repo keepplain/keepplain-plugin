@@ -15,7 +15,8 @@
  * session and the task it was asked about. "The same task" puts the session there (task_link 'person') before anything
  * else, when that task still exists; "not the same" keeps it out of that task, whatever the scores say later, and it is
  * not asked about that task again. A task the answer names that no longer exists (its first session now went elsewhere)
- * leaves the session to the scores.
+ * leaves the session to the scores. An answer taken back (withdrawChoice) is gone: the scores decide again, and a doubt
+ * they leave is asked again.
  */
 import { GROUPING_CONFIG, decide, scoreTask } from '../lib/grouping.mjs';
 
@@ -36,6 +37,14 @@ export function taskChoices(memory) {
 export function chooseTask(memory, { session, task, same, way, now = Date.now() }) {
     memory.query('insert into task_choices (session, task, same, way, at) values (?, ?, ?, ?, ?) on conflict (session) do update set task = excluded.task, same = excluded.same, way = excluded.way, at = excluded.at')
         .run(session, task, same ? 1 : 0, way, now);
+}
+
+/**
+ * Takes back the person's answer for $session about $task: the row goes, so the grouping (and every rebuild after) is
+ * made as if they had never answered. Whether there was such an answer.
+ */
+export function withdrawChoice(memory, { session, task }) {
+    return memory.query('delete from task_choices where session = ? and task = ?').run(session, task).changes > 0;
 }
 
 /** Groups every session of the index into tasks; $choices, the person's answers (taskChoices). {tasks, sessions, attached, asked}. */
