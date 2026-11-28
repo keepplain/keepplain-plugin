@@ -1,6 +1,6 @@
 // Generated from the site's resources/js/lib/transcriptTurns.ts by `npm run plugin:sync`. Do not edit here: change the site's
 // file and sync again. test/generated.test.mjs checks this hash of everything below, so an edit here fails the tests.
-// sha256:e08244df64c0cfe994c3bc5470eb68ede8ae866e3bade5407fd554513614ef97
+// sha256:5cab90b074399a3f710853062682378823419ab401836dc60769ca21459f434b
 
 /**
  * The turns of a session, read in the browser for /transcript (docs/transcript-tool-brief.md): the page shows a session
@@ -12,11 +12,57 @@
  * and a page for reading does not is left on the server: idle gaps cut out of the clock, estimated times, the effort
  * the model ran at, a fork's inherited history.
  *
+ * Who wrote a turn with the role user (the contract with the plugin and the desktop app, which take this file and
+ * transcriptHtml.ts as they are). A message in the person's role is the person's unless it is one of these, and then
+ * the turn has origin (TurnOrigin) and its text is that message alone, without its tag, the line Claude Code puts
+ * before it and the note it puts after it:
+ *  - <cross-session-message> another session sent: origin {kind: 'session', name (from-name or name), id (from), session
+ *    (from-session)}; also the first message of a session another one started ("Background (from the session that
+ *    started this one):", origin {kind: 'session'} with no name or id, that label gone from the text);
+ *  - <agent-message>, a subagent's report: {kind: 'subagent', id}, without the hand-back frame and the indent;
+ *  - <side-sessions-event>, <ci-monitor-event> of the app: {kind: 'app', name: the tag};
+ *  - <scheduled-task>: {kind: 'scheduled', name: the task's}.
+ * One line may carry several messages: a turn for each. Such a turn is never glued to another (mergeAdjacent). A line
+ * marked isMeta is dropped as before unless it holds another session's message or a subagent's report. A line Claude
+ * Code says the person typed (turnOrigin "human", promptSource "typed"; slimSession.ts keeps both) is the person's,
+ * whatever it opens with. Absent origin: the person wrote it, as in every session before this rule.
+ * What the person pasted (<pasted_content id>…</pasted_content id>) stays in their text, on lines of its own, without
+ * the tags; pasted lists those lines. Only the person's prompts are prompts: isPrompt and transcriptStats in
+ * transcriptHtml.ts leave out every turn with an origin; isMessage is another session's message. Words of the person,
+ * for whatever reads them as such (a memory of their corrections), are the text of user turns without origin, less the
+ * pasted lines. App\Services\Import\TurnParser reads the same (tests/Fixtures/slim/claude-code-origins.*).
+ *
  * No imports: tests/js runs this file as it is.
  */
 /** TurnParser::WRAPPERS: blocks the agents write into the person's messages. Not what the person typed. */
 const WRAPPERS = 'system-reminder|local-command-stdout|local-command-stderr|local-command-caveat|task-notification|bash-stdout|bash-stderr|user_instructions|environment_context|command-message|recommended_plugins|guardian_tool_descriptions|in-app-browser-context|external_codex_apps_open_page|image|skill|turn_aborted';
 const INTERRUPTED = '[Request interrupted by user]';
+/**
+ * TurnParser::ORIGIN_TAG: a block that is a message from someone else, when a message of the person's role opens with
+ * it (once the WRAPPERS are out). The kinds of TurnOrigin, by tag.
+ */
+const ORIGIN_TAG = /^<(cross-session-message|agent-message|side-sessions-event|ci-monitor-event|scheduled-task)(\s[^<>]{0,2000})?>/;
+const ORIGIN_KIND = {
+    'cross-session-message': 'session',
+    'agent-message': 'subagent',
+    'side-sessions-event': 'app',
+    'ci-monitor-event': 'app',
+    'scheduled-task': 'scheduled',
+};
+/** The line Claude Code puts before such a block, and the notes it puts after the last one: not the message. */
+const ORIGIN_LEAD = /^Another Claude session sent a message:[ \t\r\n]*/;
+const ORIGIN_NOTES = ['This came from another Claude session', 'That "other Claude session"'];
+/** What a subagent's report opens with before the report itself, whose every line the app indents by two spaces. */
+const HAND_BACK = '[Subagent hand-back]';
+/** TurnParser::PASTE: text the person pasted into their message (the Claude app marks it so). */
+const PASTE = /<pasted_content id="([\w-]{1,64})">/g;
+/** Where a paste stands while the rest of the message is read: characters of the private use area, with its number. */
+const HELD = /\uE000(\d+)\uE001/g;
+/**
+ * The first message of a session another one started (Claude's side sessions): no block, only its opening line says
+ * whose it is, and that label is not the message.
+ */
+const BRIEF = /^(?:Background|Task) \(from the session that started this one\):/;
 /** TurnParser::SESSION_COMMANDS: Claude Code's own commands run the session, not the agent. */
 const SESSION_COMMANDS = new Set([
     'add-dir', 'agents', 'bashes', 'clear', 'compact', 'config', 'context', 'copy', 'cost', 'doctor', 'effort', 'exit', 'export',
@@ -122,9 +168,13 @@ function decode(text) {
     return objects.length >= Math.max(2, Math.floor(lines.length * 0.8)) ? objects : null;
 }
 function turnsFrom(object) {
-    // Written by Claude Code in the person's name: skill bodies, "Caveat: …" notes.
+    // Written by Claude Code in the person's name: skill bodies, "Caveat: …" notes. Of these only a message from another
+    // session and a subagent's report stay, as theirs.
     if (object.isMeta === true)
-        return [];
+        return lineTurns(object).filter((t) => t.origin?.kind === 'session' || t.origin?.kind === 'subagent');
+    return lineTurns(object);
+}
+function lineTurns(object) {
     // Added by the plugin from its git snapshots, not written by the agent.
     if (object.type === 'git-changes')
         return gitTurns(object);
@@ -180,10 +230,8 @@ function turnsFrom(object) {
         const name = toolName(fn.name);
         calls.push({ role: 'tool', text: `${name} ${stringify(fn.arguments ?? '')}`, at, flags: [], call: name });
     }
-    if (typeof content === 'string') {
-        const [said, flags] = spoken(who, content);
-        return [{ role: who, text: said, at, flags }, ...calls];
-    }
+    if (typeof content === 'string')
+        return [...spoken(who, content, object).map((said) => ({ role: who, text: said.text, at, ...said })), ...calls];
     if (!Array.isArray(content))
         return calls;
     // Content blocks: text goes to the speaker, tool use and results become tool turns.
@@ -223,27 +271,125 @@ function turnsFrom(object) {
         }
     }
     // Claude Code sends tool results as "user" messages; those are tool turns, not the person typing.
-    if (text.trim() !== '') {
-        const [said, flags] = spoken(who, text);
-        turns.unshift({ role: who, text: said, at, flags });
-    }
+    if (text.trim() !== '')
+        turns.unshift(...spoken(who, text, object).map((said) => ({ role: who, text: said.text, at, ...said })));
     return [...turns, ...calls];
 }
-/** What a speaker said, and its flags: for the person, without the blocks the agents add to their messages. */
-function spoken(who, input) {
+/**
+ * What a speaker said, and its flags: for the person, without the blocks the agents add to their messages. A message
+ * in the person's role may carry other speakers' messages instead (origins): a turn for each of them.
+ */
+function spoken(who, input, line) {
     if (who !== 'user')
-        return [input, []];
-    let text = input.replace(new RegExp(`<(${WRAPPERS})(?:\\s[^>]*)?>[\\s\\S]*?</\\1>`, 'g'), '');
+        return [{ text: input, flags: [] }];
+    // What the person pasted is not read for blocks: it waits aside until the rest is read.
+    const pastes = [];
+    let text = replaceBlocks(holdPastes(input, pastes), new RegExp(`<(${WRAPPERS})(?:\\s[^>]{0,2000})?>`, 'g'), () => '');
+    // A line Claude Code says the person typed is theirs, whatever it opens with: they may have written such a block.
+    const others = line.turnOrigin === 'human' || line.promptSource === 'typed' ? null : origins(text);
+    if (others)
+        return others.map(({ origin, body }) => ({ text: body.replace(HELD, (_, n) => pastes[Number(n)]?.raw ?? ''), flags: [], origin }));
     // A slash command reads as it was typed: "/review the order scope".
     const name = /<command-name>([\s\S]*?)<\/command-name>/.exec(text);
     if (name) {
         if (SESSION_COMMANDS.has(name[1].trim().replace(/^\/+/, '')))
-            return ['', []];
+            return [{ text: '', flags: [] }];
         const args = /<command-args>([\s\S]*?)<\/command-args>/.exec(text);
         text = `${name[1]} ${args?.[1] ?? ''}`;
     }
-    text = text.replace(/<bash-input>([\s\S]*?)<\/bash-input>/g, '! $1').trim();
-    return [text, /^\[Request interrupted by user[^\]]*\]$/.test(text) ? ['interrupted'] : []];
+    text = replaceBlocks(text, /<(bash-input)>/g, (body) => `! ${body}`).trim();
+    const pasted = [];
+    if (pastes.length)
+        text = putPastesBack(text, pastes, pasted);
+    return [{ text, flags: /^\[Request interrupted by user[^\]]*\]$/.test(text) ? ['interrupted'] : [], ...(pasted.length ? { pasted } : {}) }];
+}
+/**
+ * TurnParser::holdPastes: each <pasted_content id="…">…</pasted_content id="…"> (the closing tag names the same id) as
+ * a mark of where it stood, its inside kept in pastes without the blank lines around it. Read like replaceBlocks: an
+ * opening tag whose closing one is not ahead stays as text, and that closing tag is not looked for again.
+ */
+function holdPastes(input, pastes) {
+    if (!input.includes('<pasted_content id="'))
+        return input;
+    const missing = new Set();
+    let out = '';
+    let from = 0;
+    PASTE.lastIndex = 0;
+    for (let m = PASTE.exec(input); m; m = PASTE.exec(input)) {
+        const close = `</pasted_content id="${m[1]}">`;
+        const end = missing.has(close) ? -1 : input.indexOf(close, PASTE.lastIndex);
+        if (end === -1) {
+            missing.add(close);
+            continue;
+        }
+        const body = input.slice(PASTE.lastIndex, end).replace(/^(?:[ \t]*\r?\n)+/, '').replace(/[ \t\r\n]+$/, '');
+        out += `${input.slice(from, m.index)}\uE000${pastes.push({ body, raw: input.slice(m.index, end + close.length) }) - 1}\uE001`;
+        from = PASTE.lastIndex = end + close.length;
+    }
+    return out + input.slice(from);
+}
+/** TurnParser::putPastesBack: the pastes where they stood, each on lines of its own, and those lines in pasted. */
+function putPastesBack(text, pastes, pasted) {
+    let out = '';
+    let from = 0;
+    for (const m of text.matchAll(HELD)) {
+        out += text.slice(from, m.index);
+        from = m.index + m[0].length;
+        const body = pastes[Number(m[1])]?.body ?? '';
+        if (body === '')
+            continue;
+        if (out !== '' && !out.endsWith('\n'))
+            out += '\n';
+        const start = out.split('\n').length - 1;
+        out += body;
+        pasted.push([start, start + body.split('\n').length]);
+        if (from < text.length && text[from] !== '\n')
+            out += '\n';
+    }
+    return out + text.slice(from);
+}
+/**
+ * TurnParser::origins: the messages of other speakers a message in the person's role is, when it is nothing else (once
+ * the WRAPPERS are out): Claude Code's line before them and its notes after the last one aside. Null when it is not.
+ */
+function origins(text) {
+    let rest = text.replace(/^[ \t\r\n]+/, '').replace(ORIGIN_LEAD, '');
+    const brief = BRIEF.exec(rest);
+    if (brief)
+        return [{ origin: { kind: 'session' }, body: rest.slice(brief[0].length).replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '') }];
+    const found = [];
+    for (let m = ORIGIN_TAG.exec(rest); m; m = ORIGIN_TAG.exec(rest)) {
+        const close = `</${m[1]}>`;
+        const end = rest.indexOf(close, m[0].length);
+        if (end === -1)
+            return null;
+        found.push({ origin: originOf(m[1], m[2] ?? ''), body: originBody(m[1], rest.slice(m[0].length, end)) });
+        rest = rest.slice(end + close.length).replace(/^[ \t\r\n]+/, '');
+    }
+    return found.length && (rest === '' || ORIGIN_NOTES.some((note) => rest.startsWith(note))) ? found : null;
+}
+function originOf(tag, attributes) {
+    const attrs = new Map();
+    for (const [, key, value] of attributes.matchAll(/([\w-]+)="([^"]*)"/g))
+        if (!attrs.has(key) && value !== '')
+            attrs.set(key, value);
+    const kind = ORIGIN_KIND[tag];
+    // A session's title: from-name, or name in the tag's other form.
+    const name = kind === 'session' ? (attrs.get('from-name') ?? attrs.get('name')) : kind === 'scheduled' ? attrs.get('name') : kind === 'app' ? tag : undefined;
+    const id = kind === 'session' || kind === 'subagent' ? attrs.get('from') : undefined;
+    const session = kind === 'session' ? attrs.get('from-session') : undefined;
+    return { kind, ...(name !== undefined ? { name } : {}), ...(id !== undefined ? { id } : {}), ...(session !== undefined ? { session } : {}) };
+}
+/** A subagent's report without the frame the app puts around it: its opening line, and the two spaces before each line. */
+function originBody(tag, inside) {
+    let body = inside.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '');
+    if (tag !== 'agent-message' || !body.startsWith(HAND_BACK))
+        return body;
+    body = body.includes('\n') ? body.slice(body.indexOf('\n') + 1) : '';
+    const lines = body.split('\n');
+    if (lines.every((l) => l.startsWith('  ') || /^[ \t\r]*$/.test(l)))
+        body = lines.map((l) => (l.startsWith('  ') ? l.slice(2) : '')).join('\n');
+    return body.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '');
 }
 function role(raw) {
     switch ((raw ?? '').toLowerCase()) {
@@ -283,7 +429,32 @@ function time(value) {
     const numeric = typeof value === 'number' ? value : typeof value === 'string' && /^\d+(\.\d+)?$/.test(value) ? Number(value) : null;
     // Seconds or milliseconds since the epoch (Hermes keeps seconds).
     const at = numeric !== null ? (numeric > 1e12 ? numeric : numeric * 1000) : typeof value === 'string' ? Date.parse(value) : NaN;
-    return Number.isFinite(at) ? at : null;
+    // Within what a Date can hold: a time past it cannot be written out.
+    return Number.isFinite(at) && Math.abs(at) <= 8.64e15 ? at : null;
+}
+/**
+ * Every block an opening tag starts and its closing tag ends, replaced. Not one regular expression: with thousands of
+ * tags left open, a lazy match looks to the end of the text for each of them. Here a name with no closing tag ahead
+ * is looked for once.
+ */
+function replaceBlocks(input, open, replace) {
+    const unclosed = new Set();
+    let out = '';
+    let from = 0;
+    open.lastIndex = 0;
+    for (let m = open.exec(input); m; m = open.exec(input)) {
+        if (unclosed.has(m[1]))
+            continue;
+        const close = `</${m[1]}>`;
+        const end = input.indexOf(close, open.lastIndex);
+        if (end === -1) {
+            unclosed.add(m[1]);
+            continue;
+        }
+        out += input.slice(from, m.index) + replace(input.slice(open.lastIndex, end));
+        from = open.lastIndex = end + close.length;
+    }
+    return out + input.slice(from);
 }
 function stringify(value) {
     if (typeof value === 'string')
@@ -393,12 +564,19 @@ function preferGitChanges(turns) {
     }
     return kept;
 }
-/** TurnParser::mergeAdjacent. Streaming exports split one reply into many objects; glue consecutive turns of one speaker. */
+/**
+ * TurnParser::mergeAdjacent. Streaming exports split one reply into many objects; glue consecutive turns of one speaker.
+ * A message from someone else is a turn of its own: nothing is glued to it, nor it to anything.
+ */
 function mergeAdjacent(turns) {
     const merged = [];
     for (const turn of turns) {
         const last = merged[merged.length - 1];
-        if (last && last.role === turn.role && turn.role !== 'tool' && !!last.rewound === !!turn.rewound && (turn.at === null || last.at === null || turn.at - last.at < 5000)) {
+        if (last && last.role === turn.role && turn.role !== 'tool' && !!last.rewound === !!turn.rewound && !last.origin && !turn.origin && (turn.at === null || last.at === null || turn.at - last.at < 5000)) {
+            // The pasted lines of the turn glued on, counted from where its text starts.
+            const shift = last.text.split('\n').length;
+            if (turn.pasted)
+                last.pasted = [...(last.pasted ?? []), ...turn.pasted.map(([from, to]) => [from + shift, to + shift])];
             last.text += `\n${turn.text}`;
             for (const flag of turn.flags)
                 if (!last.flags.includes(flag))

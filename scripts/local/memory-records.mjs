@@ -15,6 +15,7 @@ import { filterApplicable } from './memory-lifecycle.mjs';
 import { areaWhere, currentGeneration, marks, startGeneration } from './memory-store.mjs';
 import { MAX_PER_PROMPT, matchAgentTriggers, matchRules } from '../lib/rule-match.mjs';
 import { readable } from './safety.mjs';
+import { personWords } from './viewer.mjs';
 import { indexText } from './words.mjs';
 
 export const KINDS = ['fact', 'decision', 'procedure', 'preference'];
@@ -357,24 +358,35 @@ const norm = (text) => String(text ?? '').toLowerCase().replace(/\s+/gu, ' ').tr
 
 /**
  * The indexer checks a record's source quotes against the session it came from (plan, section 3, "Цитата источника"):
- * a quote stored "as the agent said it" becomes "verified" when it is found in the session's text, "not_found" when it
- * is not, and is bound to the turn it is in. $turns are the session's turns as the index holds them (readable text).
+ * a quote stored "as the agent said it" becomes "verified" when it is found in the person's words in the session,
+ * "others_said" when it is found only in the rest of its text (another session's message, a subagent's report, a paste,
+ * the agent), "not_found" when it is not, and is bound to the turn it is in. $turns are the session's turns as the
+ * index holds them (readable text), read at $indexedAt (the index's sessions.indexed_at).
+ * A turn is a position in the turns of one reading of the session: a rebuild for a new schema, or the file read again,
+ * can shift it (the version an edit went back on, kept at the start; turns another session wrote, told apart). So every
+ * reading binds the session's checked quotes again, to the turn their quote is in now, and notes which reading that is
+ * (turn_indexed_at); a quote no longer found in it has no turn. Their state is left as it was checked.
  * The quote's survival does not depend on the index: it is kept in memory.db, a file of its own, and a session the
  * retention sweep removes from the index leaves the quote here untouched.
  */
-export function verifyCitations(db, sessionId, turns, { readable: read = (t) => t } = {}) {
-    const pending = db.query("select id, quote from memory_evidence where session = ? and kind = 'source' and quote_state = 'agent_said' and quote is not null").all(sessionId);
-    if (!pending.length) return 0;
-    const texts = turns.map((t, i) => ({ i, role: t.role, text: norm(read(t.text ?? '')) }));
-    const userText = texts.filter((t) => t.role === 'user');
+export function verifyCitations(db, sessionId, turns, { readable: read = (t) => t, indexedAt = null } = {}) {
+    const quotes = db.query("select id, quote, quote_state from memory_evidence where session = ? and kind = 'source' and quote_state != 'not_found' and quote is not null").all(sessionId);
+    if (!quotes.length) return 0;
+    // The person's words (viewer.mjs, personWords): their own turns, less the lines they pasted; not a version an edit
+    // went back on (rewound), the words that count being the ones the session kept. The rest of the session's text: a
+    // quote found only there (a message another session sent, a subagent's report, the agent's reply, a paste) is
+    // others_said, not the person's.
+    const texts = turns.map((t, i) => ({ i, rewound: t.rewound, text: norm(read(t.text ?? '')), own: personWords(t) })).filter((t) => !t.rewound);
+    const theirs = texts.filter((t) => t.own !== null).map((t) => ({ i: t.i, text: norm(read(t.own)) }));
     let done = 0;
     db.transaction(() => {
-        for (const e of pending) {
+        for (const e of quotes) {
             const q = norm(e.quote);
             if (!q) continue;
-            const where = (userText.find((t) => t.text.includes(q)) ?? texts.find((t) => t.text.includes(q)));
-            if (where) db.query("update memory_evidence set quote_state = 'verified', turn = ? where id = ?").run(where.i, e.id);
-            else db.query("update memory_evidence set quote_state = 'not_found' where id = ?").run(e.id);
+            const said = theirs.find((t) => t.text.includes(q));
+            const elsewhere = said ? null : texts.find((t) => t.text.includes(q));
+            const state = e.quote_state !== 'agent_said' ? e.quote_state : said ? 'verified' : elsewhere ? 'others_said' : 'not_found';
+            db.query('update memory_evidence set quote_state = ?, turn = ?, turn_indexed_at = ? where id = ?').run(state, (said ?? elsewhere)?.i ?? null, indexedAt, e.id);
             done++;
         }
     }).immediate();

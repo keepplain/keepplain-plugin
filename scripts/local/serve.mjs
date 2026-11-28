@@ -36,8 +36,9 @@
  * ── What a record looks like (Record) ────────────────────────────────────────────────────────────────────────────────
  *   {id, status: candidate|active|superseded|archived, kind: fact|decision|procedure|preference,
  *    scope: project|stack|everywhere, project: Project|null (for scope project), stack: slug|null,
- *    text, reason|null, quote|null (the person's words it came from), quote_state: agent_said|verified|not_found|
- *    person_said|null, version (the text's version: what a decision names), source: agent|person|site, agent|null (the
+ *    text, reason|null, quote|null (the person's words it came from), quote_state: agent_said|verified|others_said|
+ *    not_found|person_said|null (verified: found in the person's words in its session; others_said: found there only
+ *    in what someone else wrote, another session's message, a paste, the agent), version (the text's version: what a decision names), source: agent|person|site, agent|null (the
  *    client that proposed it, as it named itself: claude_plugin, codex_plugin, ...), agent_name|null (that agent's name to
  *    show), session_id|null (the session it was proposed in), site_id|null,
  *    triggers: {keywords, paths}|null, replaces: id|null, superseded_by: id|null, check: {reason}|null (the "check"
@@ -71,7 +72,9 @@
  *   records, its stacks' (when its folder is on this computer) and everywhere's; area "own" keeps only its own. Waiting
  *   first, then in force, then the rest; the newest first within each. -32602 for an unknown project.
  * memory.get {id} → Record's details as `keepplain memory show --json` gives them (status first, text, reason, scope,
- *   triggers, anchors, evidence with the quotes and their state, history: [{at, event, version, by, way, session_id,
+ *   triggers, anchors, evidence with the quotes and their state (evidence[].turn: the cursor of the turn the quote is in,
+ *   as sessions.turns gives that session now, null when it is in none; bound again whenever the index reads the
+ *   session anew), history: [{at, event, version, by, way, session_id,
  *   text, note?, agent, agent_name}]) with project: Project|null. history[].way is how each step was taken: app, cli,
  *   chat, mcp (an agent), rules-fetch (the site), disk, queue, turn. history[].agent: on a step an agent took (by
  *   "agent": proposed, revised, rejected, archive_proposed), the agent id: as the agent named itself, else the one that
@@ -133,14 +136,18 @@
  *   no older keys: a repository that got an origin is two projects here). name: the memory's name for it (its
  *   repository's folder) or the folder most of its sessions ran in; root: that folder (a worktree under .claude/worktrees
  *   is its repository's); here: whether root is on this computer. Pass key wherever a method takes project.
- * SessionItem: {id, agent, agent_name, title|null, title_from: agent|prompt|null, project: IndexProject|null, cwd|null,
- *   started_at, ended_at, at, turns, task: {id, title}|null, task_link, doubt: {task, title, score}|null}.
+ * SessionItem: {id, agent, agent_name, title|null, title_from: agent|prompt|message|scheduled|null, project:
+ *   IndexProject|null, cwd|null, started_at, ended_at, at, turns, prompts, messages, task: {id, title}|null, task_link,
+ *   doubt: {task, title, score}|null}.
  *   agent: claude-code, codex, cursor, pi, antigravity or a reader's id; agent_name to show. title: the agent's own name
- *   for the session (title_from agent), else the first line of its first prompt (prompt). at: its last activity, what
- *   lists are ordered by. turns: how many turns it has (prompts, replies, tool calls, results, changed files). task_link,
- *   how it came into its task: new (it began it), score (it shared enough with it), continues / fork (it continues or
- *   forks a session of it), agent (an agent attached it, attach_session_to_task), person (the person said so,
- *   tasks.decide). doubt: the grouping was unsure it belongs to that other task (tasks.doubts); null otherwise.
+ *   for the session (title_from agent), else the viewer's title: the first line of its first prompt (prompt; a stop
+ *   before it is none), in a session another one ran the first message it was sent (message), else a scheduled task's
+ *   "Scheduled run · <name>" (scheduled). at: its last activity, what lists are ordered by. turns: how many turns it has
+ *   (prompts, replies, tool calls, results, changed files); prompts: how many of them are the person's prompts, and
+ *   messages how many other sessions sent (the stats of sessions.get). task_link, how it came into its task: new (it began it), score (it shared enough with it),
+ *   continues / fork (it continues or forks a session of it), agent (an agent attached it, attach_session_to_task),
+ *   person (the person said so, tasks.decide). doubt: the grouping was unsure it belongs to that other task
+ *   (tasks.doubts); null otherwise.
  * TaskItem: {id, title, project: IndexProject|null, created_at, updated_at, sessions, agents: [agent], doubts}. A task's
  *   id is its first session's ("t-" and its id), so it stays the same from one indexing to the next; title is its first
  *   session's title (or a task number its prompts name). updated_at: when its last session began. sessions: how many;
@@ -153,9 +160,24 @@
  *   viewer draws (transcriptHtml.ts): {role: user|assistant|tool, text, at: ms|null, flags: [tool_error, interrupted],
  *   call?: the tool's name (text is the name, a space and its input), reply?: true (the result of the call before it),
  *   change?: {path, root?, from?, op: add|update|delete|move, additions, deletions, withheld?, truncated?, outside?,
- *   source?, by?} (a file changed: text is the diff, or a note when there is none to show), commit?: {sha, subject, by}},
- *   and two fields of ours: cursor (its place in the session, from 0: what search and excerpts point at) and, on the
- *   person's prompts, prompt (it is the n-th: the viewer's "n of N"). Turns an edit rewound are not kept (no rewound).
+ *   source?, by?} (a file changed: text is the diff, or a note when there is none to show), commit?: {sha, subject, by},
+ *   origin?: {kind: session|subagent|app|scheduled, name?, id?, session?}, pasted?: [[from, to]]}, and three fields of
+ *   ours: cursor (its place in the session, from 0: what search and excerpts point at), on the person's prompts prompt
+ *   (it is the n-th: the viewer's anchor kt-p-<n> and its "n of N"), and on the messages other sessions sent message
+ *   (the m-th of them: the anchor kt-m-<m>). origin, on a user turn the person did not write: another session's message
+ *   (session; name its title, id its address, session its id when the address is a pipe; a session another one started
+ *   has its first message so, with neither), a subagent's report (subagent), the app's event (app; name
+ *   side-sessions-event or ci-monitor-event), a scheduled task's run (scheduled; name the task's); its text is that
+ *   message alone. pasted: the lines of the person's text, [from, to) of text split at "\n", that they pasted rather
+ *   than wrote. Both as the site's TranscriptTurn has them, to be drawn with its viewer as they are. A prompt is what
+ *   the viewer counts as one (its isPrompt; viewer.mjs): a turn of the person's (no origin) that is not a stop
+ *   (interrupted, drawn "Stopped by the user") nor a version an edit went back on (rewound, drawn "earlier version,
+ *   edited away"); those stay among the turns, without a number. A message (isMessage) is a turn with origin session
+ *   that is not rewound. rewound: true (the turn of the site's TranscriptTurn) is on the turns an
+ *   edit of a sent message in the Claude app went back on. Such an edit starts a session of its own (it continues the
+ *   earlier one); its turns begin with the earlier session's lines the edit left behind, rewound, then the edited
+ *   message, as the site shows the conversation the plugin sends. They are not searched (no excerpt points at them),
+ *   nor counted (stats, prompts, the session's times and files): they are the earlier session's, found there too.
  * Run: {status, pid|null, scope: all|sessions, rebuild, started_at, finished_at|null, total, done, indexed, failed,
  *   error|null}: an index run, the last one or the one going on. status: starting (this server started it and it has not
  *   begun: it waits up to a minute for another run, a hook's, to end), listing (it lists the agents' folders, seconds),
@@ -184,12 +206,14 @@
  *   commit, the words (if any) among them.
  *   Paging: next_cursor, passed back as cursor, gives the next tasks. ms: the time the search took in this process.
  *   SearchTask: {id, title, project: IndexProject|null, updated_at, agent, agent_name, matched_sessions: [{session_id,
- *   title, agent, agent_name, at, in: title|text|change, excerpt?: {cursor, text_offset, role, text}, change?: {path,
+ *   title, agent, agent_name, at, in: title|text|change, excerpt?: {cursor, text_offset, role, from?: {kind, name?},
+ *   pasted?, text} (from and pasted: the Turn's origin and pasted, on a user turn), change?: {path,
  *   commit, op, cursor, request: {cursor, text}|null, found_by: commit|agent_session|path, own}, rejected?: {by, note?},
  *   superseded?: {reason}, note?}]} (up to three sessions, best first). excerpt is where in the session the words are:
  *   cursor the turn (open the session there: sessions.turns {cursor}), text_offset where in that turn's text, text about
  *   320 characters around them ("…" where cut). change: the turn (cursor) that changed the file or made the commit, the
- *   person's last request before it, own (the session made it, not only saw it). rejected / superseded / note: that
+ *   last request before it (the person's prompt, another session's message or a scheduled run; not a subagent's
+ *   report nor the app's event), own (the session made it, not only saw it). rejected / superseded / note: that
  *   part of the work was later found wrong (the agent marked its turn, its commit was reverted, the file was deleted or
  *   its lines rewritten); such a session comes lower, never hidden: show it marked.
  *
@@ -199,12 +223,17 @@
  *   100), offset?: 0..} → {sessions: [SessionItem], total}. Newest first (by at); since and until (an ISO time or
  *   milliseconds) bound at, until excluded. Without filters, every session of the index: there is no limit of days. A
  *   session indexed while the person scrolls comes first and moves the rest down by one; total says how many there are.
- * sessions.get {id} → {session: SessionItem & {continues: id|null, fork_of: id|null}, stats: {prompts, replies, calls,
- *   files, started_at, ended_at}, redacted: {values, home_paths}, prompts: [{cursor, n, text}], total}. What the viewer
- *   shows above the turns, of the whole session: stats as the site's transcriptStats counts them; redacted, how many
- *   values the privacy check replaced and home folders it shortened when the session was indexed (the viewer's line
- *   "N values replaced with [REDACTED]"); prompts, each prompt's first line (up to 90 characters) and its turn, the list
- *   to jump by; total, how many turns there are. The turns come apart: sessions.turns. -32002 for an unknown id.
+ * sessions.get {id} → {session: SessionItem & {continues: id|null, fork_of: id|null}, stats: {prompts, messages,
+ *   replies, calls, files, started_at, ended_at}, redacted: {values, home_paths}, prompts: [{kind: "prompt", cursor, n,
+ *   text} | {kind: "message", cursor, m, from: name|null, text}], total}. What the viewer shows above the turns, of the
+ *   whole session: stats as the site's transcriptStats counts them (prompts the person's, messages those other sessions
+ *   sent); redacted, how many values the privacy check replaced and home folders it shortened when the session was
+ *   indexed (the viewer's line "N values replaced with [REDACTED]"); prompts, the list to jump by, as the site's
+ *   renderTranscriptToc has it: in the session's order, each prompt of the person's with its first line (up to 90
+ *   characters), its turn and its number (n: the prompt of the Turn at cursor, its anchor kt-p-<n>), and where they came
+ *   the messages other sessions sent, not numbered among the prompts: m, the message of the Turn at cursor (its anchor
+ *   kt-m-<m>), from, the sending session's name (drawn "Session · <from>", or "Session" without one). stats.prompts is
+ *   how many prompts, stats.messages how many messages; total, how many turns there are. The turns come apart: sessions.turns. -32002 for an unknown id.
  * sessions.turns {id, cursor?: n, before?: n, limit?: 1..500 (default 100)} → {session_id, from, to, total, turns:
  *   [Turn], next_cursor: n|null, before: n|null}. A part of a session's turns, never all of a long one at once (a
  *   session can have tens of thousands): turns from..to-1. With cursor (default 0), from it on; with before, the ones

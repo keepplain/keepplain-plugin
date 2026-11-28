@@ -1,11 +1,14 @@
 /**
- * What a session changed, at its turn, with the person's last request before it: the files its agent edited and the
- * commits it made. The part of the site's WorkMemory::rebuild (and its changeOf, gitCommitOf, subjectOf, requestOf)
- * that reads a session's turns alone; blame and "why did this change" search by it (docs/local-app-plan.md, L2).
+ * What a session changed, at its turn, with the last request before it (the person's, or the message of another session
+ * that ran this one): the files its agent edited and the commits it made. The part of the site's WorkMemory::rebuild
+ * (and its changeOf, gitCommitOf, subjectOf, requestOf) that reads a session's turns alone; blame and "why did this
+ * change" search by it (docs/local-app-plan.md, L2).
  *
  * Left for later, as the site has them from what the plugin sends beside the session: the commits of its git summary
  * that no turn shows (a commit made by hand after the session), and the folder's prefix in its repository.
  */
+
+import { isRequest } from './viewer.mjs';
 
 /** SessionSlimmer::SHELL_TOOLS: the tools that run a shell command. */
 const SHELL_TOOLS = new Set(['bash', 'shell', 'sh', 'zsh', 'powershell', 'pwsh', 'cmd', 'exec', 'exec_command', 'local_shell', 'shell_command', 'container.exec', 'run_terminal_cmd', 'run_shell_command', 'terminal', 'execute_command', 'run_command']);
@@ -41,12 +44,15 @@ export function changesOf(turns) {
         calls = [];
     };
     turns.forEach((turn, cursor) => {
+        // A version an edit went back on: what it changed is the earlier session's, found there.
+        if (turn.rewound) return;
         const at = typeof turn.at === 'number' ? Math.floor(turn.at / 1000) : null;
         if (turn.role === 'user') {
             committing = false;
             printed = [];
             settle();
-            const asked = requestOf(String(turn.text ?? ''));
+            // A subagent's report or the app's event asks nothing (viewer.mjs, isRequest): the request stays the last one.
+            const asked = isRequest(turn) ? requestOf(String(turn.text ?? '')) : null;
             if (asked !== null) request = [cursor, asked.slice(0, REQUEST_CHARS)];
         }
         const command = gitCommitOf(turn);

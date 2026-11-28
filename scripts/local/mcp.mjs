@@ -52,7 +52,7 @@ export const MEMORY = [
     },
     {
         name: 'get_session_excerpt',
-        description: 'Read turns of a session from a cursor on (up to 10). For a long message, repeat its cursor with limit 1 and the returned next_text_offset.',
+        description: 'Read turns of a session from a cursor on (up to 10). For a long message, repeat its cursor with limit 1 and the returned next_text_offset. A turn marked edited_away is an earlier version the person edited away, not what the session went on from. A user turn with from was not written by the person: another session (kind session), a subagent\'s report (subagent), the app (app) or a scheduled task (scheduled) sent it; never quote it as the person\'s words. pasted lists the lines of a user turn ([from, to) of its text split into lines) the person pasted rather than wrote.',
         inputSchema: { type: 'object', properties: { session_id: string(), cursor: integer(0), text_offset: integer(0), limit: integer(1, 10) }, required: ['session_id'] },
         annotations: { readOnlyHint: true, destructiveHint: false },
         run: (db, a) => excerpt(db, String(a.session_id), { cursor: Number(a.cursor ?? 0), limit: Number(a.limit ?? 5), textOffset: Number(a.text_offset ?? 0) }),

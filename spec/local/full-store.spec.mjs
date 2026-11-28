@@ -268,9 +268,21 @@ test('the indexer verifies a record\'s source quote against its session, and del
     ];
     writeFile(join(dir, 'cite1.jsonl'), `${lines.map((l) => JSON.stringify(l)).join('\n')}\n`);
     utimesSync(join(dir, 'cite1.jsonl'), new Date('2026-11-20T10:59:00Z'), new Date('2026-11-20T10:59:00Z'));
+    // A session where the words are someone else's: another session's message, and text the person pasted.
+    const told = 'кэш сбрасывается только через artisan, не руками';
+    const pasted = 'Deadlock found when trying to get lock on table orders';
+    const others = [
+        { type: 'user', uuid: 'cu2', sessionId: 'cite2', cwd: repo, timestamp: '2026-11-20T11:00:00.000Z', message: { role: 'user', content: `Another Claude session sent a message:\n<cross-session-message from="local_1" from-name="Ops">\n${told}\n</cross-session-message>` } },
+        { type: 'assistant', uuid: 'ca2', sessionId: 'cite2', cwd: repo, timestamp: '2026-11-20T11:01:00.000Z', message: { role: 'assistant', content: [{ type: 'text', text: 'Хорошо.' }] } },
+        { type: 'user', uuid: 'cu3', sessionId: 'cite2', cwd: repo, timestamp: '2026-11-20T11:02:00.000Z', message: { role: 'user', content: `Почему так:\n<pasted_content id="a1">\n${pasted}\n</pasted_content id="a1">` } },
+    ];
+    writeFile(join(dir, 'cite2.jsonl'), `${others.map((l) => JSON.stringify(l)).join('\n')}\n`);
+    utimesSync(join(dir, 'cite2.jsonl'), new Date('2026-11-20T11:59:00Z'), new Date('2026-11-20T11:59:00Z'));
 
     const found = remember(db, { session_id: 'cite1', kind: 'fact', text: 'Email in this project is sent through the queue, not directly.', quote }, { project: project(), keys: keys(), stacks: STACKS, newScan });
     const missing = remember(db, { session_id: 'cite1', kind: 'fact', text: 'A second fact whose quote is nowhere in the session.', quote: 'эти слова человек в сессии не писал вовсе' }, { project: project(), keys: keys(), stacks: STACKS, newScan });
+    const fromSession = remember(db, { session_id: 'cite2', kind: 'procedure', text: 'The cache is cleared only through artisan, never by hand.', quote: told }, { project: project(), keys: keys(), stacks: STACKS, newScan });
+    const fromPaste = remember(db, { session_id: 'cite2', kind: 'fact', text: 'Orders deadlock under concurrent checkout.', quote: pasted }, { project: project(), keys: keys(), stacks: STACKS, newScan });
     assert.equal(getMemory(db, found.id).evidence[0].quote_state, 'agent_said');
 
     await quiet(() => indexMain([], { json: true, home }));
@@ -279,6 +291,9 @@ test('the indexer verifies a record\'s source quote against its session, and del
     assert.equal(verified.quote_state, 'verified');
     assert.equal(verified.turn, 0, 'bound to the user turn it is in');
     assert.equal(getMemory(db, missing.id).evidence[0].quote_state, 'not_found');
+    // Words another session sent, or the person pasted, are in the session but not the person's: never "verified".
+    assert.deepEqual([getMemory(db, fromSession.id).evidence[0].quote_state, getMemory(db, fromSession.id).evidence[0].turn], ['others_said', 0]);
+    assert.equal(getMemory(db, fromPaste.id).evidence[0].quote_state, 'others_said');
 
     // Retention removes the session from the index; the quote stays in memory.db, a file of its own.
     const { dbPath, openStore } = await import('../../scripts/local/store.mjs');
@@ -287,6 +302,50 @@ test('the indexer verifies a record\'s source quote against its session, and del
     forget(index, 'cite1');
     index.close();
     assert.equal(getMemory(db, found.id).evidence[0].quote, quote, 'the quote survives the session going');
+});
+
+test('a quote\'s turn is the turn it is in after the session is read again with its turns shifted, and after a memory bound by an older program', async () => {
+    // A continuation read before the conversation it continues: its first reading counts the copied lines as its own
+    // turns; once the earlier one is read, it is read again without them, and its turns shift.
+    const quote = 'теперь добавь повторы с паузой в шаг выгрузки';
+    const dir = join(temp, 'claude', 'projects', '-shift-shop');
+    mkdirSync(dir, { recursive: true });
+    const line = (type, uuid, sessionId, text, at) => JSON.stringify({ type, uuid, sessionId, cwd: repo, timestamp: at, message: type === 'user' ? { role: 'user', content: text } : { role: 'assistant', content: [{ type: 'text', text }] } });
+    const earlier = [line('user', 'sh1', 'shp', 'Настрой импорт складского фида', '2026-11-21T10:00:00.000Z'), line('assistant', 'sh2', 'shp', 'Импорт настроен.', '2026-11-21T10:01:00.000Z')];
+    const copied = [line('user', 'sh1', 'shc', 'Настрой импорт складского фида', '2026-11-21T10:00:00.000Z'), line('assistant', 'sh2', 'shc', 'Импорт настроен.', '2026-11-21T10:01:00.000Z')];
+    const own = [line('user', 'sh3', 'shc', quote, '2026-11-21T11:00:00.000Z'), line('assistant', 'sh4', 'shc', 'Повторы добавлены.', '2026-11-21T11:01:00.000Z')];
+    const write = (id, lines, at) => {
+        writeFile(join(dir, `${id}.jsonl`), `${lines.join('\n')}\n`);
+        utimesSync(join(dir, `${id}.jsonl`), new Date(at), new Date(at));
+    };
+    write('shc', [...copied, ...own], '2026-11-21T11:59:00Z');
+    const rec = remember(db, { session_id: 'shc', kind: 'procedure', text: 'The export step retries with a pause between attempts.', quote }, { project: project(), keys: keys(), stacks: STACKS, newScan });
+    const { indexAll } = await import('../../scripts/local/index.mjs');
+    const { dbPath, openStore, unpackTurns } = await import('../../scripts/local/store.mjs');
+    const turnOf = async () => {
+        const index = (await openStore(dbPath(home), { readonly: true })).db;
+        const turns = unpackTurns(index.query("select data from turns where session = 'shc'").get().data);
+        index.close();
+        return turns.findIndex((t) => t.role === 'user' && t.text === quote);
+    };
+    const evidence = () => getMemory(db, rec.id).evidence[0];
+
+    await indexAll({ home, sessions: [{ agent: 'claude-code', id: 'shc', path: join(dir, 'shc.jsonl') }] });
+    const first = await turnOf();
+    assert.equal(first, 2, 'first read with the copied turns before its own');
+    assert.deepEqual([evidence().quote_state, evidence().turn], ['verified', first]);
+
+    write('shp', earlier, '2026-11-21T10:59:00Z');
+    await quiet(() => indexMain([], { json: true, home }));
+    const now = await turnOf();
+    assert.equal(now, 0, 'read again without the copy: its turns shifted');
+    assert.deepEqual([evidence().quote_state, evidence().turn], ['verified', now], 'the quote follows its turn');
+
+    // A memory whose quote an older program bound to a reading since replaced (a rebuild it did not see): the next index
+    // run binds it to the index's turns, the session's file unchanged.
+    db.query('update memory_evidence set turn = 7, turn_indexed_at = null where memory = ?').run(rec.id);
+    await quiet(() => indexMain([], { json: true, home }));
+    assert.deepEqual([evidence().quote_state, evidence().turn], ['verified', now]);
 });
 
 test('gate: a site rule arrives as a candidate; after accept-all it is fed the same way (matchRules); a re-fetch makes no second candidate; an edit is a replacement', () => {

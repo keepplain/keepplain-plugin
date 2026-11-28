@@ -47,7 +47,7 @@ export function parseCommand(prompt) {
 }
 
 const quoted = (text) => `"${String(text).replace(/\s+/g, ' ').trim()}"`;
-const QUOTE_STATES = { agent_said: 'as the agent quoted you, not checked against the session', person_said: 'your own words', verified: 'found in the session', not_found: 'NOT found in the session' };
+const QUOTE_STATES = { agent_said: 'as the agent quoted you, not checked against the session', person_said: 'your own words', verified: 'found in your words in the session', others_said: 'found in the session, but NOT in your words', not_found: 'NOT found in the session' };
 
 /**
  * A record as the person is shown it: the store's text, its reason, their words it came from, and, for a candidate that

@@ -7,7 +7,10 @@
  * What it keeps of a session:
  *   - sessions: one row each, with what tells whether its file changed since (source_mtime, source_size);
  *   - turns: its turns as the site reads them (lib/turns.mjs), after the privacy check, zstd-compressed JSON. The
- *     viewer, excerpts and passages read them; nothing else keeps the session's text;
+ *     viewer, excerpts and passages read them; nothing else keeps the session's text. A session an edit in the Claude
+ *     app began starts with the version that edit went back on, marked rewound: shown, not searched nor counted. A user
+ *     turn another session, a subagent, the app or a scheduled task wrote has origin, and the lines the person pasted
+ *     into theirs are in pasted: kept as the site reads them;
  *   - passages: where each passage of about 3000 characters lies in the turns, not its text (it is rebuilt from the
  *     turns); passage_words: its stems for search (words.mjs), contentless;
  *   - title_words: the stems of the name the agent gave it and its first prompt, by the session's rowid;
@@ -31,9 +34,12 @@ import { dirname, join } from 'node:path';
 
 /**
  * Raised when the schema or what words.mjs makes of a text changes: the index is then built again. 3: the agent's name for
- * a session goes through the privacy check, and the check's counts are kept. 4: the tokens a session spent (usage).
+ * a session goes through the privacy check, and the check's counts are kept. 4: the tokens a session spent (usage). 5:
+ * the version an edit in the Claude app went back on is kept at the start of the session the edit began, marked rewound.
+ * 6: who wrote a user turn (origin) and the lines the person pasted (pasted) are kept in its turns; a session's prompts
+ * and messages from other sessions are counted, and its first_prompt is the viewer's title (first_from: what it is).
  */
-export const SCHEMA = 4;
+export const SCHEMA = 6;
 
 /** contentless_delete, which the passages' index needs, came in SQLite 3.43 (macOS 14's own). */
 const OLDEST_SQLITE = [3, 43, 0];
@@ -47,9 +53,12 @@ create table if not exists sessions (
     project text,
     title text,
     first_prompt text,
+    first_from text,
     started_at integer,
     ended_at integer,
     turns integer not null default 0,
+    prompts integer not null default 0,
+    messages integer not null default 0,
     source_mtime integer not null,
     source_size integer not null,
     indexed_at integer not null,

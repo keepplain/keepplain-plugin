@@ -1,6 +1,6 @@
 // Generated from the site's resources/js/lib/slimSession.ts by `npm run plugin:sync`. Do not edit here: change the site's
 // file and sync again. test/generated.test.mjs checks this hash of everything below, so an edit here fails the tests.
-// sha256:8dc236bc17a425e7166eea2dcd5e0840d0df2108c34b799e23015493aafe6b7a
+// sha256:736571f79a8e2eb3666da7b59e1cfbeaf9c3c794f802d03cd5c4654c99b424c2
 
 /**
  * Claude Code and Codex sessions are mostly weight nobody reads: screenshots as base64, whole files
@@ -1108,6 +1108,15 @@ function learnFolders(d, type, payload, ctx) {
     const main = ctx.cwd ? norm(ctx.cwd) : '';
     return { type: 'folders', ...('timestamp' in d ? { timestamp: d.timestamp } : {}), main: main && !bare(main) ? lastParts(main, 1) : null, added: labels };
 }
+/**
+ * Who sent a Claude Code message, as its line says (turnOrigin: human, sdk, peer, scheduled, host_synthetic…;
+ * promptSource: sdk, system, typed): the parser tells the person's messages from other speakers' by it
+ * (transcriptTurns.ts, spoken). Kept only as a word (lower case, underscores), never as text.
+ */
+function sender(d) {
+    const word = (value) => typeof value === 'string' && /^[a-z][a-z_]{0,31}$/.test(value);
+    return { ...(word(d.turnOrigin) ? { turnOrigin: d.turnOrigin } : {}), ...(word(d.promptSource) ? { promptSource: d.promptSource } : {}) };
+}
 /** An effort as the agents name it ("high", "xhigh", Pi's "off"); null for anything else. */
 function effortName(value) {
     const name = typeof value === 'string' ? value.trim().toLowerCase() : '';
@@ -1173,7 +1182,7 @@ function slimKept(d, type, payload, ctx) {
         if (change && results.length === 1)
             results[0].change = change;
         const rewound = Number.isInteger(d.rewound) && d.rewound > 0 ? { rewound: d.rewound } : {};
-        return { type, timestamp: d.timestamp, ...(d.isMeta === true ? { isMeta: true } : {}), ...rewound, message: { role: m.role, content } };
+        return { type, timestamp: d.timestamp, ...(d.isMeta === true ? { isMeta: true } : {}), ...sender(d), ...rewound, message: { role: m.role, content } };
     }
     // Hermes's gateway transcripts (sessions/<id>.jsonl): a chat message per line, with its tool calls or the call it answers.
     if (type === undefined && ('tool_calls' in d || 'tool_call_id' in d))

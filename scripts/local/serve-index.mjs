@@ -21,6 +21,7 @@ import { RpcError, WAY } from './rpc.mjs';
 import { visible } from './safety.mjs';
 import { dbPath, openStore } from './store.mjs';
 import { chooseTask, groupTasks, taskChoices } from './tasks.mjs';
+import { isMessage, isPrompt, sameBlock, transcriptStats } from './viewer.mjs';
 
 /**
  * The engine, loaded on the first call: the indexer and the search need Bun (its zstd), and serve.mjs is loaded under Node
@@ -137,16 +138,17 @@ export async function catalog(s, db) {
     return s.index.catalog;
 }
 
-const SESSION = 'id, agent, cwd, project, title, first_prompt, started_at, ended_at, source_mtime, turns, task, task_link, maybe_task, task_score';
+const SESSION = 'id, agent, cwd, project, title, first_prompt, first_from, started_at, ended_at, source_mtime, turns, prompts, messages, task, task_link, maybe_task, task_score';
 const AT = 'coalesce(ended_at, started_at, source_mtime)';
 
 /** A session as the lists give it (SessionItem in serve.mjs). */
 function sessionItem(row, cat) {
     return {
         id: row.id, agent: row.agent, agent_name: agentName(row.agent),
-        title: visible(row.title || firstLine(row.first_prompt)) || null, title_from: row.title ? 'agent' : row.first_prompt ? 'prompt' : null,
+        title: visible(row.title || firstLine(row.first_prompt)) || null, title_from: row.title ? 'agent' : row.first_prompt ? row.first_from ?? 'prompt' : null,
         project: row.project ? cat.projects.get(row.project) ?? { key: row.project, name: null, root: null, here: false } : null, cwd: row.cwd ?? null,
         started_at: iso(row.started_at), ended_at: iso(row.ended_at), at: iso(row.ended_at ?? row.started_at ?? row.source_mtime), turns: row.turns,
+        prompts: row.prompts ?? 0, messages: row.messages ?? 0,
         task: row.task ? { id: row.task, title: visible(cat.tasks.get(row.task) ?? null) } : null, task_link: row.task_link ?? null,
         doubt: row.maybe_task ? { task: row.maybe_task, title: visible(cat.tasks.get(row.maybe_task) ?? null), score: row.task_score } : null,
     };
@@ -428,22 +430,16 @@ export const INDEX_METHODS = {
             const row = db.query(`select ${SESSION}, continues, fork_of, redacted, home_paths from sessions where id = ?`).get(id);
             if (!row) throw new RpcError(-32002, `There is no session ${id} in the index.`, { id });
             const turns = engine.turnsOf(db, id);
-            // transcriptStats (the site's transcriptHtml.ts), over the whole session, for the viewer's head.
-            const files = new Set();
-            const stats = { prompts: 0, replies: 0, calls: 0, files: 0, started_at: null, ended_at: null };
-            let [first, last] = [null, null];
+            // The viewer's head and list of prompts, over the whole session (viewer.mjs: the site's transcriptHtml.ts): the
+            // person's prompts numbered, and where they came the messages other sessions sent, numbered apart, by whose.
+            const counted = transcriptStats(turns);
+            const stats = { ...counted, started_at: iso(counted.started_at), ended_at: iso(counted.ended_at) };
             const prompts = [];
+            let [n, m] = [0, 0];
             turns.forEach((t, cursor) => {
-                const flags = t.flags ?? [];
-                if (t.role === 'user' && !flags.includes('interrupted')) {
-                    stats.prompts++;
-                    prompts.push({ cursor, n: stats.prompts, text: gist(t.text, 90) });
-                } else if (t.role === 'assistant') stats.replies++;
-                else if (t.call) stats.calls++;
-                if (t.change) files.add(`${t.change.root ?? ''}/${t.change.path}`);
-                if (typeof t.at === 'number') [first, last] = [first === null ? t.at : Math.min(first, t.at), last === null ? t.at : Math.max(last, t.at)];
+                if (isPrompt(t)) prompts.push({ kind: 'prompt', cursor, n: ++n, text: gist(t.text, 90) });
+                else if (isMessage(t)) prompts.push({ kind: 'message', cursor, m: ++m, from: visible(t.origin.name ?? '') || null, text: gist(t.text, 90) });
             });
-            Object.assign(stats, { files: files.size, started_at: iso(first), ended_at: iso(last) });
 
             return {
                 session: { ...sessionItem(row, cat), continues: row.continues ?? null, fork_of: row.fork_of ?? null },
@@ -461,11 +457,12 @@ export const INDEX_METHODS = {
             const turns = engine.turnsOf(db, id);
             const total = turns.length;
             if (p.cursor !== undefined && p.before !== undefined) throw new RpcError(-32602, 'Give cursor (turns from it on) or before (turns before it), not both.');
-            const tool = (i) => turns[i]?.role === 'tool';
-            // A run of tool turns is drawn as one block (calls with their results): an answer never starts inside one.
+            // A run of tool turns is drawn as one block (calls with their results; transcriptBlocks): an answer never
+            // starts inside one.
+            const joined = (i) => sameBlock(turns[i - 1], turns[i]);
             const back = (i) => {
                 let at = i;
-                for (let n = 0; at > 0 && tool(at) && tool(at - 1) && n < TOOL_RUN_EXTRA; n++) at--;
+                for (let n = 0; at > 0 && joined(at) && n < TOOL_RUN_EXTRA; n++) at--;
                 return at;
             };
             let start;
@@ -478,7 +475,7 @@ export const INDEX_METHODS = {
             let end = start;
             let chars = 0;
             while (end < total) {
-                const boundary = end === start || !(tool(end - 1) && tool(end));
+                const boundary = end === start || !joined(end);
                 if (boundary && end - start >= limit) break;
                 if (end - start >= limit + TOOL_RUN_EXTRA) break;
                 if (chars >= TURNS_CHARS) break;
@@ -622,16 +619,20 @@ export const INDEX_METHODS = {
     },
 };
 
-/** A part of a session's turns: each as the index keeps it (TranscriptTurn), with its place and its prompt's number. */
+/**
+ * A part of a session's turns: each as the index keeps it (TranscriptTurn, origin and pasted with it), with its place,
+ * its prompt's number and its number among the messages other sessions sent.
+ */
 function answerTurns(id, turns, start, end, total) {
-    let n = 0;
-    for (let i = 0; i < start; i++) if (isPrompt(turns[i])) n++;
-    const part = turns.slice(start, end).map((t, k) => ({ cursor: start + k, ...t, ...(isPrompt(t) ? { prompt: ++n } : {}) }));
+    let [n, m] = [0, 0];
+    for (let i = 0; i < start; i++) {
+        if (isPrompt(turns[i])) n++;
+        else if (isMessage(turns[i])) m++;
+    }
+    const part = turns.slice(start, end).map((t, k) => ({ cursor: start + k, ...t, ...(isPrompt(t) ? { prompt: ++n } : isMessage(t) ? { message: ++m } : {}) }));
 
     return { session_id: id, from: start, to: end, total, turns: part, next_cursor: end < total ? end : null, before: start > 0 ? start : null };
 }
-
-const isPrompt = (t) => t.role === 'user' && !(t.flags ?? []).includes('interrupted');
 
 /** A prompt's first line, as the viewer's list of prompts has it (transcriptHtml.ts, gist). */
 function gist(value, max) {

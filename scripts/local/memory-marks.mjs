@@ -20,6 +20,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { currentHead, repositoryRoot } from '../lib/git.mjs';
 import { gitPath } from './changes.mjs';
+import { personWords } from './viewer.mjs';
 
 /** SHELL_TOOLS of changes.mjs, kept in step: the tools that run a shell command. */
 const SHELL_TOOLS = new Set(['bash', 'shell', 'sh', 'zsh', 'powershell', 'pwsh', 'cmd', 'exec', 'exec_command', 'local_shell', 'shell_command', 'container.exec', 'run_terminal_cmd', 'run_shell_command', 'terminal', 'execute_command', 'run_command']);
@@ -63,12 +64,17 @@ export function responsesOf(turns) {
         cur = null;
     };
     turns.forEach((turn, i) => {
+        // A version an edit went back on is the earlier session's responses, observed there.
+        if (turn.rewound) return;
         if (turn.role === 'user') {
             close();
+            // What the person said next, in their own words (viewer.mjs, personWords): a message another session sent, a
+            // subagent's report or the app's event is no correction of theirs, nor are the lines they pasted.
+            const said = personWords(turn);
             const last = responses[responses.length - 1];
-            if (last) {
+            if (last && said !== null) {
                 if ((turn.flags ?? []).includes('interrupted')) last.interrupted = true;
-                else last.nextUserText = String(turn.text ?? '');
+                else last.nextUserText = said;
             }
             return;
         }

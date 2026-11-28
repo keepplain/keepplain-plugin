@@ -19,6 +19,7 @@ import { createZstdDecompress } from 'node:zlib';
 import { projectOf } from '../lib/git.mjs';
 import { privacyScan } from '../lib/privacy-settings.mjs';
 import { extractTaskKeys } from '../lib/grouping.mjs';
+import { readUuids } from '../lib/continuation.mjs';
 import { rolloutFiles, transcriptFile, transcriptStream } from '../lib/session.mjs';
 import { allSessions, sessionCwd } from '../lib/sessions.mjs';
 import { readSidecar } from '../lib/sidecar.mjs';
@@ -26,9 +27,10 @@ import { slimLine } from '../lib/slim.mjs';
 import { transcriptTurns } from '../lib/turns.mjs';
 import { keepCutoff, keepDays } from './cli.mjs';
 import { changesOf } from './changes.mjs';
-import { clearIndex, dbPath, openStore, packJson, packTurns, unpackJson } from './store.mjs';
+import { clearIndex, dbPath, openStore, packJson, packTurns, unpackJson, unpackTurns } from './store.mjs';
 import { groupTasks, taskChoices } from './tasks.mjs';
 import { HourlyUsage } from './usage-hours.mjs';
+import { isRequest, sessionTitle, transcriptStats } from './viewer.mjs';
 import { indexText } from './words.mjs';
 
 /** WorkMemory::CHUNK and TURN_CHARS. */
@@ -172,6 +174,7 @@ export async function indexAll({ home, env = process.env, now = Date.now(), sess
             }
             onSession?.(s, state);
         }
+        if (memory) await bindQuotes(db, memory);
         // The tasks again, with the sessions just read: the grouping is cheap and only now has all of them.
         if (counts.indexed || counts.removed || rebuild) groupTasks(db, undefined, { choices: taskChoices(memory) });
         // Sessions taken out for their age: their space given back.
@@ -268,6 +271,37 @@ export async function pruneOld({ home, now = Date.now(), wait = 0 } = {}) {
     }
 }
 
+/**
+ * The records' source quotes whose turn is counted in another reading of their session than the one the index holds,
+ * bound to its turns (memory-records.mjs, verifyCitations): quotes bound before readings were noted, a session read while
+ * the memory could not be opened, one in the index whose quote no reading has checked yet. A session the index does not
+ * hold (the keeping time took it out) keeps its quote as it is. How many sessions were bound again.
+ */
+async function bindQuotes(db, memory) {
+    try {
+        const readings = new Map();
+        for (const r of memory.query("select session, turn_indexed_at as at from memory_evidence where kind = 'source' and quote is not null and session is not null and quote_state != 'not_found'").all()) {
+            if (!readings.has(r.session)) readings.set(r.session, new Set());
+            readings.get(r.session).add(r.at);
+        }
+        const { verifyCitations } = await import('./memory-records.mjs');
+        let bound = 0;
+        for (const [session, ats] of readings) {
+            const at = db.query('select indexed_at from sessions where id = ?').get(session)?.indexed_at;
+            if (at === undefined || (ats.size === 1 && ats.has(at))) continue;
+            const row = db.query('select data from turns where session = ?').get(session);
+            if (!row) continue;
+            verifyCitations(memory, session, unpackTurns(row.data), { indexedAt: at });
+            bound++;
+        }
+
+        return bound;
+    } catch {
+        // The memory is a file of its own: binding its quotes must not fail the index run.
+        return 0;
+    }
+}
+
 /** The memory store open for writing, when the file is there and Bun runs us; null otherwise. Citation checks need it. */
 async function openMemoryIfAny(home) {
     if (!globalThis.Bun) return null;
@@ -299,8 +333,12 @@ function codexTitles(env) {
     return titles;
 }
 
-/** Reads one session and puts it in the index in place of what was there. */
-export async function indexSession(db, s, { stat = statSync(s.path), titles = new Map(), projects = new Map(), memory = null } = {}) {
+/**
+ * Reads one session and puts it in the index in place of what was there. A Claude Code session read before the one it
+ * continues (the first build met them out of order, or this one was read again) is read again after it ($follow), to
+ * leave out what it copied and show the version an edit went back on.
+ */
+export async function indexSession(db, s, { stat = statSync(s.path), titles = new Map(), projects = new Map(), memory = null, follow = true } = {}) {
     const t0 = Date.now();
     const read = await readSession(s, { earlier: (first) => earlierOf(db, s.id, first) });
     // Codex's name for a thread is read from its own index, not the session's file: checked here, as the file's is there.
@@ -313,22 +351,31 @@ export async function indexSession(db, s, { stat = statSync(s.path), titles = ne
         project = projects.get(cwd);
     }
     const passages = passagesOf(read.turns);
-    const firstPrompt = read.turns.find((t) => t.role === 'user')?.text ?? null;
-    const times = read.turns.map((t) => t.at).filter((at) => typeof at === 'number');
+    // The session's title as the viewer's head has it (viewer.mjs): its first prompt (a stop before it, "[Request
+    // interrupted by user]", is none), else the first message another session sent it, else a scheduled task's name.
+    const first = sessionTitle(read.turns);
+    const firstPrompt = first?.text ?? null;
+    const counted = transcriptStats(read.turns);
+    // Its times, what it changed and what it asked are its own: the version an edit went back on (rewound) at its start
+    // is the earlier session's, shown here only.
+    const times = read.turns.filter((t) => !t.rewound).map((t) => t.at).filter((at) => typeof at === 'number');
     const changes = changesOf(read.turns);
-    // What the grouping into tasks reads (TaskMatcher::signals): task numbers in the first prompts, files, branch, the
-    // commit it started from, the agent's name for it.
-    const prompts = read.turns.filter((t) => t.role === 'user' && !t.change).slice(0, 3).map((t) => String(t.text ?? '').slice(0, 2000));
+    // What the grouping into tasks reads (TaskMatcher::signals): task numbers in the first requests (the person's, or
+    // another session's that ran this one; not a subagent's report nor the app's event), files, branch, the commit it
+    // started from, the agent's name for it.
+    const prompts = read.turns.filter(isRequest).slice(0, 3).map((t) => String(t.text ?? '').slice(0, 2000));
     const signals = {
         keys: extractTaskKeys(prompts), files: [...new Set(changes.filter((c) => c.kind === 'file').map((c) => c.value))].slice(0, 200),
         branch: read.branch, head_start: read.headStart, title,
     };
 
+    // This reading of the session: the records' quotes bound to its turns say which reading they are counted in.
+    const indexedAt = Date.now();
     db.transaction(() => {
         forget(db, s.id);
-        db.query('insert into sessions (id, agent, path, cwd, project, title, first_prompt, started_at, ended_at, turns, source_mtime, source_size, indexed_at, index_ms, signals, continues, fork_of, first_uuid, redacted, home_paths) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
-            .run(s.id, s.agent, s.path, cwd ?? null, project, title, firstPrompt?.slice(0, 2000) ?? null, times.length ? Math.min(...times) : null, times.length ? Math.max(...times) : null, read.turns.length,
-                Math.floor(stat.mtimeMs), stat.size, Date.now(), Date.now() - t0, JSON.stringify(signals), read.continues, read.forkOf, read.uuids[0] ?? null, read.redacted ?? 0, read.homePaths ?? 0);
+        db.query('insert into sessions (id, agent, path, cwd, project, title, first_prompt, first_from, started_at, ended_at, turns, prompts, messages, source_mtime, source_size, indexed_at, index_ms, signals, continues, fork_of, first_uuid, redacted, home_paths) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+            .run(s.id, s.agent, s.path, cwd ?? null, project, title, firstPrompt?.slice(0, 2000) ?? null, first?.from ?? null, times.length ? Math.min(...times) : null, times.length ? Math.max(...times) : null, read.turns.length, counted.prompts, counted.messages,
+                Math.floor(stat.mtimeMs), stat.size, indexedAt, indexedAt - t0, JSON.stringify(signals), read.continues, read.forkOf, read.uuids[0] ?? null, read.redacted ?? 0, read.homePaths ?? 0);
         if (read.uuids.length) db.query('insert into session_uuids (session, data) values (?, ?)').run(s.id, packJson(read.uuids));
         const rowid = db.query('select rowid from sessions where id = ?').get(s.id).rowid;
         db.query('insert into title_words (rowid, stems) values (?, ?)').run(rowid, indexText(`${title ?? ''}\n${firstPrompt?.slice(0, 500) ?? ''}`));
@@ -346,13 +393,27 @@ export async function indexSession(db, s, { stat = statSync(s.path), titles = ne
         const spent = db.query('insert into usage (session, hour, model, input, output, cache_read, cache_write) values (?,?,?,?,?,?,?)');
         for (const u of read.usage.rows(stat.mtimeMs)) spent.run(s.id, u.hour, u.model, u.input, u.output, u.cache_read, u.cache_write);
     })();
-    // The records' source quotes from this session, now that its text is read, are checked against it (plan, section 3).
+    // The records' source quotes from this session, now that its text is read, are checked against it (plan, section 3),
+    // and those checked before are bound to the turns of this reading.
     if (memory) {
         try {
             const { verifyCitations } = await import('./memory-records.mjs');
-            verifyCitations(memory, s.id, read.turns);
+            verifyCitations(memory, s.id, read.turns, { indexedAt });
         } catch {
             // The memory is a file of its own: a citation check that fails must not fail the indexing of the session.
+        }
+    }
+    if (follow && s.agent === 'claude-code' && read.uuids.length) {
+        const mine = new Set(read.uuids);
+        const self = { list: read.uuids, times: read.stamps };
+        const later = db.query("select s.id, s.agent, s.path, s.cwd, u.data from sessions s join session_uuids u on u.session = s.id where s.first_uuid = ? and s.id != ? and s.continues is null and s.agent = 'claude-code'").all(read.uuids[0], s.id);
+        for (const other of later) {
+            const shared = unpackJson(other.data).filter((u) => mine.has(u)).length;
+            if (!shared) continue;
+            const theirs = await uuidsOf(other.path);
+            if (!theirs || shared >= theirs.list.length || !cameFirst(self, theirs)) continue;
+            const at = statSync(other.path, { throwIfNoEntry: false });
+            if (at) await indexSession(db, { agent: other.agent, id: other.id, path: other.path, cwd: other.cwd }, { stat: at, titles, projects, memory, follow: false });
         }
     }
 }
@@ -365,8 +426,8 @@ export async function indexSession(db, s, { stat = statSync(s.path), titles = ne
 function earlierOf(db, id, first) {
     if (!first) return [];
 
-    return db.query('select s.id, u.data from sessions s join session_uuids u on u.session = s.id where s.first_uuid = ? and s.id != ? order by coalesce(s.ended_at, s.source_mtime) desc limit 20')
-        .all(first, id).map((r) => ({ id: r.id, uuids: new Set(unpackJson(r.data)) }));
+    return db.query('select s.id, s.path, u.data from sessions s join session_uuids u on u.session = s.id where s.first_uuid = ? and s.id != ? order by coalesce(s.ended_at, s.source_mtime) desc limit 20')
+        .all(first, id).map((r) => ({ id: r.id, path: r.path, uuids: new Set(unpackJson(r.data)) }));
 }
 
 /** Takes a session out of the index: its rows and its words. */
@@ -389,6 +450,8 @@ export async function readSession({ agent, id, path }, { earlier = () => [] } = 
     // Each slimmed line with its line's uuid, to leave the copied ones out once it is known which they are.
     const lines = [];
     const uuids = [];
+    // Each uuid's line time, beside it: which of two sessions sharing lines came first.
+    const stamps = [];
     const ctx = {};
     let title = null;
     let cwd = agent === 'claude-code' ? sessionCwd({ agent, path, id }) : null;
@@ -421,7 +484,10 @@ export async function readSession({ agent, id, path }, { earlier = () => [] } = 
                 const base = d.payload?.history_base?.thread_id;
                 if (typeof base === 'string' && base !== d.payload?.id) continues = base;
             }
-            if (agent === 'claude-code' && typeof d.uuid === 'string') uuids.push(d.uuid);
+            if (agent === 'claude-code' && typeof d.uuid === 'string') {
+                uuids.push(d.uuid);
+                stamps.push(typeof d.timestamp === 'string' ? d.timestamp : null);
+            }
             // Another session's lines copied into this one (a fork, a rewound edit), and a compacted conversation's
             // summary. A fork's copied lines carry its parent's id.
             if (agent === 'claude-code' && typeof d.sessionId === 'string' && d.sessionId !== id) {
@@ -441,27 +507,84 @@ export async function readSession({ agent, id, path }, { earlier = () => [] } = 
     // A continued conversation: the lines it shares with the session read before that it shares the most with. They
     // were that one's, and stay there; this one is its continuation.
     let inherited = new Set();
+    let left = [];
     if (agent === 'claude-code' && uuids.length) {
         let best = null;
         for (const before of earlier(uuids[0])) {
             const shared = uuids.filter((u) => before.uuids.has(u)).length;
-            if (shared > 0 && shared < uuids.length && shared > (best?.shared ?? 0)) best = { id: before.id, shared, uuids: before.uuids };
+            if (!(shared > 0 && shared < uuids.length && shared > (best?.shared ?? 0))) continue;
+            // Only one that came before this: a later one sharing its start continues this one, not the other way.
+            const theirs = await uuidsOf(before.path);
+            if (!theirs || cameFirst(theirs, { list: uuids, times: stamps })) best = { ...before, shared };
         }
-        if (best) [continues, inherited] = [best.id, best.uuids];
+        if (best) {
+            [continues, inherited] = [best.id, best.uuids];
+            left = await leftBehind(best, new Set(uuids));
+        }
     }
-    const kept = lines.filter(([uuid]) => !uuid || !inherited.has(uuid)).map(([, json]) => json);
+    // The version an edit went back on comes first, where the site has it in the conversation as the plugin sends it.
+    const kept = [...left, ...lines.filter(([uuid]) => !uuid || !inherited.has(uuid)).map(([, json]) => json)];
     for (const [uuid, d] of spent) if (!uuid || !inherited.has(uuid)) usage.add(d);
     const scan = privacyScan();
     const checked = scan.jsonl(kept.join('\n'));
-    const turns = (transcriptTurns(checked) ?? []).filter((t) => !t.rewound);
+    const turns = transcriptTurns(checked) ?? [];
     // The agent's name for the session is shown and searched like its text: checked the same way.
     const shownTitle = title ? scan.text(title) : null;
     const { found, paths } = scan.summary();
 
     return {
-        turns, title: shownTitle, cwd, branch, headStart, forkOf: forkOf === continues ? null : forkOf, continues, uuids,
+        turns, title: shownTitle, cwd, branch, headStart, forkOf: forkOf === continues ? null : forkOf, continues, uuids, stamps,
         redacted: Object.values(found).reduce((n, c) => n + c, 0), homePaths: paths, usage,
     };
+}
+
+/**
+ * Whether session $a came before $b, two sessions sharing lines ({list, times}: their files' uuids and the lines' times,
+ * in order), as the plugin tells when it sends a chain (lib/continuation.mjs, compare): $a's first line of its own is
+ * older than $b's first of its own. All of $a's lines in $b: $a came first. The order sessions are read in says nothing
+ * (a file's time changes when an agent writes a title into an old one).
+ */
+function cameFirst(a, b) {
+    const [inA, inB] = [new Set(a.list), new Set(b.list)];
+    const aStart = a.times[a.list.findIndex((u) => !inB.has(u))] ?? null;
+    const bStart = b.times[b.list.findIndex((u) => !inA.has(u))] ?? null;
+
+    return aStart === null || bStart === null || bStart > aStart;
+}
+
+/** A Claude Code session file's uuids and their lines' times, or null when it is gone. */
+const uuidsOf = async (path) => (path && existsSync(path) ? readUuids(path) : null);
+
+/**
+ * The lines of the session this one continues ($before: {path, uuids} in its file's order) that this one left behind:
+ * those after the last of them it copied ($copied, its own file's uuids). An edit of a sent message in the Claude app
+ * starts a session with a copy of the lines before that message, so these are the version the edit went back on (none
+ * when the conversation was only continued; lib/continuation.mjs, leftBehind, as the plugin sends a chain). Slimmed,
+ * marked rewound (the edit's number, 1: one session continues one), for the site's parser to read as such.
+ */
+async function leftBehind(before, copied) {
+    const list = [...before.uuids];
+    let last = -1;
+    list.forEach((u, i) => {
+        if (copied.has(u)) last = i;
+    });
+    const behind = new Set(list.slice(last + 1));
+    if (!behind.size || !before.path || !existsSync(before.path)) return [];
+    const ctx = {};
+    const out = [];
+    for await (const line of createInterface({ input: streamOf(before.path), crlfDelay: Infinity })) {
+        let d;
+        try {
+            d = JSON.parse(line);
+        } catch {
+            continue;
+        }
+        if (!d || typeof d !== 'object' || !behind.has(d.uuid) || d.isCompactSummary === true) continue;
+        const slim = slimLine({ ...d, rewound: 1 }, ctx);
+        if (slim) out.push(JSON.stringify(slim));
+    }
+
+    return out;
 }
 
 /**
@@ -488,6 +611,8 @@ export function passagesOf(turns) {
         [text, size, offsets] = ['', 0, []];
     };
     turns.forEach((turn, cursor) => {
+        // A version an edit went back on is shown, not searched: the session it was written in holds its words.
+        if (turn.rewound) return;
         const clean = String(turn.text ?? '').slice(0, TURN_CHARS);
         const length = clean.length;
         let take = 0;

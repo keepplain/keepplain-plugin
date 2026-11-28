@@ -10,6 +10,7 @@
  */
 import { addedLinesOf, behaviouralMarks, responsesOf } from './memory-marks.mjs';
 import { unpackTurns } from './store.mjs';
+import { isRequest } from './viewer.mjs';
 
 /** The combinations whose precision decides whether they enter the rejected verdict. */
 export const COMBINATIONS = {
@@ -117,7 +118,7 @@ export function sample(db, combo, { n = 100, seed = 1 } = {}) {
             const said = [];
             for (let j = r.start; j <= r.end; j++) if (turns[j]?.role === 'assistant') said.push(text(turns, j, 300));
             let request = null;
-            for (let j = r.start - 1; j >= 0; j--) if (turns[j]?.role === 'user' && !turns[j].change) { request = text(turns, j, 300); break; }
+            for (let j = r.start - 1; j >= 0; j--) if (isRequest(turns[j])) { request = text(turns, j, 300); break; }
             all.push({ session: s.id, start: r.start, end: r.end, files: [...r.files].slice(0, 8), request, did: said.join(' / ').slice(0, 500), next: r.nextUserText ? text([{ text: r.nextUserText }], 0, 300) : (r.interrupted ? '[Request interrupted by user]' : null) });
         });
     }

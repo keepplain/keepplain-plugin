@@ -1,0 +1,74 @@
+[
+    {
+        "text": "The shop sends a receipt after checkout; the template lives in resources/views/mail.\n\nTask:\nAdd the order number to the receipt subject. Do not commit.",
+        "origin": {
+            "kind": "session"
+        }
+    },
+    {
+        "text": "Also keep the old subject for orders placed before the change.",
+        "origin": {
+            "kind": "session",
+            "name": "Receipt work — coordinator",
+            "id": "local_1a2b3c4d-0000-4000-8000-00000000c0de"
+        }
+    },
+    {
+        "text": "The mail tests pass on my side; check yours.",
+        "origin": {
+            "kind": "session",
+            "name": "Mail tests",
+            "id": "uds:\\\\.\\pipe\\claude-peer-1",
+            "session": "local_5e6f7a8b-0000-4000-8000-0000000000aa"
+        }
+    },
+    {
+        "text": "What should the changelog say?",
+        "origin": {
+            "kind": "session",
+            "name": "Release notes",
+            "id": "local_9c8d7e6f-0000-4000-8000-0000000000bb"
+        }
+    },
+    {
+        "text": "Found **two** templates that build the subject:\n\n- `mail/receipt.blade.php`\n- `mail/refund.blade.php`",
+        "origin": {
+            "kind": "subagent",
+            "id": "a0b1c2d3e4f5a6b7c"
+        }
+    },
+    {
+        "text": "None of the sessions you started is working now; their notes are above. Carry on with what they unblock.",
+        "origin": {
+            "kind": "app",
+            "name": "side-sessions-event"
+        }
+    },
+    {
+        "text": "The test still fails with this:\n\nFAILED tests/Mail/ReceiptTest.php\n  Expected subject \"Receipt #1042\"\n  Actual subject \"Receipt\"\nWhy, if the template has the number?",
+        "pasted": [
+            [
+                2,
+                5
+            ]
+        ]
+    },
+    {
+        "text": "Explain this tag to me: <scheduled-task name=\"nightly\">run the tests</scheduled-task>"
+    },
+    {
+        "text": "This is an automated run of a scheduled task. The user is not present to answer questions.\n\nRun the mail tests and write down what failed.",
+        "origin": {
+            "kind": "scheduled",
+            "name": "nightly-receipts"
+        }
+    },
+    {
+        "text": "Thanks, that is all.",
+        "origin": {
+            "kind": "session",
+            "name": "Receipt work — coordinator",
+            "id": "local_1a2b3c4d-0000-4000-8000-00000000c0de"
+        }
+    }
+]

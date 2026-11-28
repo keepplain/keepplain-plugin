@@ -11,7 +11,8 @@
  *   memory_anchors   a record's anchors (type, value, role): a file it depends on or relates to, and whether that file
  *                    was in the repository's main branch when the record was confirmed (stage M2)
  *   memory_evidence  where it came from: the session, the moment, the person's words as the agent quoted them; the kind
- *                    of link, whether it is dependent and why, and the quote's state (stage M2 adds the dependent flag)
+ *                    of link, whether it is dependent and why, and the quote's state (stage M2 adds the dependent flag);
+ *                    the turn the quote is in, and the reading of the session by the index that turn is counted in
  *   memory_events    its history: every change of status, by whom (the agent's own name for itself, where an agent took
  *                    the step) and by what means, with the text as it then was
  *   memory_feeds     what a session was shown (a candidate proposed in it), offered (a waiting record listed to the person
@@ -170,6 +171,13 @@ create table task_choices (
     // agent by the step's session in the index.
     `
 alter table memory_events add column agent text;
+`,
+    // A source quote's turn is a position in the session's turns as the index read them, and a reading of the session
+    // (a rebuild for a new schema, the file read again) can shift them: which reading the turn was counted in, as the
+    // index's sessions.indexed_at, so an indexing that finds it is another binds the quote again (verifyCitations).
+    // Null: counted in none known, bound again at the next index run.
+    `
+alter table memory_evidence add column turn_indexed_at integer;
 `,
 ];
 
