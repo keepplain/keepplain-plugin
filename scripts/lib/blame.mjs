@@ -92,7 +92,7 @@ async function git(cwd, args, timeoutMs = 60_000) {
  * The repository a file is in and the file's path in it, as git names it. The file must be in the working tree, or
  * given with a commit (--rev) to blame it as it was there.
  */
-async function locate(file, cwd, rev) {
+export async function locate(file, cwd, rev = null) {
     const absolute = isAbsolute(file) ? file : resolve(cwd, file);
     let folder = existsSync(absolute) && statSync(absolute).isDirectory() ? absolute : dirname(absolute);
     while (!existsSync(folder) && dirname(folder) !== folder) folder = dirname(folder);

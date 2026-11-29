@@ -291,7 +291,7 @@ function thenOf(row, turns, show) {
  * $context the file's names, its commits' times before them and its last commit (readBlame). $show: what the texts go
  * through (readable for an agent, visible for the person).
  */
-export function blameEdits(db, result, context, { show = readable, keepFrom = null } = {}) {
+export function blameEdits(db, result, context, { show = readable, keepFrom = null, cleared = new Set() } = {}) {
     const { commits } = result;
     // Since when the index holds the project's sessions: its first one here, or the keeping time's start ($keepFrom,
     // cli.mjs keepCutoff), the later. A commit older than that was written before KeepPlain kept anything of it.
@@ -352,7 +352,15 @@ export function blameEdits(db, result, context, { show = readable, keepFrom = nu
         whoElse.set(row.id, found);
         return found;
     };
-    const hereSnapshots = project ? db.query('select cwd, snapshots, coalesce(ended_at, started_at, source_mtime) as at from sessions where project = ? and snapshots > 0').all(project).some((r) => here(r) && r.at > lastCommit * 1000) : false;
+    // Whether the sessions of this working tree after its last commit had snapshots: true, false, or cleared (they had,
+    // and what they saw the person cleared: not known whether it holds a line).
+    const hereWatched = project ? db.query('select id, cwd, snapshots, coalesce(ended_at, started_at, source_mtime) as at from sessions where project = ? and snapshots > 0').all(project).filter((r) => here(r) && r.at > lastCommit * 1000) : [];
+    const hereSnapshots = hereWatched.some((r) => cleared.has(r.id)) ? 'cleared' : hereWatched.length > 0;
+    // Of a commit's lines: whether what the snapshots saw of a session that may have written them was cleared, the
+    // commit's own sessions, its scope's, or the project's at work in its window.
+    const clearedOfProject = cleared.size && project ? db.query('select id, coalesce(started_at, source_mtime) as began, coalesce(ended_at, started_at, source_mtime) as ended from sessions where project = ? and snapshots > 0').all(project).filter((r) => cleared.has(r.id)) : [];
+    const clearedIn = (scope, commit) => cleared.size > 0 && ([...scope.all.map((r) => r.session), ...(commit?.sessions ?? []).map((x) => x.id)].some((id) => cleared.has(id))
+        || (scope.window !== null && clearedOfProject.some((r) => r.began <= scope.window.to * 1000 && r.ended >= scope.window.from * 1000)));
 
     // The scope of each commit's lines, and of the lines not committed: {first, then}. A line is looked for in the
     // edits of its commit's sessions first; one none of them wrote, in the other edits of the file in the commit's time
@@ -374,6 +382,7 @@ export function blameEdits(db, result, context, { show = readable, keepFrom = nu
         if (scopes.has(sha)) return scopes.get(sha);
         let [first, then] = [[], []];
         let snapshotsOnly = false;
+        let window = null;
         const commit = commits[sha];
         if (sha === UNCOMMITTED) {
             if (!context.rev) first = rows.filter((r) => r.turn_at !== null && r.turn_at > lastCommit && here(r));
@@ -384,6 +393,7 @@ export function blameEdits(db, result, context, { show = readable, keepFrom = nu
             first = rows.filter((r) => by.has(r.session) && (until === null || r.turn_at === null || r.turn_at <= until + SLACK_S)
                 && (by.get(r.session) !== 'edits_before' || (r.turn_at !== null && r.turn_at > from)));
             const inWindow = (r) => r.turn_at !== null && r.turn_at > from && r.turn_at <= until + SLACK_S;
+            if (until !== null) window = { from, to: until + SLACK_S };
             if (until !== null && (commit.sessions.length || commit.none === 'not_sent')) then = rows.filter((r) => !by.has(r.session) && (r.own || r.by === 'human') && inWindow(r));
             // A commit no session here is known to have made, and no agent's edit in its window (edits_before found
             // none): the intervals of the git snapshots in that same window that saw the file change (snapshots_before),
@@ -394,7 +404,7 @@ export function blameEdits(db, result, context, { show = readable, keepFrom = nu
                 snapshotsOnly = true;
             }
         }
-        const scope = { first, then, all: [...first, ...then], snapshotsOnly };
+        const scope = { first, then, all: [...first, ...then], snapshotsOnly, window };
         scopes.set(sha, scope);
         return scope;
     };
@@ -422,9 +432,8 @@ export function blameEdits(db, result, context, { show = readable, keepFrom = nu
         let chosen = clear ?? several;
         // How the edit's session was found: by the commit (blameAnswer's found_by), in the commit's time by an agent's
         // edit (edits_before) or by what the git snapshots saw then (snapshots_before: an interval, not an edit), or as
-        // an edit after the last commit. Of the edit the scope holds, also when the line goes to another session's command.
+        // an edit after the last commit; null: as its commit's session was found (describe, foundBy).
         const byOf = (e) => (line.commit === UNCOMMITTED ? 'after_last_commit' : e && then.includes(e) ? (e.row.tree ? 'snapshots_before' : 'edits_before') : null);
-        const found = byOf(chosen);
         // A snapshot sees the whole working tree, and sessions run side by side in one: what one saw change in its
         // interval may be another's work. An edit of an agent's, or another session's interval of its agent, that holds
         // the line at that time is who wrote it; the person only when no agent did.
@@ -444,16 +453,23 @@ export function blameEdits(db, result, context, { show = readable, keepFrom = nu
                 const others = othersOf(chosen.row);
                 const writers = others.filter((o) => o.writes);
                 if (writers.length === 1) chosen = asOther(chosen, writers[0]);
-                else if (others.length) return { edit: chosen, by: found, verdict: chosen.row.by === 'human' ? 'between_turns' : 'during_turns', others, match: chosen.claims.get(i).several ? 'repeated' : 'text', hunk: chosen.claims.get(i).hunk };
+                else if (others.length) return { edit: chosen, by: byOf(chosen), verdict: chosen.row.by === 'human' ? 'between_turns' : 'during_turns', others, match: chosen.claims.get(i).several ? 'repeated' : 'text', hunk: chosen.claims.get(i).hunk };
             }
         }
-        if (chosen) return { edit: chosen, by: byOf(chosen) ?? (chosen.row.seen_in ? found : null), match: chosen.claims.get(i).several ? 'repeated' : 'text', hunk: chosen.claims.get(i).hunk };
+        // Another session's command, whose session the commit does not name: found by what a snapshot saw.
+        const seen = line.commit === UNCOMMITTED ? 'after_last_commit' : 'snapshots_before';
+        if (chosen) return { edit: chosen, by: chosen.row.seen_in ? seen : byOf(chosen), match: chosen.claims.get(i).several ? 'repeated' : 'text', hunk: chosen.claims.get(i).hunk };
         // A line of a commit no session is known to have made, which no interval of the snapshots in its window holds: as
-        // it was without them (no_session, before_index), not an edit that is not there (not_in_edits, cut).
+        // it was without them (no_session, before_index), not an edit that is not there (not_in_edits); but cut when an
+        // interval's diff is kept only in part (the file changed then, the line may be past what is kept), naming it as
+        // any cut names its edit, the line put to nobody.
+        const cutInterval = scopes.snapshotsOnly ? scope.find((e) => e.change?.truncated && !e.change?.withheld) : null;
+        if (cutInterval && !scope.some((e) => e.wrote.has(i))) return { edit: null, none: 'cut', last: cutInterval, by: byOf(cutInterval) };
         if (!scope.length || scopes.snapshotsOnly) {
             const none = line.commit === UNCOMMITTED ? 'uncommitted' : commit.sessions.length ? 'not_in_edits' : commit.local ? 'not_indexed_yet' : commit.none === 'not_sent' ? 'session_gone'
                 : commit.none === 'not_asked' ? 'not_asked' : keptSince !== null && (seconds(commit.committed_at ?? commit.author_time) ?? Infinity) * 1000 < keptSince ? 'before_index' : 'no_session';
-            return { edit: null, none, ...(none === 'uncommitted' ? { snapshots: hereSnapshots } : none === 'not_in_edits' ? { snapshots: false } : {}) };
+            const gone = (none === 'not_in_edits' || none === 'no_session') && clearedIn(scopes, commit);
+            return { edit: null, none, ...(none === 'uncommitted' ? { snapshots: hereSnapshots } : none === 'not_in_edits' ? { snapshots: gone ? 'cleared' : false } : gone ? { snapshots: 'cleared' } : {}) };
         }
         if (scope.some((e) => e.change?.withheld)) return { edit: null, none: 'withheld' };
         const wrote = scope.find((e) => e.wrote.has(i));
@@ -469,7 +485,8 @@ export function blameEdits(db, result, context, { show = readable, keepFrom = nu
         if (cut && !wrote) return { edit: null, none: 'cut', last: cut, by: byOf(cut) };
 
         // Whether the git snapshots watched its scope's sessions: no line of theirs either, or nothing to tell.
-        const snapshots = scope.some((e) => (e.row.snapshots ?? 0) > 0);
+        const watched = scope.filter((e) => (e.row.snapshots ?? 0) > 0);
+        const snapshots = clearedIn(scopes, commit) ? 'cleared' : watched.length > 0;
 
         return { edit: null, none: 'not_in_edits', snapshots, by: byOf(wrote), ...(wrote ? { last: wrote, wrote: wrote.wrote.get(i) } : {}) };
     });

@@ -50,6 +50,9 @@
  *     --rev=<commit> -w --color=auto|always|never  the commits go to the site, the code never; --json for the desktop app;
  *                                                 with the local index on, the agent's edit behind each line and the
  *                                                 request it answered (local/blame-edits.mjs), the sessions from here
+ *     --open <file>[:line[-line]] [--print]       opens the KeepPlain app on its Blame screen there, from an editor
+ *                                                 (lib/blame-open.mjs: keepplain://blame?file=…&line=…&to=…); --print
+ *                                                 says the address and what would open it, and opens nothing
  *   keepplain limits install|status|fit|share|uninstall   what a Claude plan's usage limits are made of, measured on
  *                                                 this computer from Claude Code's limit figures and the transcripts
  *                                                 (limits/cli.mjs); share sends only the fitted numbers (POST /api/v1/limits)
@@ -292,6 +295,7 @@ function help() {
         ['sessions [--limit=N] [--all]', "this folder's sessions, newest first; --all: every folder's"],
         ['build [number|session-id]', 'preview a session, ask, then send it as a draft'],
         ['blame <file> [-L <from>,<to>]', 'git blame with the agent session behind each line'],
+        ['blame --open <file>[:line[-line]] [--print]', 'open the KeepPlain app on that file and lines (for an editor); --print: say what would open'],
         ['limits install|status|fit|share|uninstall', "what your Claude plan's usage limits are made of, measured here"],
         ['use <build> [--as=skill|rule|prompt]', "a published Build's playbook for this repository"],
         ['use --team=<team> --stack=<stack>', "a team's rules for a stack"],
@@ -1201,6 +1205,16 @@ async function localBlame() {
 }
 
 async function blame() {
+    // From an editor: the app opened on its Blame screen at the file and lines (lib/blame-open.mjs). Nothing is worked
+    // out here; the app's own run of this command counts the blame.
+    if (args.includes('--open') || option('open') !== null && option('open') !== undefined) {
+        const next = args[args.indexOf('--open') + 1];
+        const target = option('open') ?? (args.includes('--open') && next && !next.startsWith('--') ? next : '');
+        const opened = await (await import('./lib/blame-open.mjs')).openBlame(target, { print: args.includes('--print') });
+        if (JSON_OUT) return emit(opened);
+        console.log(opened.opened ? `Opened KeepPlain on ${opened.file}${opened.line ? `:${opened.line}${opened.to ? `-${opened.to}` : ''}` : ''}.` : `${opened.url}\n${[opened.launch.command, ...opened.launch.args].map((a) => (/[\s"&]/.test(a) ? JSON.stringify(a) : a)).join(' ')}`);
+        return;
+    }
     // The daily usage report's actions.blame, with the person's yes (lib/usage-metrics.mjs): the app's Blame screen runs
     // this command too, so the app leaves this action to it.
     (await import('./lib/usage-metrics.mjs')).usageCount(credentialsHome(), 'actions', 'blame');

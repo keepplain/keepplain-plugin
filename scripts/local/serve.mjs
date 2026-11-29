@@ -486,10 +486,12 @@
  *   its turns as kept (compressed) and its lines' ids: attributed in all; shared, the rest of the file (the words for
  *   search, the grouping, free pages), which is not any one session's.
  *   memory: {bytes, records}.
- *   worktree (new 29.11.2026): {bytes, sessions, intervals}: what the git snapshots saw change between sessions' turns
- *   (tree.db), kept for good beside the index: it lives on after the snapshots go (14 days) and through every rebuild
- *   and clear of the index, and is what Blame's lines by an agent's command or by hand come from. Its own line on the
- *   Storage screen; a clear of it loses those answers for good. The keeping time takes a session's part with it.
+ *   worktree (new 29.11.2026): {bytes, sessions, intervals, cleared}: what the git snapshots saw change between
+ *   sessions' turns (tree.db), kept for good beside the index: it lives on after the snapshots go (14 days) and through
+ *   every rebuild and clear of the index, and is what Blame's lines by an agent's command or by hand come from. Its own
+ *   line on the Storage screen; a clear of it loses those answers for good (cleared: the sessions whose part was
+ *   cleared, each kept as having had snapshots, so Blame says snapshots "cleared", not false; a session read again
+ *   while its snapshots are still there has its part back). The keeping time takes a session's part with it.
  *   snapshots, readers: {bytes, files, sessions, agents: PartAgents, projects: PartProjects, not_indexed: {sessions,
  *   files, bytes}}: each file is its session's (by its name); agent and project as the index has that session. A
  *   reader's files are by agent always (their folder says), a snapshot's only when its session is in the index; what the
@@ -509,7 +511,9 @@
  * storage.clear {parts: ["index" | "snapshots" | "readers" | "worktree"]} → {cleared: [{part, bytes, files, failed}], usage}. Removes
  *   those parts of KeepPlain's copies (above: what comes back and what does not), and answers with storage.usage as it
  *   is after. bytes: what it gave back (the index is emptied in place and made small: other programs hold it open);
- *   failed: files that could not be removed (held open by a session writing them now). The one answer here that takes
+ *   failed: files that could not be removed (held open by a session writing them now). "worktree" alone empties
+ *   tree.db of what the snapshots saw and keeps which sessions had snapshots (usage.parts.worktree.cleared); with
+ *   "index" too (everything), tree.db goes whole. The one answer here that takes
  *   seconds (3.5 s for a 480 MB index): show the person it is going on. "memory", or anything else, is
  *   refused (-32602). The index is not cleared while an index run holds it: -32004 why indexing. Show storage.usage first:
  *   index.gone is what a clear of the index loses for good.
@@ -720,7 +724,11 @@
  *   not_in_edits
  *   (the agents' edits and snapshots of its commit, or since the last commit, wrote other lines; snapshots: whether
  *   the sessions of its scope had snapshots at all: true, and none saw it change (changed outside every session's
- *   turns, or by a program); false, nothing to tell by, so never "by hand"), cut (an edit's diff is kept only in part: not checked),
+ *   turns, or by a program); false, nothing to tell by, so never "by hand"; "cleared" (new 29.11.2026), they had,
+ *   and what they saw the person cleared (storage.clear "worktree"), so whether they held the line is not known: not
+ *   "no snapshots"), cut (an edit's diff is kept only in part: not checked; also, new 29.11.2026, a line of a commit
+ *   no session made when an interval of the snapshots in its window has its diff cut: the file changed then, the line
+ *   put to nobody, last that interval),
  *   withheld (the file may hold secrets: its edits' content is not kept), before_index (its commit is older than
  *   kept_since: KeepPlain held no sessions of the project when it was written), no_session (no session behind its
  *   commit, in the time the index holds), session_gone (its trailer names a session not on this computer),
@@ -732,10 +740,11 @@
  *   "the agent wrote = 3, the file has = 4"); with cut, the edit cut short.
  *   Edit: {key, session, agent, title, cursor (the session's turn of the edit; open the session there: sessions.turns
  *   {id, cursor}), subagent?: {id, name, cursor (its own turn: sessions.subagent)}, path (the name it had then), op,
- *   at, own, found_by (as its commit's CommitSession; edits_before also for an edit of another session in the commit's
+ *   at, own, found_by (always one of these for an edit that holds a line; as its commit's CommitSession; edits_before also for an edit of another session in the commit's
  *   time, where its trailer's session wrote no such line: a session that committed what its side sessions wrote;
  *   snapshots_before (new 29.11.2026) for what the git snapshots saw change in an interval of a session's in that same
- *   time, not an edit (also for a commit no session is known to have made, sessions [], and with by_hand,
+ *   time, not an edit (also for a commit no session is known to have made, sessions [], for a line put to another
+ *   session's command, seen_in, which the commit does not name, and with by_hand,
  *   between_turns, during_turns): show it apart from edits_before, "found by what the snapshots saw", not "by an
  *   edit"; the site gives no such answer, its edits_before having no snapshots of that time to look in;
  *   after_last_commit for one not committed yet, by a session of this working tree), request: {cursor, text, at (when

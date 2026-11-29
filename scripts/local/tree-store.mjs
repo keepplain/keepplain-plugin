@@ -33,15 +33,20 @@ import { packJson, unpackJson } from './store.mjs';
 
 export const treePath = (home) => join(home, 'tree.db');
 
-/** This store's own schema: a new one is made to carry the old one's facts, never to empty them. */
-const TREE_SCHEMA = 1;
+/**
+ * This store's own schema: a new one is made to carry the old one's facts, never to empty them. 2 (29.11.2026):
+ * sessions.cleared_at, when the person cleared what the snapshots saw (Storage), the session's count of snapshots
+ * kept: it had snapshots, what they saw is gone (until it is read again from snapshots still there).
+ */
+const TREE_SCHEMA = 2;
 
 const TABLES = `
 create table if not exists sessions (
     session text primary key,
     snapshots integer,
     root text,
-    seen_at integer not null
+    seen_at integer not null,
+    cleared_at integer
 );
 create table if not exists intervals (
     id integer primary key,
@@ -83,6 +88,8 @@ export async function openTree(home, { readonly = false } = {}) {
     db.exec('pragma busy_timeout = 5000; pragma journal_mode = wal; pragma synchronous = normal; pragma foreign_keys = on;');
     if (db.query('pragma user_version').get().user_version !== TREE_SCHEMA) {
         db.exec(TABLES);
+        // From 1: the column added, the facts kept.
+        if (!db.query('pragma table_info(sessions)').all().some((c) => c.name === 'cleared_at')) db.exec('alter table sessions add column cleared_at integer');
         db.exec(`pragma user_version = ${TREE_SCHEMA}`);
     }
 
@@ -96,7 +103,8 @@ export async function openTree(home, { readonly = false } = {}) {
 export function recordTree(tree, session, got, scan) {
     const now = Date.now();
     tree.transaction(() => {
-        tree.query('insert into sessions (session, snapshots, root, seen_at) values (?, ?, ?, ?) on conflict (session) do update set snapshots = max(coalesce(sessions.snapshots, 0), excluded.snapshots), root = excluded.root, seen_at = excluded.seen_at')
+        // Read from its snapshots again: what a clear took is back.
+        tree.query('insert into sessions (session, snapshots, root, seen_at) values (?, ?, ?, ?) on conflict (session) do update set snapshots = max(coalesce(sessions.snapshots, 0), excluded.snapshots), root = excluded.root, seen_at = excluded.seen_at, cleared_at = null')
             .run(session, got.snapshots ?? null, got.root ?? null, now);
         const add = tree.query('insert or ignore into intervals (session, base, from_at, from_kind, to_at, to_kind, seen_at) values (?, ?, ?, ?, ?, ?, ?)');
         const id = tree.query('select id from intervals where session = ? and from_at = ? and to_at = ?');
@@ -121,13 +129,13 @@ export function recordTree(tree, session, got, scan) {
  * additions, deletions, truncated, withheld, diff}]}]}, the oldest first; null when the store has none of it.
  */
 export function treeFacts(tree, session) {
-    const s = tree.query('select snapshots, root from sessions where session = ?').get(session);
+    const s = tree.query('select snapshots, root, cleared_at from sessions where session = ?').get(session);
     const intervals = tree.query('select * from intervals where session = ? order by from_at, to_at').all(session);
     if (!s && !intervals.length) return null;
     const files = tree.query('select * from files where interval = ? order by rowid');
 
     return {
-        snapshots: s?.snapshots ?? null, root: s?.root ?? null,
+        snapshots: s?.snapshots ?? null, root: s?.root ?? null, ...(s?.cleared_at ? { cleared: true } : {}),
         intervals: intervals.map((i) => ({
             base: i.base, from: i.from_at, from_kind: i.from_kind, to: i.to_at, to_kind: i.to_kind,
             changes: files.all(i.id).map((f) => ({
@@ -147,18 +155,43 @@ export function forgetTree(tree, ids) {
             tree.query('delete from sessions where session = ?').run(id);
         }
     })();
-    // The file made small, so the Storage screen's worktree part is what is left (as the index, compact): when another
-    // process reads it now, at the next time.
-    if (gone) {
-        try {
-            tree.exec('vacuum');
-            tree.query('pragma wal_checkpoint(truncate)').get();
-        } catch {
-            // busy: kept for the next pruning
-        }
-    }
+    if (gone) compactTree(tree);
 
     return gone;
+}
+
+/**
+ * The person's clear of what the snapshots saw (Storage, worktree): every interval and file goes; each session stays,
+ * with its count of snapshots and when it was cleared, so Blame tells "it had snapshots, what they saw is cleared"
+ * from "it had none", through a rebuild of the index too. A session read again while its snapshots are still there
+ * (14 days) has its facts back (recordTree). How many intervals went.
+ */
+export function clearFacts(tree, now = Date.now()) {
+    let gone = 0;
+    tree.transaction(() => {
+        gone = tree.query('delete from intervals').run().changes;
+        tree.query('update sessions set cleared_at = ?').run(now);
+    })();
+    compactTree(tree);
+
+    return gone;
+}
+
+/** The sessions whose facts the person cleared and no reading brought back: a Set of ids. */
+export function clearedSessions(tree) {
+    if (!tree || !tree.query('pragma table_info(sessions)').all().some((c) => c.name === 'cleared_at')) return new Set();
+
+    return new Set(tree.query('select session from sessions where cleared_at is not null').all().map((r) => r.session));
+}
+
+/** The file made small, so the Storage screen's worktree part is what is left (as the index, compact). */
+function compactTree(tree) {
+    try {
+        tree.exec('vacuum');
+        tree.query('pragma wal_checkpoint(truncate)').get();
+    } catch {
+        // another process reads it now: at the next time
+    }
 }
 
 /**
@@ -189,13 +222,17 @@ export function carryTree(index, tree) {
     return carried;
 }
 
-/** The store's size on disk (with its journal), its sessions and intervals; {bytes: 0} when there is none. */
+/**
+ * The store's size on disk (with its journal), its sessions with facts, their intervals, and the sessions whose facts
+ * the person cleared (cleared); {bytes: 0, …} when there is none.
+ */
 export async function treeUsage(home) {
     const bytes = ['', '-wal', '-shm'].reduce((n, x) => n + (statSync(`${treePath(home)}${x}`, { throwIfNoEntry: false })?.size ?? 0), 0);
-    if (!bytes) return { bytes: 0, sessions: 0, intervals: 0 };
+    if (!bytes) return { bytes: 0, sessions: 0, intervals: 0, cleared: 0 };
     const tree = await openTree(home, { readonly: true });
     try {
-        return { bytes, sessions: tree.query('select count(*) as n from sessions').get().n, intervals: tree.query('select count(*) as n from intervals').get().n };
+        const cleared = clearedSessions(tree).size;
+        return { bytes, sessions: tree.query('select count(*) as n from sessions').get().n - cleared, intervals: tree.query('select count(*) as n from intervals').get().n, cleared };
     } finally {
         tree.close();
     }

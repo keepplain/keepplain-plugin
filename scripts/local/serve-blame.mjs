@@ -44,6 +44,17 @@ async function load() {
 
 const iso = (s) => (s === null || s === undefined ? null : new Date(s * 1000).toISOString());
 
+/** The sessions whose facts of the snapshots the person cleared (tree-store.mjs): a Set, empty without a store. */
+async function clearedOf(home) {
+    const { clearedSessions, openTree } = await import('./tree-store.mjs');
+    const tree = await openTree(home, { readonly: true });
+    try {
+        return clearedSessions(tree);
+    } finally {
+        tree?.close();
+    }
+}
+
 function lineNumber(p, name) {
     const v = p[name];
     if (v === undefined || v === null) return null;
@@ -129,7 +140,7 @@ export const BLAME_METHODS = {
             // The person reads their own sessions here: the texts as kept (visible), not as an agent is given them.
             const r = await lookUp(kept.read, {
                 ask: async (body) => blameAnswer(db, body, { show: visible }),
-                edits: async (result, context) => blameEdits(db, result, context, { show: visible, keepFrom: keepCutoff(s.home) }),
+                edits: async (result, context) => blameEdits(db, result, context, { show: visible, keepFrom: keepCutoff(s.home), cleared: await clearedOf(s.home) }),
                 // A trailer naming a session the index does not hold, whose file is on this computer: not read yet (an
                 // index run going on, or one to come), not gone.
                 local: (id) => {

@@ -18,8 +18,9 @@
  *   worktree   tree.db: what the git snapshots saw change between a session's turns (tree-store.mjs), kept after the
  *              snapshots go (14 days) and through every rebuild and clear of the index, for Blame's lines an agent wrote
  *              by a command or the person by hand. Not read back from anywhere once the snapshots are gone: a clear of it
- *              takes those answers for good (and what the index made of it with them). The index's keeping time takes a
- *              session's facts with it.
+ *              takes those answers for good (and what the index made of it with them), each session kept with its count
+ *              of snapshots and when it was cleared, so Blame tells cleared from none; cleared with the index, the file
+ *              goes whole. The index's keeping time takes a session's facts with it.
  *   other      the program itself (bin, plugin), settings and sign-in, logs, and small files the hooks keep. Not cleared.
  */
 import { existsSync, lstatSync, readdirSync, rmSync, statSync } from 'node:fs';
@@ -30,7 +31,7 @@ import { modelName, PRICES_PATH, priceEntry, priceKey, priceOf, priceTable, pric
 import { RpcError } from './rpc.mjs';
 import { agentName, catalog, closeIndex, heldIndex, index as builtIndex, program, runUnderway, runView, watchRuns } from './serve-index.mjs';
 import { clearIndex, dbPath, openStore } from './store.mjs';
-import { treePath, treeUsage } from './tree-store.mjs';
+import { clearFacts, openTree, treePath, treeUsage } from './tree-store.mjs';
 import { countsOf, KEYS as USAGE_KEYS, LONG_KEYS, recountDue } from './usage-hours.mjs';
 
 const HOUR = 3_600_000;
@@ -241,16 +242,32 @@ function emptyFolder(dir) {
  * agent's command by them, and the sessions' counts of snapshots. Gone for good: the snapshots of all but the last 14
  * days are gone too. -32004 while an index run holds the index.
  */
-async function clearTheTree(s) {
+async function clearTheTree(s, { all = false } = {}) {
     const file = treePath(s.home);
     const done = { bytes: 0, files: 0, failed: 0 };
     const { takeLock, releaseLock } = await import('./index.mjs');
     if (!takeLock(s.home)) throw new RpcError(-32004, 'An index run is going on: clear this once it is over.', { why: 'indexing', run: runView(s.home) });
     try {
+        // The index's copies of the facts go; its count of each session's snapshots stays: they were taken.
         const db = existsSync(dbPath(s.home)) ? await heldIndex(s) : null;
         db?.transaction(() => {
-            db.exec("delete from tree_changes; delete from changes where basis = 'snapshot'; update sessions set snapshots = null where snapshots is not null");
+            db.exec("delete from tree_changes; delete from changes where basis = 'snapshot'");
         })();
+        // With the index (everything cleared): the store's files too. Alone: its facts, each session kept with its count
+        // and when it was cleared (tree-store.mjs, clearFacts), so Blame says "cleared", not "no snapshots".
+        if (!all && existsSync(file)) {
+            const size = () => DB_FILES.reduce((n, x) => n + (statSync(`${file}${x}`, { throwIfNoEntry: false })?.size ?? 0), 0);
+            const before = size();
+            const tree = await openTree(s.home);
+            try {
+                clearFacts(tree);
+            } finally {
+                tree.close();
+            }
+            done.bytes = Math.max(0, before - size());
+            done.files = 1;
+            return done;
+        }
         for (const x of DB_FILES) {
             const part = `${file}${x}`;
             const bytes = statSync(part, { throwIfNoEntry: false })?.size ?? 0;
@@ -618,7 +635,7 @@ export const STORAGE_METHODS = {
             if (wrong) throw new RpcError(-32602, `"${wrong}" cannot be cleared: parts are ${CLEARABLE.join(', ')}.`);
             const cleared = [];
             for (const part of CLEARABLE.filter((x) => parts.includes(x))) {
-                const done = part === 'index' ? await clearTheIndex(s) : part === 'worktree' ? await clearTheTree(s) : emptyFolder(join(s.home, part));
+                const done = part === 'index' ? await clearTheIndex(s) : part === 'worktree' ? await clearTheTree(s, { all: parts.includes('index') }) : emptyFolder(join(s.home, part));
                 cleared.push({ part, ...done });
             }
 

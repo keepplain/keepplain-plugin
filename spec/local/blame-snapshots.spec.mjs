@@ -6,7 +6,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -102,6 +102,7 @@ const ready = (async () => {
     write('sub.ts', ['// Sub.', 'export const SUB = 1;']);
     write('subcmd.ts', ['// Subcmd.', 'export const SUBCMD = 1;']);
     write('hand.ts', ['// Hand.', 'export const HAND = 1;']);
+    write('py.ts', ['// Py.', 'export const PY = 1;']);
     git(['add', '-A']);
     git(['commit', '-q', '-m', 'Payments']);
 
@@ -112,6 +113,7 @@ const ready = (async () => {
     snap('prompt', T0 + 1 * H);
     write('pay.ts', ['// Payments.', 'const LIMIT = 3;', 'const RETRIES = 5;', 'export function pay(order) {', '  return order.total;', '}']);
     write('hand.ts', ['// Hand.', '// before the snapshots', 'export const HAND = 2;']);
+    write('py.ts', ['// Py.', 'export const PY = 2;']);
     // Session B, in the same working tree, from before A's stop: its agent changes another file by a command.
     snap('start', T0 + 1 * H + 50_000, B);
     snap('prompt', T0 + 1 * H + 60_000, B);
@@ -149,7 +151,7 @@ const ready = (async () => {
     // A commit by hand of that file, naming no session: its lines are found in what the snapshots saw in its window.
     const at = new Date(T0 + 2.87 * H).toISOString();
     git(['add', 'big.ts', 'loose.ts']);
-    execFileSync('git', ['-c', 'user.name=Olga', '-c', 'user.email=olga@example.com', '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', `Loose values\n\nAgent-Session: ${A}`, '--', 'loose.ts'], { cwd: repo, env: { ...process.env, GIT_AUTHOR_DATE: at, GIT_COMMITTER_DATE: at }, stdio: 'ignore' });
+    execFileSync('git', ['-c', 'user.name=Olga', '-c', 'user.email=olga@example.com', '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', `Loose values\n\nAgent-Session: ${A}`, '--', 'loose.ts', 'extra.ts'], { cwd: repo, env: { ...process.env, GIT_AUTHOR_DATE: at, GIT_COMMITTER_DATE: at }, stdio: 'ignore' });
     execFileSync('git', ['-c', 'user.name=Olga', '-c', 'user.email=olga@example.com', '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'Hand values', '--', 'hand.ts', 'big.ts'], { cwd: repo, env: { ...process.env, GIT_AUTHOR_DATE: at, GIT_COMMITTER_DATE: at }, stdio: 'ignore' });
     // After the last snapshot, a line nobody's snapshot or edit saw.
     write('pay.ts', [...readFileSync(file('pay.ts'), 'utf8').replace(/\n$/, '').split('\n'), '// reviewed']);
@@ -158,6 +160,8 @@ const ready = (async () => {
         { at: T0 + 1 * H + 1000, prompt: ASK_COMMAND, say: 'Raising RETRIES with sed.' },
         { at: T0 + 1 * H + 2000, call: { name: 'Bash', input: { command: "sed -i 's/RETRIES = 3/RETRIES = 5/' pay.ts" }, result: '' } },
         { at: T0 + 1 * H + 2500, call: { name: 'Bash', input: { command: "sed -i 's/HAND = 1/HAND = 2/' hand.ts" }, result: '' } },
+        // A Python script from a heredoc after a cd, writing the file by a variable with more arguments.
+        { at: T0 + 1 * H + 2700, call: { name: 'Bash', input: { command: `cd ${repo.replace(/\\/g, '/')}; python - <<'EOF'\np='py.ts'\ns=open(p,encoding='utf-8').read()\nopen(p,'w',encoding='utf-8',newline='').write(s.replace('PY = 1','PY = 2'))\nEOF` }, result: '' } },
         { at: T0 + 1 * H + 3000, say: 'Done.' },
         { at: T0 + 2 * H + 1000, prompt: ASK_EDIT, say: 'Logging before the call.' },
         { at: T0 + 2 * H + 2000, call: log },
@@ -263,6 +267,10 @@ test('a line the agent wrote by a command it ran: its session, its request, the 
     assert.match(e.command.text, /sed -i/);
     // The command as it was typed, and what its text says of the file.
     assert.deepEqual([e.command.command, e.command.writes], ["sed -i 's/RETRIES = 3/RETRIES = 5/' pay.ts", 'writes']);
+    // A script after a cd (cd there; python - <<EOF) that writes it: the agent's too, though B was at work then.
+    const py = await blame('py.ts');
+    const p = py.edits[py.at('export const PY = 2;').edit];
+    assert.deepEqual([p?.session, p?.basis, p?.command?.writes], [A, 'snapshot', 'writes']);
     const files = await app.ok('sessions.files', { id: A });
     assert.deepEqual(files.files.find((f) => f.path === 'pay.ts').by_command, true);
 });
@@ -309,6 +317,8 @@ test('a session of another folder at work between the agent\'s turns: never "by 
     const extra = await blame('extra.ts');
     const e = extra.edits[extra.at('export const EXTRA = 2;').edit];
     assert.deepEqual([e?.session, e?.basis, e?.seen_in, e?.command?.writes], [C, 'snapshot', A, 'writes']);
+    // Committed under A's trailer, C not named by the commit: C found by what A's snapshots saw.
+    assert.equal(e.found_by, 'snapshots_before');
 });
 
 test('an agent\'s command that only reads the file while another session is at work: who changed it is not known, and it is not among the agent\'s changes', { timeout: 120_000 }, async () => {
@@ -357,7 +367,10 @@ test('a commit by hand naming no session: its lines from what the snapshots saw 
     // taken for the person's (by hand) as the rest of the diff's.
     const big = await blame('big.ts');
     assert.equal(big.at('export const BIG_1 = 1;').none, 'between_turns');
-    assert.equal(big.at('export const BIG_390 = 390;').none, 'no_session');
+    // Past the cut of that interval's diff: cut, naming the interval (when the file changed, whose snapshots saw it),
+    // the line put to nobody.
+    const past = big.at('export const BIG_390 = 390;');
+    assert.deepEqual([past.edit, past.none, big.edits[past.last?.edit]?.between?.from, big.edits[past.last?.edit]?.found_by], [null, 'cut', new Date(Math.floor((T0 + 2.5 * H + 60_000) / 1000) * 1000).toISOString(), 'snapshots_before']);
 });
 
 test('a file the person made while another session was at work, its diff cut: its lines past the cut not taken for the person\'s', { timeout: 120_000 }, async () => {
@@ -422,6 +435,44 @@ const treeCounts = async () => {
         tree.close();
     }
 };
+
+test('what the snapshots saw cleared by the person: said apart from no snapshots, through a rebuild; back when read again from snapshots still there', { timeout: 180_000 }, async () => {
+    await ready;
+    // The store as it is, put back at the end for the tests after this one.
+    const keep = `${join(home, 'tree.db')}.keep`;
+    const t = await openTree(home);
+    t.query('pragma wal_checkpoint(truncate)').get();
+    t.close();
+    copyFileSync(join(home, 'tree.db'), keep);
+    try {
+        const was = await blame('pay.ts');
+        assert.equal(was.at('// reviewed').snapshots, true);
+        const other = (await blame('other.ts'));
+        assert.equal(other.edits[other.at('export const OTHER = 2;').edit]?.basis, 'snapshot');
+        const cleared = await app.ok('storage.clear', { parts: ['worktree'] });
+        assert.ok(cleared.usage.parts.worktree.cleared > 0, 'its sessions kept, as cleared');
+        assert.equal(cleared.usage.parts.worktree.intervals, 0);
+        // A had snapshots: what they saw is cleared, not "none".
+        assert.equal((await blame('pay.ts')).at('// reviewed').snapshots, 'cleared');
+        // Not committed, no edit since the last commit: the working tree's sessions' snapshots cleared too.
+        const third = (await blame('third.ts')).at('export const THIRD = 2;');
+        assert.deepEqual([third.none, third.snapshots], ['uncommitted', 'cleared']);
+        // A commit no session made: the snapshots of its window cleared, said beside no_session.
+        const hand = (await blame('hand.ts')).at('export const HAND = 2;');
+        assert.deepEqual([hand.none, hand.snapshots], ['no_session', 'cleared']);
+        // A rebuild of the index: A's snapshots are gone (a test above took them), so A is still cleared; B's are there
+        // (younger than 14 days), so what they saw is read again and back.
+        await indexAll({ home, env, now: T0 + 3 * H, rebuild: true });
+        assert.equal((await blame('pay.ts')).at('// reviewed').snapshots, 'cleared', 'its snapshots gone: still cleared');
+        const back = await blame('other.ts');
+        assert.deepEqual([back.edits[back.at('export const OTHER = 2;').edit]?.session, back.edits[back.at('export const OTHER = 2;').edit]?.basis], [B, 'snapshot']);
+        assert.equal((await app.ok('storage.usage')).parts.worktree.cleared, 1, 'B no longer cleared, A still');
+    } finally {
+        for (const x of ['', '-wal', '-shm']) rmSync(join(home, `tree.db${x}`), { force: true });
+        renameSync(keep, join(home, 'tree.db'));
+        await indexAll({ home, env, now: T0 + 3 * H, rebuild: true });
+    }
+});
 
 test('what the snapshots saw outlives the index: Blame says the same after a rebuild and after a new schema, the snapshots gone, and the facts are written once', { timeout: 180_000 }, async () => {
     await ready;

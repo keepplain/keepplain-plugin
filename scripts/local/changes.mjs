@@ -177,13 +177,15 @@ const SCRIPT_WRITES = /open\([^)]*['"][wax]b?\+?['"]|write_text|write_bytes|writ
 /** A command line's heredocs taken out: the rest, and each body with the line that opens it. */
 function heredocs(text) {
     let rest = '';
-    let line = '';
+    // The part of the command line so far (since the last ;, &&, || or |): what opens a heredoc is the command of its own
+    // part, not of the line (cd there; python - <<EOF).
+    let part = '';
     let quote = null;
     let tags = [];
     const bodies = [];
     const put = (s) => {
         rest += s;
-        line += s;
+        part += s;
     };
     for (let i = 0; i < text.length; i++) {
         const c = text[i];
@@ -198,14 +200,14 @@ function heredocs(text) {
         else if (text.startsWith('<<', i) && text[i + 2] !== '<' && text[i - 1] !== '<' && /^<<-?\s*(['"]?)[A-Za-z_]\w*\1/.test(text.slice(i, i + 80))) {
             // A heredoc's opening, outside quotes (a quoted << is a script's own); <<< is a here-string.
             const m = /^<<-?\s*(['"]?)([A-Za-z_]\w*)\1/.exec(text.slice(i, i + 80));
-            tags.push(m[2]);
             put(m[0]);
+            tags.push({ tag: m[2], head: part.trim() });
             i += m[0].length - 1;
         } else if (c === '\n' && tags.length) {
             // The bodies after the line that opens them (two on one line, cat <<A <<B: one after the other).
             rest += c;
             let at = i + 1;
-            for (const tag of tags) {
+            for (const { tag, head } of tags) {
                 const body = [];
                 while (at <= text.length) {
                     const end = text.indexOf('\n', at);
@@ -214,15 +216,18 @@ function heredocs(text) {
                     if (l.trim() === tag) break;
                     body.push(l);
                 }
-                bodies.push({ head: line, body: body.join('\n') });
+                bodies.push({ head, body: body.join('\n') });
             }
             tags = [];
-            line = '';
+            part = '';
             i = at - 1;
         } else if (c === '\n') {
             rest += c;
-            line = '';
-        } else put(c);
+            part = '';
+        } else {
+            put(c);
+            if (c === ';' || c === '|' || c === '&') part = '';
+        }
     }
 
     return { rest, bodies };
