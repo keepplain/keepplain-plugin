@@ -148,6 +148,207 @@ function changeOf(turn, committing, printed) {
 /** Whether a turn is the agent's call of a tool that runs a shell command (SHELL_TOOLS). */
 export const isShellCall = (turn) => Boolean(turn?.call) && SHELL_TOOLS.has(String(turn.call).toLowerCase().split(/__|[/:]/).pop());
 
+/** The command of a shell call as typed: its input's command (or cmd), else the call's text after the tool's name. */
+export function shellCommand(turn) {
+    const text = String(turn?.text ?? '');
+    const brace = text.indexOf('{');
+    if (brace >= 0) {
+        try {
+            const input = JSON.parse(text.slice(brace));
+            const value = input?.command ?? input?.cmd ?? input?.CommandLine ?? null;
+            if (value !== null) return Array.isArray(value) ? value.filter((v) => typeof v === 'string').join(' ') : String(value);
+        } catch {
+            // input cut short: the raw text
+        }
+    }
+
+    return text.replace(/^\S+\s*/, '');
+}
+
+/** Commands that only read what they are given (the first word of each part of a command line). */
+const READERS = /^(grep|rg|egrep|cat|head|tail|less|more|wc|ls|stat|file|diff|sort|uniq|cut|tr|echo|printf|test|\[|find|cd|pwd|true|which|type|node --check|php -l|git (diff|log|show|status|blame|ls-files|grep|rev-parse)|sed -n|awk)\b/;
+const escape = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/** A program that runs a script: given inline (-c, -e), from a heredoc, or from a file. */
+const INTERPRETER = /^(?:\w+=\S*\s+)*(?:\S*[\\/])?(?:python3?|py|node|bun|deno|ruby|php|perl|bash|sh|zsh|pwsh|powershell)(?:\.exe)?(?=\s|$)/;
+/** What in a script writes a file: Python's open(…, "w"), write_text, Node's writeFileSync, PHP's file_put_contents. */
+const SCRIPT_WRITES = /open\([^)]*['"][wax]b?\+?['"]|write_text|write_bytes|writeFileSync|writeFile\(|appendFileSync|file_put_contents|WriteAllText|Set-Content/;
+
+/** A command line's heredocs taken out: the rest, and each body with the line that opens it. */
+function heredocs(text) {
+    let rest = '';
+    let line = '';
+    let quote = null;
+    let tags = [];
+    const bodies = [];
+    const put = (s) => {
+        rest += s;
+        line += s;
+    };
+    for (let i = 0; i < text.length; i++) {
+        const c = text[i];
+        if (quote) {
+            put(c);
+            if (c === '\\' && quote === '"') put(text[++i] ?? '');
+            else if (c === quote) quote = null;
+        } else if (c === "'" || c === '"') {
+            quote = c;
+            put(c);
+        } else if (c === '\\') put(c + (text[++i] ?? ''));
+        else if (text.startsWith('<<', i) && text[i + 2] !== '<' && text[i - 1] !== '<' && /^<<-?\s*(['"]?)[A-Za-z_]\w*\1/.test(text.slice(i, i + 80))) {
+            // A heredoc's opening, outside quotes (a quoted << is a script's own); <<< is a here-string.
+            const m = /^<<-?\s*(['"]?)([A-Za-z_]\w*)\1/.exec(text.slice(i, i + 80));
+            tags.push(m[2]);
+            put(m[0]);
+            i += m[0].length - 1;
+        } else if (c === '\n' && tags.length) {
+            // The bodies after the line that opens them (two on one line, cat <<A <<B: one after the other).
+            rest += c;
+            let at = i + 1;
+            for (const tag of tags) {
+                const body = [];
+                while (at <= text.length) {
+                    const end = text.indexOf('\n', at);
+                    const l = text.slice(at, end < 0 ? text.length : end);
+                    at = end < 0 ? text.length + 1 : end + 1;
+                    if (l.trim() === tag) break;
+                    body.push(l);
+                }
+                bodies.push({ head: line, body: body.join('\n') });
+            }
+            tags = [];
+            line = '';
+            i = at - 1;
+        } else if (c === '\n') {
+            rest += c;
+            line = '';
+        } else put(c);
+    }
+
+    return { rest, bodies };
+}
+
+/** The parts of a command line (between &&, ||, ;, | and line ends), not split inside quotes. */
+function commandParts(text) {
+    const parts = [];
+    let part = '';
+    let quote = null;
+    for (let i = 0; i < text.length; i++) {
+        const c = text[i];
+        if (quote) {
+            part += c;
+            if (c === '\\' && quote === '"') part += text[++i] ?? '';
+            else if (c === quote) quote = null;
+        } else if (c === "'" || c === '"') {
+            quote = c;
+            part += c;
+        } else if (c === '\\') part += c + (text[++i] ?? '');
+        else if (text.startsWith('&&', i) || text.startsWith('||', i)) {
+            parts.push(part);
+            part = '';
+            i++;
+        } else if (c === ';' || c === '|' || c === '\n') {
+            parts.push(part);
+            part = '';
+        } else part += c;
+    }
+    parts.push(part);
+
+    return parts.map((p) => p.trim()).filter(Boolean);
+}
+
+/**
+ * Whether a script writes the file named $file (a pattern): its path, as a whole string of the script, written by
+ * open(…, "w"), writeFileSync or Path(…).write_text; held in a variable that is written so; or given to a function of
+ * the script's own when the script writes. Only naming it (in a text it puts into another file, an import) is not.
+ */
+function scriptWrites(body, file) {
+    const path = `['"\`](?:[^'"\`\\s]*[\\\\/])?${file}['"\`]`;
+    const into = (what) => new RegExp(`(?:\\bopen|io\\.open|codecs\\.open)\\(\\s*${what}\\s*,\\s*(?:mode\\s*=\\s*)?['"][wax]|(?:writeFileSync|writeFile|appendFileSync|file_put_contents|WriteAllText)\\(\\s*${what}|Path\\(\\s*${what}\\s*\\)\\.write_(?:text|bytes)`);
+    if (into(path).test(body)) return true;
+    for (const m of body.matchAll(new RegExp(`(?<![\\w$])([A-Za-z_$][\\w$]*)\\s*=\\s*(?:Path\\(\\s*)?${path}`, 'g'))) {
+        const v = escape(m[1]);
+        if (into(`${v}\\b`).test(body) || new RegExp(`(?<![\\w$])${v}\\.write_(?:text|bytes)`).test(body)) return true;
+    }
+    for (const m of body.matchAll(new RegExp(`(?<![\\w$.])([A-Za-z_$][\\w$]*)\\(\\s*${path}`, 'g'))) {
+        const f = escape(m[1]);
+        if (/^(open|readFileSync|readFile|existsSync|statSync|require|Path|print|join|resolve)$/.test(m[1])) continue;
+        const defined = new RegExp(`\\bdef\\s+${f}\\s*\\(|\\bfunction\\s+${f}\\s*\\(|(?<![\\w$])${f}\\s*=\\s*(?:async\\s*)?(?:\\([^)]*\\)|[\\w$]+)\\s*=>`);
+        if (defined.test(body) && SCRIPT_WRITES.test(body)) return true;
+    }
+
+    return false;
+}
+
+/**
+ * Whether a shell command, by its text, writes the file named $name: 'writes' (a redirection or tee into it, sed -i or
+ * perl -pi given it after their expression, a copy or move onto it, a formatter's write, a checkout or restore of it,
+ * PowerShell's Set-Content, or a script that writes it by its path: scriptWrites), 'names' (it names the file and every
+ * part that does only reads it, or only says it in a text it writes into another file), 'unknown' (it names the file
+ * otherwise: a script or a program that may or may not write it). null when it does not name it. The parts are taken
+ * as the shell takes them: a quoted ; or | does not end one, a heredoc's text is not a command.
+ */
+export function commandWrites(command, name) {
+    const text = String(command ?? '');
+    if (!name) return null;
+    const file = escape(name);
+    // The name as a word of the command: "pay.ts", "src/pay.ts", "'pay.ts'"; not "repay.ts" nor "pay.ts.bak".
+    const named = new RegExp(`(^|[^A-Za-z0-9_.-])${file}($|[^A-Za-z0-9_-])`);
+    if (!named.test(text)) return null;
+    const { rest, bodies } = heredocs(text);
+    const parts = commandParts(rest);
+    // A heredoc's text is a script when a program reads it (python - <<EOF), or when it is put into a file that a part
+    // of the same command runs (cat > fix.py <<EOF … && python fix.py); otherwise it is a file's text, which writes
+    // only that file.
+    const scripts = [];
+    for (const { head, body } of bodies) {
+        const into = /\b(?:cat|tee)\b[^<]*?>?\s*['"]?([^\s'"<>]+)['"]?\s*<</.exec(head)?.[1];
+        const ran = into && parts.some((p) => INTERPRETER.test(p) && p.includes(into.split(/[\\/]/).at(-1)));
+        // A shell's heredoc is a command line itself.
+        if (/^(?:\S*[\\/])?(?:bash|sh|zsh)(?:\.exe)?(?=\s|$)/.test(head.trim()) && commandWrites(body, name) === 'writes') return 'writes';
+        if (INTERPRETER.test(head.trim()) || ran) scripts.push(body);
+    }
+    if (scripts.some((s) => scriptWrites(s, file))) return 'writes';
+    let script = scripts.some((s) => named.test(s));
+    // Parts known to only read it: a sed -i whose expression names it, a copy from it.
+    const reads = new Set();
+    for (const p of parts) {
+        if (!named.test(p)) continue;
+        // A script given inline: python -c, node -e, bun -e, php -r.
+        const inline = INTERPRETER.test(p) && /\s(?:-c|-e|-r|--eval|-Command)\s+('[^']*'|"(?:[^"\\]|\\.)*")/.exec(p);
+        if (inline) {
+            if (scriptWrites(inline[1].slice(1, -1).replace(/\\(["$`\\])/g, '$1'), file)) return 'writes';
+            script = true;
+            continue;
+        }
+        // A redirection into it, or tee: outside the part's quoted texts (the quotes of a path kept).
+        const bare = p.replace(/'[^']*\s[^']*'|"(?:[^"\\]|\\.)*\s(?:[^"\\]|\\.)*"/g, '""');
+        if (new RegExp(`>>?\\s*["']?[^\\s"'&|;]*${file}`).test(bare) || (/^tee\b/.test(p) && named.test(bare))) return 'writes';
+        // sed -i and perl -pi write the files after their expression, not what the expression says.
+        const inPlace = /^(?:sed\s+(?:-[a-zA-Z]*i\S*|--in-place\S*)|perl\s+-[a-zA-Z]*i\S*)(?:\s+-[a-zA-Z]+)*\s+(?:-e\s+)?('[^']*'|"(?:[^"\\]|\\.)*"|\S+)([\s\S]*)$/.exec(p);
+        if (inPlace) {
+            if (named.test(inPlace[2])) return 'writes';
+            reads.add(p);
+            continue;
+        }
+        // A copy or a move onto it: its last argument.
+        const copy = /^(?:cp|mv|Copy-Item|Move-Item)\b([\s\S]*)$/.exec(p);
+        if (copy) {
+            if (named.test(copy[1].trim().split(/\s+/).at(-1) ?? '')) return 'writes';
+            reads.add(p);
+            continue;
+        }
+        // A formatter that writes, not one that checks (pint --test, black --check, php-cs-fixer --dry-run).
+        if (/\bprettier\b.*--write|\beslint\b.*--fix|\bgofmt\b.*\s-w\b/.test(p)) return 'writes';
+        if (/\b(pint|black|php-cs-fixer|ruff\s+format)\b/.test(p) && !/--(test|check|dry-run|diff)\b/.test(p)) return 'writes';
+        if (/\bgit\s+(checkout|restore)\b|\b(Set-Content|Out-File|Add-Content)\b/.test(p)) return 'writes';
+    }
+
+    if (script) return 'unknown';
+
+    return parts.every((p) => !named.test(p) || reads.has(p) || READERS.test(p.replace(/^(\w+=\S*\s+)+/, ''))) ? 'names' : 'unknown';
+}
+
 /** WorkMemory::gitCommitOf: the command of the agent's shell call running git commit, or null. */
 export function gitCommitOf(turn) {
     if (!turn.call) return null;

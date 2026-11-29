@@ -23,11 +23,13 @@
  * later edit's "}" written elsewhere (measured on this computer's index, 29.11.2026: one bound line in ten).
  * The edits of a scope are the agents' calls (changes) and what the plugin's git snapshots saw change between the
  * session's turns (tree_changes, schema 21), each ordered by when it began: an edit inside an interval is later than
- * what the snapshot at its start held. A snapshot sees the whole working tree, where sessions run side by side: what
- * one saw change may be another's work. So a call's edit holding the line at that time wins over a snapshot's change,
- * and another session's interval wins over this one's (or over the person's) when a command of that session's agent
- * there names the file. A change the snapshots put to the person (between the agent's stop and their next prompt)
- * that no agent wrote at that time makes the line by_hand.
+ * what the snapshot at its start held. A snapshot sees the whole working tree, which sessions of any folder write into
+ * (side by side in it, or a sync run from another repository): what one saw change may be another's work. So a call's
+ * edit holding the line at that time wins over a snapshot's change; the change is this session's agent's only when a
+ * command of its (or a subagent's) there writes the file by its text (changes.mjs, commandWrites), or no other session
+ * of this computer was at work then; when one other session at work ran a command that writes the file, it is that
+ * session's; else who did it is not known: between_turns (the person's interval), during_turns (the agent's), with the
+ * sessions at work (others). by_hand only for the person's interval with no session at work at all.
  * A line no edit holds says why (none): not_in_edits, the agents' edits and snapshots in its scope wrote other lines
  * (snapshots says whether its sessions had any: true, it changed outside every session's turns or by a program; false,
  * by hand or by a command, nothing tells which); cut, an edit's diff is kept only in part (300 lines, 20 000 characters) and the line may be in the rest;
@@ -38,7 +40,7 @@
  * not_in_edits or cut, last: the edit of its scope that wrote at this place, and with not_in_edits what it wrote
  * there (wrote), when its runs say where.
  */
-import { gitPath } from './changes.mjs';
+import { commandWrites, gitPath, isShellCall, requestBefore, shellCommand } from './changes.mjs';
 import { REWORK_DAYS, subagentName, subagentOf, turnsOf } from './memory.mjs';
 import { readable } from './safety.mjs';
 import { unpackJson } from './store.mjs';
@@ -65,6 +67,34 @@ const seconds = (iso) => {
     return Number.isFinite(ms) ? Math.floor(ms / 1000) : null;
 };
 const slash = (path) => String(path ?? '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+
+/**
+ * What another session's shell command says of a file of this working tree ($path from its $root), as commandWrites:
+ * by the file's whole path as typed (slashes, backslashes, Git Bash's /f/…); or, for a session of this working tree
+ * that moves nowhere (no cd), by its path from that session's folder. Its name alone may be another file of that name
+ * (a memory folder's notes beside the docs, another clone): not this one. The best of what they say.
+ */
+function otherWrites(typed, path, root, cwd) {
+    const text = String(typed ?? '');
+    const lower = text.toLowerCase();
+    const file = `${root}/${slash(path)}`;
+    const rank = { writes: 0, unknown: 1, names: 2 };
+    let best = null;
+    const say = (w) => {
+        if (w && (best === null || rank[w] < rank[best])) best = w;
+    };
+    for (const form of new Set([file, file.replace(/\//g, '\\'), file.replace(/\//g, '\\\\'), file.replace(/^([a-z]):/, '/$1')])) {
+        const at = lower.indexOf(form);
+        if (at >= 0) say(commandWrites(text, text.slice(at, at + form.length)));
+    }
+    const dir = slash(cwd);
+    if (dir && (file === dir || file.startsWith(`${dir}/`)) && !/(^|[\s;&|(])(cd|pushd|popd|Set-Location)(\s|$)/i.test(text)) {
+        const from = String(path).replace(/\\/g, '/');
+        say(commandWrites(text, from.slice(from.length - (file.length - dir.length - 1))));
+    }
+
+    return best;
+}
 
 /** The hunks of a diff, each with its new side in order ([{text, added}]) and its lines as kept. A patch without @@ (a new file) is one hunk. */
 export function hunksOf(diff) {
@@ -288,13 +318,53 @@ export function blameEdits(db, result, context, { show = readable, keepFrom = nu
     // Whether a session of this working tree after its last commit had snapshots: lines not committed that none saw.
     // Who else worked in a session's folder, and when: the person's change between a session's turns is theirs only when
     // no other session of that working tree was going on then.
-    const working = project ? db.query('select id, cwd, coalesce(started_at, source_mtime) as s, coalesce(ended_at, started_at, source_mtime) as t from sessions where project = ?').all(project) : [];
-    const alone = (row) => !working.some((w) => w.id !== row.session && w.cwd && slash(w.cwd) === slash(row.cwd) && w.s <= (row.at ?? 0) * 1000 && w.t >= (row.from_at ?? 0) * 1000);
+    // Who else was at work while a snapshot saw a file change: the sessions of this computer, of any folder (a sync run
+    // from another repository writes into this one), whose agent (or a subagent of theirs) had a turn in the interval.
+    // Each with whether its turns there name the file or the working tree's folder, and its command there that writes
+    // the file by its text (otherWrites: by the file's whole path, a name alone being maybe another file).
+    const folder = slash(result.root).split('/').pop();
+    const whoElse = new Map();
+    const othersOf = (row) => {
+        if (whoElse.has(row.id)) return whoElse.get(row.id);
+        const [from, to] = [(row.from_at ?? 0) * 1000, (row.at ?? 0) * 1000];
+        const name = String(row.value).split('/').pop();
+        const found = [];
+        for (const s of db.query('select id, agent, title, first_prompt, cwd from sessions where id != ? and coalesce(started_at, source_mtime) <= ? and coalesce(ended_at, started_at, source_mtime) >= ?').all(row.session, to, from)) {
+            const turns = turnsOf(db, s.id);
+            const active = turns.map((t, cursor) => ({ t, cursor })).filter(({ t }) => t.role !== 'user' && typeof t.at === 'number' && t.at >= from && t.at <= to);
+            const subActive = db.query("select head from subagents where session = ? and kind = 'subagent'").all(s.id)
+                .some((r) => during(JSON.parse(r.head), from, to));
+            if (!active.length && !subActive) continue;
+            // A path in a call's text, as typed or escaped in its JSON: one or two backslashes, or slashes.
+            const text = (t) => String(t.text ?? '').replace(/\\+/g, '/').toLowerCase();
+            const names = active.some(({ t }) => text(t).includes(String(row.value).toLowerCase()) || text(t).includes(name.toLowerCase())) ? 'path'
+                : active.some(({ t }) => text(t).includes(folder.toLowerCase())) ? 'folder' : null;
+            const wrote = active.filter(({ t }) => isShellCall(t) && otherWrites(shellCommand(t), row.value, root, s.cwd) === 'writes').at(-1) ?? null;
+            found.push({ id: s.id, agent: s.agent, title: s.title || String(s.first_prompt ?? '').split('\n').find((l) => l.trim())?.trim().slice(0, 120) || null, names, writes: Boolean(wrote), command: wrote ? wrote.cursor : null });
+        }
+        // Those whose turns name the file first, then the working tree's folder.
+        const rank = { path: 0, folder: 1 };
+        found.sort((x, y) => (rank[x.names] ?? 2) - (rank[y.names] ?? 2));
+        whoElse.set(row.id, found);
+        return found;
+    };
     const hereSnapshots = project ? db.query('select cwd, snapshots, coalesce(ended_at, started_at, source_mtime) as at from sessions where project = ? and snapshots > 0').all(project).some((r) => here(r) && r.at > lastCommit * 1000) : false;
 
     // The scope of each commit's lines, and of the lines not committed: {first, then}. A line is looked for in the
     // edits of its commit's sessions first; one none of them wrote, in the other edits of the file in the commit's time
     // (edits_before): a commit its trailer puts to the session that made it, whose code its side sessions wrote.
+    // The change a snapshot of one session saw, as the work of another session at work then whose command writes the
+    // file: that session's, at that command's turn, with its request; seen_in, the session whose snapshots saw it.
+    const asOther = (e, writer) => {
+        const turns = turnsOf(db, writer.id);
+        const [requestCursor, request] = requestBefore(turns, writer.command);
+        return {
+            ...e, row: {
+                ...e.row, id: `${e.row.id}@${writer.id}`, session: writer.id, session_agent: writer.agent, title: writer.title, first_prompt: null, cwd: null,
+                cursor: writer.command, request_cursor: requestCursor, request, by: 'agent', command: writer.command, command_agent: null, writes: 'writes', seen_in: e.row.session,
+            },
+        };
+    };
     const scopes = new Map();
     const scopeOf = (sha) => {
         if (scopes.has(sha)) return scopes.get(sha);
@@ -342,11 +412,21 @@ export function blameEdits(db, result, context, { show = readable, keepFrom = nu
         if (chosen?.row.tree) {
             const [from, to] = [(chosen.row.from_at ?? 0) - SLACK_S, (chosen.row.at ?? 0) + SLACK_S];
             const during = (e) => e !== chosen && e.claims.get(i) && !e.claims.get(i).several && (e.row.at ?? e.row.turn_at ?? 0) >= from && (e.row.order_at ?? 0) <= to;
-            // Another session's interval counts when its agent ran a command there that names the file.
-            const ran = (e) => e.row.tree && e.row.by === 'agent' && e.row.command !== null && e.row.command !== undefined;
+            // Another session's interval counts when its agent ran a command there that writes the file by its text.
+            const ran = (e) => e.row.tree && e.row.by === 'agent' && e.row.writes === 'writes';
             const rival = scope.find((e) => during(e) && !e.row.tree)
                 ?? (chosen.row.by === 'human' || !ran(chosen) ? scope.find((e) => during(e) && e.row.session !== chosen.row.session && ran(e)) : null);
             if (rival) chosen = rival;
+            else if (!ran(chosen)) {
+                // No command of this session's writes the file. Another session at work then, of any folder, whose command
+                // there writes it: its work, as this session's snapshots saw it. Others at work and none writes it: who did is
+                // not known (between_turns for the person's interval, during_turns for the agent's). Nobody else: this
+                // session's agent, or the person.
+                const others = othersOf(chosen.row);
+                const writers = others.filter((o) => o.writes);
+                if (writers.length === 1) chosen = asOther(chosen, writers[0]);
+                else if (others.length) return { edit: chosen, verdict: chosen.row.by === 'human' ? 'between_turns' : 'during_turns', others, match: chosen.claims.get(i).several ? 'repeated' : 'text', hunk: chosen.claims.get(i).hunk };
+            }
         }
         // How the edit's session was found: by the commit (blameAnswer's found_by), in the commit's time, or as an edit
         // after the last commit.
@@ -385,7 +465,7 @@ export function blameEdits(db, result, context, { show = readable, keepFrom = nu
             return null;
         };
         const [up, down] = [side(-1), side(1)];
-        if (up && down && up.edit === down.edit) out[i] = { edit: up.edit, by: up.by, match: 'neighbors', hunk: up.hunk };
+        if (up && down && up.edit === down.edit && up.verdict === down.verdict) out[i] = { ...up, match: 'neighbors' };
     });
 
     // The edits the lines name, described once; their keys are stable for one reading of the index.
@@ -399,8 +479,13 @@ export function blameEdits(db, result, context, { show = readable, keepFrom = nu
         if (o.edit) {
             const key = keyOf(o.edit, o.by);
             edits[key].lines++;
-            // The person changed it, between the agent's stop and their next prompt (the git snapshots saw it).
-            if (o.edit.row.by === 'human') return { edit: null, none: alone(o.edit.row) ? 'by_hand' : 'between_turns', hand: key, match: o.match, hunk: o.hunk };
+            // The git snapshots saw it change, and who did is not known: others were at work then.
+            if (o.verdict) {
+                edits[key].others = o.others.map(({ id, agent, title, names }) => ({ id, agent, title: title ? show(title) : null, names }));
+                return { edit: null, none: o.verdict, hand: key, match: o.match, hunk: o.hunk };
+            }
+            // The person changed it, between the agent's stop and their next prompt, and no session was at work then.
+            if (o.edit.row.by === 'human') return { edit: null, none: 'by_hand', hand: key, match: o.match, hunk: o.hunk };
             return { edit: key, match: o.match, hunk: o.hunk };
         }
         return { edit: null, none: o.none, ...(o.snapshots !== undefined ? { snapshots: o.snapshots } : {}), ...(o.last ? { last: { edit: keyOf(o.last, o.by), ...(o.wrote !== undefined ? { wrote: show(o.wrote) } : {}) } } : {}) };
@@ -425,7 +510,7 @@ function describe(db, e, key, foundBy, show) {
         request: requestOf(row, turns, show, db.query("select p.id, coalesce(p.title, p.first_prompt) as title from sessions s join sessions p on p.id = s.parent where s.id = ?").get(row.session)), then: row.by === 'human' ? null : thenOf(row, turns, show), prompts: turns.filter(isPrompt).length, said,
         // What the git snapshots saw (tree_changes): who changed it, in which interval, and the command of the agent's
         // there that names the file, when one does.
-        ...(row.tree ? { by: row.by === 'human' ? 'person' : 'agent', between: { from: iso(row.from_at), to: iso(row.at) }, ...(row.by === 'agent' ? { command: commandOf(turns, row, show) } : {}) } : {}),
+        ...(row.tree ? { by: row.by === 'human' ? 'person' : 'agent', between: { from: iso(row.from_at), to: iso(row.at) }, ...(row.by === 'agent' ? { command: commandOf(db, turns, row, show) } : {}), subagents: subagentsDuring(db, row, show), ...(row.seen_in ? { seen_in: row.seen_in } : {}) } : {}),
         // The hunks at the file's lines now with their lines; one none of the file holds, its header alone (a long edit
         // elsewhere in the file would make the answer heavy): sessions.turns has the whole diff.
         hunks: e.hunks.map((h, k) => {
@@ -444,10 +529,45 @@ function describe(db, e, key, foundBy, show) {
 const iso = (s) => (s === null || s === undefined ? null : new Date(s * 1000).toISOString());
 
 /** The agent's last shell call in a snapshot's interval that names the file (tree_changes.command): {cursor, text} (cut short), or null. */
-function commandOf(turns, row, show) {
-    const t = row.command === null || row.command === undefined ? null : turns[row.command];
+function commandOf(db, turns, row, show) {
+    // A subagent's command has the session's turn that started the subagent, null when no call of the session is known
+    // to have (the subagent then found by its own turns).
+    if ((row.command === null || row.command === undefined) && !row.command_agent) return null;
+    const name = String(row.value).split('/').pop();
+    let t = turns[row.command];
+    let sub = null;
+    // A subagent's command: found again in its own turns in the interval, one that writes the file first.
+    if (row.command_agent) {
+        const [from, to] = [(row.from_at ?? 0) * 1000 - 2000, (row.at ?? 0) * 1000 + 2000];
+        const own = (subagentOf(db, row.session, row.command_agent)?.turns ?? []).map((x, cursor) => ({ x, cursor }))
+            .filter(({ x }) => typeof x.at === 'number' && x.at >= from && x.at <= to && isShellCall(x) && commandWrites(shellCommand(x), name));
+        const found = own.filter(({ x }) => commandWrites(shellCommand(x), name) === 'writes').at(-1) ?? own.at(-1) ?? null;
+        if (!found) return null;
+        t = found.x;
+        sub = { id: row.command_agent, cursor: found.cursor };
+    }
+    if (!t) return null;
+    const typed = shellCommand(t);
 
-    return t ? { cursor: row.command, text: show(String(t.text ?? '').slice(0, 300)) } : null;
+    return { cursor: row.command ?? null, ...(sub ? { subagent: sub } : {}), text: show(String(t.text ?? '').slice(0, 300)), command: show(typed.slice(0, 2000)), writes: commandWrites(typed, name) ?? 'unknown' };
+}
+
+/** The session's subagents at work in an interval of its snapshots: [{id, name}]. */
+function subagentsDuring(db, row, show) {
+    const [from, to] = [(row.from_at ?? 0) * 1000, (row.at ?? 0) * 1000];
+
+    return db.query("select id, head from subagents where session = ? and kind = 'subagent'").all(row.session)
+        .map((r) => ({ id: r.id, head: JSON.parse(r.head) }))
+        .filter(({ head }) => during(head, from, to))
+        .map(({ id, head }) => ({ id, name: show(subagentName(head)) }));
+}
+
+/** Whether a subagent (its head: started, ended, in ms) was at work between $from and $to (ms). */
+function during(head, from, to) {
+    const ms = (v) => (typeof v === 'number' ? v : Date.parse(v ?? ''));
+    const [started, ended] = [ms(head.started), ms(head.ended ?? head.started)];
+
+    return started <= to && ended >= from;
 }
 
 /** How the session of an edit of a commit's lines was found: as blameAnswer found it for the commit. */

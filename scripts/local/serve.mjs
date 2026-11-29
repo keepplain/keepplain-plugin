@@ -480,12 +480,16 @@
  * PartAgents: [{agent, agent_name, sessions, files?, bytes}]; PartProjects: [{project: IndexProject|null, sessions,
  *   files?, bytes}] (project null: sessions in no project). The biggest first.
  *
- * storage.usage {} → {home, total, parts: {index, memory, snapshots, readers, other}, at, ms}: bytes on disk, by part.
+ * storage.usage {} → {home, total, parts: {index, memory, snapshots, readers, worktree, other}, at, ms}: bytes on disk, by part.
  *   index: {bytes (the file with its journal), sessions, gone (sessions whose agent's file is no longer on this computer:
  *   what a clear loses for good), attributed, shared, agents: PartAgents, projects: PartProjects}. A session's bytes are
  *   its turns as kept (compressed) and its lines' ids: attributed in all; shared, the rest of the file (the words for
  *   search, the grouping, free pages), which is not any one session's.
  *   memory: {bytes, records}.
+ *   worktree (new 29.11.2026): {bytes, sessions, intervals}: what the git snapshots saw change between sessions' turns
+ *   (tree.db), kept for good beside the index: it lives on after the snapshots go (14 days) and through every rebuild
+ *   and clear of the index, and is what Blame's lines by an agent's command or by hand come from. Its own line on the
+ *   Storage screen; a clear of it loses those answers for good. The keeping time takes a session's part with it.
  *   snapshots, readers: {bytes, files, sessions, agents: PartAgents, projects: PartProjects, not_indexed: {sessions,
  *   files, bytes}}: each file is its session's (by its name); agent and project as the index has that session. A
  *   reader's files are by agent always (their folder says), a snapshot's only when its session is in the index; what the
@@ -497,11 +501,12 @@
  *   a session: days null (the default), every session; otherwise a session whose file last changed more than that many
  *   days ago goes from the index, and is not read into it again until its agent writes to it again (or the time is
  *   changed). choices: what each choice would take out of the index now (sessions, and the bytes of their turns), for
- *   the person to see before choosing. Only the index is kept by this time: the memory's records and their quotes stay,
- *   and so do the agents' files. pruning: the time is being applied now (storage.pruned follows).
+ *   the person to see before choosing. Only the index is kept by this time, and with a session the worktree part's facts of
+ *   it go too: the memory's records and their quotes stay, and so do the agents' files. pruning: the time is being
+ *   applied now (storage.pruned follows).
  *
  * Decisions of the storage (the person's; refused with -32001 in an agent's environment):
- * storage.clear {parts: ["index" | "snapshots" | "readers"]} → {cleared: [{part, bytes, files, failed}], usage}. Removes
+ * storage.clear {parts: ["index" | "snapshots" | "readers" | "worktree"]} → {cleared: [{part, bytes, files, failed}], usage}. Removes
  *   those parts of KeepPlain's copies (above: what comes back and what does not), and answers with storage.usage as it
  *   is after. bytes: what it gave back (the index is emptied in place and made small: other programs hold it open);
  *   failed: files that could not be removed (held open by a session writing them now). The one answer here that takes
@@ -697,12 +702,18 @@
  *       lines in ten of a diff cut on purpose were the edit's; the others changed after it, none was another edit's).
  *   hunk: which of edit.hunks holds it. An edit is an edit of the agent's (a call: Edit, Write, a patch, a subagent's)
  *   or, new 29.11.2026 (schema 21), what the plugin's git snapshots saw change between the session's turns (basis
- *   "snapshot"): a call's edit at the same place wins, and so does another session's edit at that time, or its
- *   snapshot's when a command of its names the file (sessions run side by side in one working tree, and a snapshot
- *   sees all of it). none, why no edit: by_hand (the snapshots saw the person change it, between the agent's stop and
- *   their next prompt, no agent did at that time and no other session of that working tree was going on then: hand is
- *   that change, an Edit with by "person"), between_turns (the same, but another session of that working tree was going
- *   on then: by hand, or by that session's agent in a way no edit or command of its shows; hand as with by_hand),
+ *   "snapshot"): a call's edit at the same place wins, and so does another session's edit at that time. Changed
+ *   29.11.2026 (schema 22): a snapshot sees the whole working tree, which sessions of any folder write into (a sync run
+ *   from another repository), so its change is this session's agent's only when a command of its (or a subagent's)
+ *   there writes the file by its text (command.writes "writes"), or no other session of this computer was at work in
+ *   the interval; when exactly one other session at work ran a command that writes the file by its text, the change
+ *   is that session's (seen_in: the session whose snapshots saw it); otherwise who did it is not known. none, why no
+ *   edit: by_hand (the snapshots saw it change between the agent's stop and the person's next prompt, and no session
+ *   of this computer, of any folder, was at work then: hand is that change, an Edit with by "person"), between_turns
+ *   (the same interval, others at work: by hand or by one of them), during_turns (the agent's own interval, no command
+ *   of its writing the file, others at work: its agent or one of them); with both, hand is the change and its others:
+ *   [{id, agent, title, names: "path" | "folder" | null}] the sessions at work then (names: their turns there name the
+ *   file, or the working tree's folder), for "by hand, or one of: …".
  *   not_in_edits
  *   (the agents' edits and snapshots of its commit, or since the last commit, wrote other lines; snapshots: whether
  *   the sessions of its scope had snapshots at all: true, and none saw it change (changed outside every session's
@@ -738,8 +749,16 @@
  *   content), unconfirmed? (the tool's answer did not say it applied), basis?: "call" (read from the call, not from
  *   what the tool did) | "snapshot" (what the git snapshots saw), additions, deletions, lines (how many of the file's
  *   lines it holds now)}; and from the snapshots: by: agent | person, between: {from, to} (the two snapshots, ISO),
- *   command (agent): {cursor, text}|null, the agent's last shell call in the interval that names the file (null: none
- *   did, the snapshot alone says the file changed then); cursor is the agent's last turn in the interval, or for the
+ *   command (agent): {cursor, subagent?: {id, cursor} (a subagent's: its own turn), text (the call, cut short),
+ *   command (as it was typed, up to 2000 characters), writes: "writes" (its text writes the file: a redirection or tee
+ *   into it, sed -i given it after the expression, a copy onto it, a formatter's write and not its check, a script that
+ *   writes it by its path) | "names" (it names the file, and only reads it or says it in a text it writes elsewhere) |
+ *   "unknown" (it names it otherwise: a script or program that may write it)}|null, the agent's shell call in the
+ *   interval that names
+ *   the file, one that writes it first (null: none named it); subagents: [{id, name}] the session's subagents at work
+ *   in the interval (an edit of theirs that holds the line wins over the snapshot, as the session's own); seen_in?: the
+ *   session whose snapshots saw a change put to another session's command; others (with between_turns, during_turns)
+ *   as above. cursor is the agent's last turn in the interval (the command's, for another session's), or for the
  *   person's change the prompt it led to (request then is that prompt; said and then null). Its key names it for this
  *   answer only.
  * changes.recent {project?: key, limit?: 1..200 (default 30)} → {files: [{path, project: Project, file: absolute

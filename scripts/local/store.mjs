@@ -29,18 +29,24 @@
  *     "unknown", a file written over whose old content is not known; unconfirmed 1, the tool's answer did not say it
  *     applied); additions, deletions: the lines a file's change added and removed (its diff's counts, whole even when
  *     the diff is cut; null for a commit); basis "snapshot": a file the agent changed between a prompt and its stop that
- *     the git snapshots saw and none of its edits did, by a command of its that names the file, at that command's turn,
+ *     the git snapshots saw and none of its edits did, by a command of its (or a subagent's) that writes the file by its
+ *     text, at that command's turn,
  *     from tree_changes;
  *   - tree_changes: what the plugin's git snapshots (lib/snapshots.mjs) saw change between two of a session's turns,
  *     each file once an interval: by agent (up to a stop, or when the agent wrote in between) or human (between a stop
  *     and the next prompt: the person's own edits); cursor, the turn it is at (the agent's last turn in the interval,
  *     or the prompt the person's edits led to); from_at and at, the interval (seconds); edited 1 when an edit of the
- *     agent's (changes) changed the file in the interval too; command, the turn of the agent's last shell call in the
- *     interval that names the file (null: none did: sessions run side by side in one working tree, and what one's
- *     snapshots saw may be another's or the person's); data, the diff (zstd, checked for secrets as the turns
- *     are), null where it is withheld or too big to read. Kept from the snapshots when the session is read: a
- *     snapshot goes after 14 days, and a session read again after that keeps what was read of it before. A rebuild of
- *     the index (a new schema) reads only the snapshots still there;
+ *     agent's (changes) changed the file in the interval too; command, the turn of the agent's shell call in the
+ *     interval that names the file, one that writes it by its text first (for a subagent's, the turn that started it,
+ *     command_agent its id); writes, what its text says of the file (changes.mjs commandWrites: writes | names |
+ *     unknown; null: no command named it: sessions of any folder write into a working tree, and what one's snapshots
+ *     saw may be another's or the person's); data, the diff (zstd, checked for secrets again as the turns
+ *     are), null where it is withheld or too big to read. Made at each reading of the session from tree.db
+ *     (tree-store.mjs), the facts the snapshots gave, which the indexer writes there first and which live on beside
+ *     the index: through a rebuild, a new schema and a clear of the index, after a snapshot goes (14 days). Only those
+ *     facts are kept there; who changed it, the turn, the request, the command, edited are worked out here each time,
+ *     so a reading by a newer rule answers by it for old lines too. An index of schema 21 or 22 carries its rows
+ *     into tree.db before it is built again (openStore);
  *   - sessions.snapshots: how many snapshots the session had when it was read (null: none, the hooks took none);
  *   - tasks: the pieces of work sessions are grouped into (tasks.mjs);
  *   - usage: the tokens its model calls spent (lib/usage.mjs, as the site counts them), per hour and model: the app's
@@ -141,8 +147,12 @@ import { dirname, join } from 'node:path';
  * "snapshot": the agent's work no edit of its shows, by a command), and how many snapshots a session had
  * (sessions.snapshots); a Cursor session's folder, from its hooks' notes or its transcripts' folder, so its edits are
  * in its project (index.mjs, readSession).
+ * 22: what the snapshots saw is the agent's by a command only when the command writes the file by its text
+ * (tree_changes.writes: writes | names | unknown, changes.mjs commandWrites; command_agent, a subagent's command):
+ * changes with basis snapshot only for those; a subagent's turns count as the agent at work. tree_changes made from
+ * tree.db, the snapshots' facts kept apart from the index (tree-store.mjs), into which an older index's rows are carried.
  */
-export const SCHEMA = 21;
+export const SCHEMA = 22;
 
 /** contentless_delete, which the passages' index needs, came in SQLite 3.43 (macOS 14's own). */
 const OLDEST_SQLITE = [3, 43, 0];
@@ -273,6 +283,8 @@ create table if not exists tree_changes (
     deletions integer,
     edited integer not null default 0,
     command integer,
+    command_agent text,
+    writes text,
     truncated integer not null default 0,
     withheld text,
     data blob
@@ -364,6 +376,19 @@ export async function openStore(file, { readonly = false } = {}) {
     const version = db.query('pragma user_version').get().user_version;
     let rebuilt = false;
     if (version !== SCHEMA) {
+        // What the git snapshots saw, which an index of schema 21 or 22 kept in its tree_changes: into the store that
+        // outlives the index (tree-store.mjs) before this one is emptied. The snapshots of many of those sessions are
+        // gone, and this was their one copy. Not from another program's newer index: its tables are not known here, and
+        // it wrote the store itself.
+        if (version >= 21 && version < SCHEMA) {
+            const { carryTree, openTree } = await import('./tree-store.mjs');
+            const tree = await openTree(dirname(file));
+            try {
+                carryTree(db, tree);
+            } finally {
+                tree.close();
+            }
+        }
         // Older (or another program's newer) index: dropped and built again from the sessions' files. The agents' links
         // are in no file of theirs: carried over.
         db.transaction(() => {

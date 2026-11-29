@@ -336,7 +336,7 @@ function withShown(result, names = {}) {
 const AGENT_NAMES = { 'claude-code': 'Claude Code', codex: 'Codex', cursor: 'Cursor', pi: 'Pi', antigravity: 'Antigravity', copilot: 'Copilot', 'gemini-cli': 'Gemini CLI', windsurf: 'Windsurf', aider: 'Aider' };
 
 /** What a line says when the local index found no agent edit that wrote it, in a commit it found sessions for. */
-const UNBOUND = { not_in_edits: 'no agent edit wrote it', cut: "the agent's edit, cut short", withheld: 'edited, content not kept', by_hand: 'by hand, between turns', between_turns: 'changed between turns' };
+const UNBOUND = { not_in_edits: 'no agent edit wrote it', cut: "the agent's edit, cut short", withheld: 'edited, content not kept', by_hand: 'by hand, between turns', between_turns: 'changed between turns', during_turns: 'changed, by whom not known' };
 
 /**
  * The gutter of one line. With the edits of the local index: an edit's line says its agent and the person's request

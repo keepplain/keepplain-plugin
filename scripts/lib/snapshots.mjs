@@ -345,7 +345,7 @@ export function snapshotIntervals(sessionId, agentTimes = [], dir = snapshotDir(
         const [start, end] = [Date.parse(a.at), Date.parse(b.at)];
         const agentWrote = agentTimes.some((t) => t > start && t <= end);
         const by = (b.kind === 'prompt' || b.kind === 'start') && !agentWrote ? 'human' : 'agent';
-        out.intervals.push({ from: a.at, to: b.at, kind: b.kind, by, changes });
+        out.intervals.push({ from: a.at, to: b.at, from_kind: a.kind, kind: b.kind, by, changes });
     }
 
     return out;

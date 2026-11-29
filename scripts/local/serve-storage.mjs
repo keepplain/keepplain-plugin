@@ -15,6 +15,11 @@
  *   readers    readers/: the sessions of the agents KeepPlain reads through a reader (lib/readers), written as Claude
  *              Code's lines. Written again from the agent's own store whenever its session is listed, as long as the
  *              agent keeps it.
+ *   worktree   tree.db: what the git snapshots saw change between a session's turns (tree-store.mjs), kept after the
+ *              snapshots go (14 days) and through every rebuild and clear of the index, for Blame's lines an agent wrote
+ *              by a command or the person by hand. Not read back from anywhere once the snapshots are gone: a clear of it
+ *              takes those answers for good (and what the index made of it with them). The index's keeping time takes a
+ *              session's facts with it.
  *   other      the program itself (bin, plugin), settings and sign-in, logs, and small files the hooks keep. Not cleared.
  */
 import { existsSync, lstatSync, readdirSync, rmSync, statSync } from 'node:fs';
@@ -25,12 +30,13 @@ import { modelName, PRICES_PATH, priceEntry, priceKey, priceOf, priceTable, pric
 import { RpcError } from './rpc.mjs';
 import { agentName, catalog, closeIndex, heldIndex, index as builtIndex, program, runUnderway, runView, watchRuns } from './serve-index.mjs';
 import { clearIndex, dbPath, openStore } from './store.mjs';
+import { treePath, treeUsage } from './tree-store.mjs';
 import { countsOf, KEYS as USAGE_KEYS, LONG_KEYS, recountDue } from './usage-hours.mjs';
 
 const HOUR = 3_600_000;
 const DAY = 86_400_000;
 /** What "Clear" can take, in the order it is done. */
-export const CLEARABLE = ['index', 'snapshots', 'readers'];
+export const CLEARABLE = ['index', 'snapshots', 'readers', 'worktree'];
 const DB_FILES = ['', '-wal', '-shm'];
 
 /* ── Sizes ── */
@@ -189,8 +195,11 @@ export async function storageUsage(s) {
     const snapshots = byFiles(filesOf(join(home, 'snapshots'), (name) => name.split('.')[0] || null), (f) => byId.get(f.id) ?? null);
     const readers = byFiles(filesOf(join(home, 'readers'), (name) => name.replace(/\.jsonl$/, '')), (f) => byPath.get(f.path) ?? null);
 
+    // What the git snapshots saw, kept beside the index for good (tree-store.mjs).
+    const worktree = await treeUsage(home);
+
     // The rest of the folder, by its entries.
-    const taken = new Set([...DB_FILES.map((x) => `local.db${x}`), ...DB_FILES.map((x) => `memory.db${x}`), 'snapshots', 'readers']);
+    const taken = new Set([...DB_FILES.map((x) => `local.db${x}`), ...DB_FILES.map((x) => `memory.db${x}`), ...DB_FILES.map((x) => `tree.db${x}`), 'snapshots', 'readers']);
     const items = [];
     let names = [];
     try {
@@ -203,8 +212,8 @@ export async function storageUsage(s) {
     const other = { bytes: items.reduce((n, i) => n + i.bytes, 0), items };
 
     return {
-        home, total: index.bytes + memory.bytes + snapshots.bytes + readers.bytes + other.bytes,
-        parts: { index, memory, snapshots, readers, other }, at: new Date().toISOString(), ms: Math.round(performance.now() - t0),
+        home, total: index.bytes + memory.bytes + snapshots.bytes + readers.bytes + worktree.bytes + other.bytes,
+        parts: { index, memory, snapshots, readers, worktree, other }, at: new Date().toISOString(), ms: Math.round(performance.now() - t0),
     };
 }
 
@@ -222,6 +231,40 @@ function emptyFolder(dir) {
             // held open by a session writing it now: it stays
             done.failed++;
         }
+    }
+
+    return done;
+}
+
+/**
+ * Removes what the git snapshots saw (tree.db) and what the index made of it: its tree_changes, the changes put to an
+ * agent's command by them, and the sessions' counts of snapshots. Gone for good: the snapshots of all but the last 14
+ * days are gone too. -32004 while an index run holds the index.
+ */
+async function clearTheTree(s) {
+    const file = treePath(s.home);
+    const done = { bytes: 0, files: 0, failed: 0 };
+    const { takeLock, releaseLock } = await import('./index.mjs');
+    if (!takeLock(s.home)) throw new RpcError(-32004, 'An index run is going on: clear this once it is over.', { why: 'indexing', run: runView(s.home) });
+    try {
+        const db = existsSync(dbPath(s.home)) ? await heldIndex(s) : null;
+        db?.transaction(() => {
+            db.exec("delete from tree_changes; delete from changes where basis = 'snapshot'; update sessions set snapshots = null where snapshots is not null");
+        })();
+        for (const x of DB_FILES) {
+            const part = `${file}${x}`;
+            const bytes = statSync(part, { throwIfNoEntry: false })?.size ?? 0;
+            if (!bytes && !existsSync(part)) continue;
+            try {
+                rmSync(part, { force: true });
+                done.bytes += bytes;
+                done.files++;
+            } catch {
+                done.failed++;
+            }
+        }
+    } finally {
+        releaseLock(s.home);
     }
 
     return done;
@@ -575,7 +618,7 @@ export const STORAGE_METHODS = {
             if (wrong) throw new RpcError(-32602, `"${wrong}" cannot be cleared: parts are ${CLEARABLE.join(', ')}.`);
             const cleared = [];
             for (const part of CLEARABLE.filter((x) => parts.includes(x))) {
-                const done = part === 'index' ? await clearTheIndex(s) : emptyFolder(join(s.home, part));
+                const done = part === 'index' ? await clearTheIndex(s) : part === 'worktree' ? await clearTheTree(s) : emptyFolder(join(s.home, part));
                 cleared.push({ part, ...done });
             }
 

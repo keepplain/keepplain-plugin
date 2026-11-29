@@ -41,8 +41,9 @@ import { sessionSubagents, subagentTurnCount, transcriptTurns, unplacedSubagents
 import { UsageCounter } from '../lib/usage.mjs';
 import { usageCount } from '../lib/usage-metrics.mjs';
 import { keepCutoff, keepDays } from './cli.mjs';
-import { changesOf, gitPath, isShellCall, requestBefore, subagentChanges } from './changes.mjs';
+import { changesOf, commandWrites, gitPath, isShellCall, requestBefore, shellCommand, subagentChanges } from './changes.mjs';
 import { snapshotDir, snapshotIntervals } from '../lib/snapshots.mjs';
+import { forgetTree, openTree, recordTree, treeFacts } from './tree-store.mjs';
 import { codexParent, linkSessions, readAppSessions, scratchpadOwner, StartCalls, startCursors, startedByUnnamed } from './children.mjs';
 import { agentOf, chainSubagents, countSubagents, readSubagentLines, slimmedSubagents, subagentFiles, subagentIds, subagentMessages } from '../lib/subagents.mjs';
 import { clearIndex, dbPath, openStore, packJson, packTurns, unpackJson, unpackTurns, upgraded, upgradeOf } from './store.mjs';
@@ -207,6 +208,8 @@ export async function indexAll({ home, env = process.env, now = Date.now(), sess
     // reads (memory-records.mjs, verifyCitations), and the grouping keeps the person's answers on doubtful tasks
     // (tasks.mjs). It is a file of its own; a session never read into it is left alone.
     const memory = await openMemoryIfAny(home);
+    // What the git snapshots saw, kept beside the index for good (tree-store.mjs): written and read by every run.
+    const tree = await openTree(home);
     const scope = sessions ? 'sessions' : 'all';
     // What the run is doing, for the app; not by the queue's second round (again), which would hide the run it follows.
     const say = (st) => {
@@ -219,7 +222,7 @@ export async function indexAll({ home, env = process.env, now = Date.now(), sess
     const prices = priceTable(home).models;
     try {
         if (rebuild) clearIndex(db);
-        if (cutoff !== null) counts.removed = pruneIndex(db, cutoff);
+        if (cutoff !== null) counts.removed = pruneIndex(db, cutoff, tree);
         const known = new Map(db.query('select id, source_mtime, source_size, subagents, sub_bytes from sessions').all().map((r) => [r.id, r]));
         // The index emptied by an update of the program (store.mjs, upgradeOf): this run of everything reads it all
         // again, and says so (Run.upgrade); its end, all of it read, takes the note away.
@@ -253,7 +256,7 @@ export async function indexAll({ home, env = process.env, now = Date.now(), sess
                 counts.unchanged++;
             } else {
                 try {
-                    await indexSession(db, s, { stat, titles, projects, memory, prices, snapshots: join(home, 'snapshots') });
+                    await indexSession(db, s, { stat, titles, projects, memory, prices, snapshots: join(home, 'snapshots'), tree });
                     counts.indexed++;
                 } catch (e) {
                     counts.failed++;
@@ -286,12 +289,12 @@ export async function indexAll({ home, env = process.env, now = Date.now(), sess
         }
         // The sessions agents' hooks left while this run held the index (indexAll, busy): those whose file changed since
         // it was read, read now.
-        counts.indexed += await readQueued(db, home, { env, now, cutoff, titles, projects, memory, prices, state });
+        counts.indexed += await readQueued(db, home, { env, now, cutoff, titles, projects, memory, prices, state, tree });
         // A keeping time the person set while this run went (storage.keep answered busy: this run applies it): read again
         // at its end, so it is applied now, the sessions this run read too, not at the next run.
         const late = keepCutoff(home, Date.now());
         if (late !== null && (cutoff === null || late > cutoff)) {
-            counts.removed += pruneIndex(db, late);
+            counts.removed += pruneIndex(db, late, tree);
             state.removed = counts.removed;
         }
         if (memory) await bindQuotes(db, memory);
@@ -311,6 +314,7 @@ export async function indexAll({ home, env = process.env, now = Date.now(), sess
     } finally {
         db.close();
         memory?.close();
+        tree.close();
         releaseLock(home);
     }
     // A hook that met the lock just before it was let go, and found it held once more: its session waits in the queue,
@@ -339,7 +343,7 @@ function queue(home, sessions) {
  * until the queue stays empty. The queue is taken by renaming it, so a hook writing meanwhile starts a new one, read
  * in the next round. How many it read.
  */
-async function readQueued(db, home, { env, now, cutoff, titles, projects, memory, prices, state }) {
+async function readQueued(db, home, { env, now, cutoff, titles, projects, memory, prices, state, tree }) {
     let read = 0;
     for (let round = 0; round < 5 && existsSync(queueFile(home)); round++) {
         const taken = `${queueFile(home)}.${process.pid}`;
@@ -365,7 +369,7 @@ async function readQueued(db, home, { env, now, cutoff, titles, projects, memory
             const was = db.query('select source_mtime, source_size, subagents, sub_bytes from sessions where id = ?').get(s.id);
             if (!stat || unchanged(was, stat, s)) continue;
             try {
-                await indexSession(db, s, { stat, titles, projects, memory, prices, snapshots: join(home, 'snapshots') });
+                await indexSession(db, s, { stat, titles, projects, memory, prices, snapshots: join(home, 'snapshots'), tree });
                 read++;
             } catch (e) {
                 state.last_error = `${s.agent} ${s.id}: ${e?.message ?? e}`;
@@ -393,8 +397,10 @@ function kept(s, cutoff) {
  * person set. Only the index's copy goes: the agents' files are left as they are, and the memory (memory.db) keeps its
  * records and their quotes, a file of its own. How many went; the caller groups the tasks again.
  */
-export function pruneIndex(db, cutoff) {
+export function pruneIndex(db, cutoff, tree = null) {
     const old = db.query('select id from sessions where source_mtime < ?').all(cutoff).map((r) => r.id);
+    // What their snapshots saw goes with them (tree-store.mjs).
+    if (tree && old.length) forgetTree(tree, old);
     for (let i = 0; i < old.length; i += 100) {
         db.transaction(() => {
             for (const id of old.slice(i, i + 100)) forget(db, id);
@@ -438,9 +444,11 @@ export async function pruneOld({ home, now = Date.now(), wait = 0 } = {}) {
     const t0 = Date.now();
     let db = null;
     let memory = null;
+    let tree = null;
     try {
         ({ db } = await openStore(dbPath(home)));
-        const removed = pruneIndex(db, cutoff);
+        tree = await openTree(home);
+        const removed = pruneIndex(db, cutoff, tree);
         if (removed) {
             linkSessions(db);
             memory = await openMemoryIfAny(home);
@@ -452,6 +460,7 @@ export async function pruneOld({ home, now = Date.now(), wait = 0 } = {}) {
     } finally {
         db?.close();
         memory?.close();
+        tree?.close();
         releaseLock(home);
     }
 }
@@ -523,7 +532,7 @@ function codexTitles(env) {
  * continues (the first build met them out of order, or this one was read again) is read again after it ($follow), to
  * leave out what it copied and show the version an edit went back on.
  */
-export async function indexSession(db, s, { stat = statSync(s.path), titles = new Map(), projects = new Map(), memory = null, follow = true, prices = null, snapshots = snapshotDir() } = {}) {
+export async function indexSession(db, s, { stat = statSync(s.path), titles = new Map(), projects = new Map(), memory = null, follow = true, prices = null, snapshots = snapshotDir(), tree = null } = {}) {
     const t0 = Date.now();
     const read = await readSession(s, { earlier: (first) => earlierOf(db, s.id, first), prices });
     // Codex's name for a thread is read from its own index, not the session's file: checked here, as the file's is there.
@@ -575,9 +584,9 @@ export async function indexSession(db, s, { stat = statSync(s.path), titles = ne
     const subPassages = subs.rows.flatMap((r) => (r.view ? passagesOf(r.view.turns).map((p) => ({ ...p, agent: r.id })) : []));
     const subChanges = subs.rows.flatMap((r) => (r.view ? subagentChanges(r.view.turns, read.turns, r.cursor, r.id) : []));
     const subStats = subs.views.length ? (({ calls, files, subagents: n, subagent_calls, subagent_files }) => ({ calls, files, subagents: n, subagent_calls, subagent_files }))(transcriptStats(read.turns, subs.views)) : null;
-    // What the plugin's git snapshots saw change between its turns (readTree). Gone after 14 days: a session read again
-    // after that keeps what was read of them before.
-    const tree = readTree(s.id, read.turns, cwd, [...changes, ...subChanges], snapshots);
+    // What the plugin's git snapshots saw change between its turns (readTree): from the store that keeps their facts for
+    // good (tree-store.mjs), the snapshots themselves gone after 14 days.
+    const seen = readTree(s.id, read.turns, cwd, [...changes, ...subChanges], snapshots, subs.rows.filter((r) => r.view).map((r) => ({ id: r.id, cursor: r.cursor, turns: r.view.turns })), tree);
 
     // This reading of the session: the records' quotes bound to its turns say which reading they are counted in.
     const indexedAt = Date.now();
@@ -585,10 +594,7 @@ export async function indexSession(db, s, { stat = statSync(s.path), titles = ne
         // The link (parent, root) is the whole index's, made after the run (linkSessions): a session read again keeps it
         // meanwhile, so the lists do not lose it while a run goes.
         const link = db.query('select parent, parent_kind, parent_cursor, root from sessions where id = ?').get(s.id);
-        // Snapshots gone (after 14 days) or not readable now (the repository moved, git did not answer): what was read of
-        // them before stays.
-        const before = { rows: db.query('select * from tree_changes where session = ? order by seq').all(s.id), snapshots: db.query('select snapshots from sessions where id = ?').get(s.id)?.snapshots ?? null };
-        const kept = tree?.readable ? tree : before.rows.length || before.snapshots ? before : tree;
+        const kept = seen;
         forget(db, s.id);
         db.query('insert into sessions (id, agent, path, cwd, project, title, first_prompt, first_from, started_at, ended_at, turns, prompts, messages, source_mtime, source_size, indexed_at, index_ms, signals, continues, fork_of, first_uuid, redacted, home_paths, launcher, launcher_kind, spawned, subagents, sub_bytes, sub_stats, parent, parent_kind, parent_cursor, root) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
             .run(s.id, s.agent, s.path, cwd ?? null, project, title, firstPrompt?.slice(0, 2000) ?? null, first?.from ?? null, times.length ? Math.min(...times) : null, times.length ? Math.max(...times) : null, read.turns.length, counted.prompts, counted.messages,
@@ -614,12 +620,14 @@ export async function indexSession(db, s, { stat = statSync(s.path), titles = ne
         for (const c of [...changes, ...subChanges]) change.run(s.id, c.kind, c.value, c.op ?? null, c.own ? 1 : 0, c.cursor ?? null, c.request_cursor ?? null, c.request ?? null, c.turn_at ?? null, c.agent ?? null, c.basis ?? null, c.before ?? null, c.unconfirmed ? 1 : 0, c.additions ?? null, c.deletions ?? null);
         if (kept) {
             db.query('update sessions set snapshots = ? where id = ?').run(kept.snapshots ?? null, s.id);
-            const treeRow = db.query('insert into tree_changes (session, seq, path, op, by, cursor, request_cursor, request, from_at, at, additions, deletions, edited, command, truncated, withheld, data) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)');
+            const treeRow = db.query('insert into tree_changes (session, seq, path, op, by, cursor, request_cursor, request, from_at, at, additions, deletions, edited, command, command_agent, writes, truncated, withheld, data) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)');
             for (const r of kept.rows) {
-                treeRow.run(s.id, r.seq, r.path, r.op ?? null, r.by, r.cursor ?? null, r.request_cursor ?? null, r.request ?? null, r.from_at ?? null, r.at ?? null, r.additions ?? null, r.deletions ?? null, r.edited ? 1 : 0, r.command ?? null, r.truncated ? 1 : 0, r.withheld ?? null, r.data ?? null);
-                // The agent's work no edit of its shows, by a command of its that names the file: among the session's changes
-                // too, once, at that command's turn.
-                if (r.by === 'agent' && !r.edited && r.command !== null && r.command !== undefined) change.run(s.id, 'file', r.path, r.op ?? null, 1, r.command, r.request_cursor ?? null, r.request ?? null, r.at ?? null, null, 'snapshot', null, 0, r.additions ?? null, r.deletions ?? null);
+                treeRow.run(s.id, r.seq, r.path, r.op ?? null, r.by, r.cursor ?? null, r.request_cursor ?? null, r.request ?? null, r.from_at ?? null, r.at ?? null, r.additions ?? null, r.deletions ?? null, r.edited ? 1 : 0, r.command ?? null, r.command_agent ?? null, r.writes ?? null, r.truncated ? 1 : 0, r.withheld ?? null, r.data ?? null);
+                // The agent's work no edit of its shows, by a command of its (or of a subagent's) that writes the file by its
+                // text: among the session's changes too, once, at that command's turn (a subagent no call of the session is
+                // known to have started: at the interval's last turn).
+                const turn = r.command ?? (r.command_agent ? r.cursor : null) ?? null;
+                if (r.by === 'agent' && !r.edited && r.writes === 'writes' && turn !== null) change.run(s.id, 'file', r.path, r.op ?? null, 1, turn, r.request_cursor ?? null, r.request ?? null, r.at ?? null, null, 'snapshot', null, 0, r.additions ?? null, r.deletions ?? null);
             }
         }
         insertUsage(db, s.id, read.usage.rows(stat.mtimeMs));
@@ -667,7 +675,7 @@ export async function indexSession(db, s, { stat = statSync(s.path), titles = ne
             const theirs = await uuidsOf(other.path);
             if (!theirs || !cameFirst(self, theirs)) continue;
             const at = statSync(other.path, { throwIfNoEntry: false });
-            if (at) await indexSession(db, { agent: other.agent, id: other.id, path: other.path, cwd: other.cwd }, { stat: at, titles, projects, memory, follow: false, prices, snapshots });
+            if (at) await indexSession(db, { agent: other.agent, id: other.id, path: other.path, cwd: other.cwd }, { stat: at, titles, projects, memory, follow: false, prices, snapshots, tree });
         }
     }
 }
@@ -999,23 +1007,40 @@ function streamOf(path) {
  * before that turn (changes.mjs), whether an edit of the agent's ($changes, the session's and its subagents') changed
  * the file in the interval too (edited), and its diff checked for secrets as the session's text is, packed.
  */
-export function readTree(id, turns, cwd, changes, dir = snapshotDir()) {
+export function readTree(id, turns, cwd, changes, dir = snapshotDir(), subagents = [], tree = null) {
     // The agent at work: its words, and its calls with their answers (as lib/snapshots.mjs agentTimes reads the lines
-    // with the agent's tool_use, the send's way).
-    const agentTimes = turns.filter((t) => !t.rewound && t.role !== 'user' && typeof t.at === 'number').map((t) => t.at);
-    const got = snapshotIntervals(id, agentTimes, dir);
-    if (!got) return null;
-    const slash = (p) => String(p).replace(/\\/g, '/').replace(/\/+$/, '');
-    const [root, base] = [slash(got.root), slash(cwd ?? got.root)];
-    const same = (a, b) => (process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b);
-    // The session's folder in the repository: its files are kept by their path from there.
-    const prefix = same(root, base) ? '' : same(base.slice(0, root.length + 1), `${root}/`) ? `${base.slice(root.length + 1)}/` : null;
-    if (prefix === null) return { snapshots: got.snapshots, readable: got.readable, rows: [] };
+    // with the agent's tool_use, the send's way), and its subagents' ($subagents: [{id, cursor, turns}]), which go on
+    // after its stop when they run in the background.
+    const agentTimes = [...turns, ...subagents.flatMap((s) => s.turns)].filter((t) => !t.rewound && t.role !== 'user' && typeof t.at === 'number').map((t) => t.at);
     const scan = privacyScan();
+    // The facts first, into the store that outlives the index ($tree: tree-store.mjs), then read back from it: one way
+    // for snapshots still there and for those gone after their 14 days. Without a store (a reading of one session alone),
+    // the snapshots as they are.
+    const got = snapshotIntervals(id, agentTimes, dir);
+    if (tree && got?.readable) recordTree(tree, id, got, scan);
+    const facts = tree ? treeFacts(tree, id) : got ? {
+        snapshots: got.snapshots, root: got.root,
+        intervals: got.intervals.map((i) => ({ base: got.root, from: Date.parse(i.from), from_kind: i.from_kind, to: Date.parse(i.to), to_kind: i.kind, changes: i.changes })),
+    } : null;
+    if (!facts) return null;
+    const slash = (p) => String(p ?? '').replace(/\\/g, '/').replace(/\/+$/, '');
+    const same = (a, b) => (process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b);
+    const here = slash(cwd ?? facts.root);
+    // The session's folder within the folder an interval's paths start at: its files are kept by their path from there.
+    const prefixOf = (start) => {
+        const base = slash(start ?? facts.root ?? here);
+        return same(base, here) ? '' : same(here.slice(0, base.length + 1), `${base}/`) ? `${here.slice(base.length + 1)}/` : null;
+    };
     const timed = turns.map((t, cursor) => ({ t, cursor })).filter(({ t }) => !t.rewound && typeof t.at === 'number');
     const rows = [];
-    got.intervals.forEach((interval) => {
-        const [from, to] = [Date.parse(interval.from), Date.parse(interval.to)];
+    facts.intervals.forEach((interval) => {
+        const [from, to] = [interval.from, interval.to];
+        const prefix = prefixOf(interval.base);
+        if (prefix === null) return;
+        // Who changed what it holds, worked out now (as lib/snapshots.mjs gitChangeLines tells it): the agent up to a
+        // stop, or when it was at work in between; up to a prompt or a start, the person.
+        const agentWrote = agentTimes.some((t) => t > from && t <= to);
+        interval = { ...interval, by: (interval.to_kind === 'prompt' || interval.to_kind === 'start') && !agentWrote ? 'human' : 'agent' };
         // The person's edits are before the prompt they led to (the hook runs as it is sent); the agent's, at its last turn.
         const cursor = interval.by === 'human'
             ? (timed.find(({ t }) => isPrompt(t) && t.at >= to - 2000) ?? timed.filter(({ t }) => t.at <= to).at(-1))?.cursor ?? null
@@ -1025,21 +1050,26 @@ export function readTree(id, turns, cwd, changes, dir = snapshotDir()) {
             const kept = gitPath(change.path);
             if (prefix && !same(kept.slice(0, prefix.length), prefix)) continue;
             const path = kept.slice(prefix.length);
-            // The agent's last shell call in the interval that names the file: what makes it the agent's, not another session's
-            // beside it in the working tree, nor the person's.
+            // The agent's shell call in the interval that names the file, its own or a subagent's: one that writes it by its
+            // text first (changes.mjs, commandWrites), the last of them. What makes the change the agent's: a snapshot sees the
+            // whole working tree, and sessions of other folders write into it too (a sync script run from another repository).
             const name = path.split('/').pop();
-            const command = interval.by === 'agent' ? timed.filter(({ t }) => t.at >= from - 2000 && t.at <= to + 2000 && isShellCall(t) && String(t.text ?? '').includes(name)).at(-1)?.cursor ?? null : null;
+            const calls = interval.by !== 'agent' ? [] : [
+                ...timed.filter(({ t }) => t.at >= from - 2000 && t.at <= to + 2000 && isShellCall(t)).map(({ t, cursor: c }) => ({ t, cursor: c, agent: null })),
+                ...subagents.flatMap((s) => s.turns.filter((t) => typeof t.at === 'number' && t.at >= from - 2000 && t.at <= to + 2000 && isShellCall(t)).map((t) => ({ t, cursor: s.cursor, agent: s.id }))),
+            ].map((c) => ({ ...c, writes: commandWrites(shellCommand(c.t), name) })).filter((c) => c.writes);
+            const call = calls.filter((c) => c.writes === 'writes').at(-1) ?? calls.at(-1) ?? null;
             const edited = interval.by === 'agent' && changes.some((c) => c.kind === 'file' && c.value === path && c.turn_at !== null && c.turn_at * 1000 > from - 1000 && c.turn_at * 1000 <= to + 1000);
             rows.push({
                 seq: rows.length, path, op: change.op, by: interval.by, cursor, request_cursor: requestCursor, request,
                 from_at: Math.floor(from / 1000), at: Math.floor(to / 1000), additions: change.additions ?? null, deletions: change.deletions ?? null,
-                edited, command, truncated: Boolean(change.truncated), withheld: change.withheld ?? null,
+                edited, command: call?.cursor ?? null, command_agent: call?.agent ?? null, writes: call?.writes ?? null, truncated: Boolean(change.truncated), withheld: change.withheld ?? null,
                 data: !change.withheld && typeof change.diff === 'string' && change.diff ? packJson(scan.text(change.diff)) : null,
             });
         }
     });
 
-    return { snapshots: got.snapshots, readable: got.readable, rows };
+    return { snapshots: facts.snapshots, readable: true, rows };
 }
 
 /**

@@ -16,6 +16,7 @@ import { cursorSlug } from '../../scripts/lib/cursor.mjs';
 import { takeSnapshot } from '../../scripts/lib/snapshots.mjs';
 import { indexAll } from '../../scripts/local/index.mjs';
 import { dbPath, openStore } from '../../scripts/local/store.mjs';
+import { openTree } from '../../scripts/local/tree-store.mjs';
 
 const KEEPPLAIN = fileURLToPath(new URL('../../scripts/keepplain.mjs', import.meta.url));
 const temp = realpathSync.native(mkdtempSync(join(tmpdir(), 'kp-blame-snap-')));
@@ -24,6 +25,8 @@ const claude = join(temp, 'claude');
 const cursor = join(temp, 'cursor');
 const repo = join(temp, 'shop');
 const shop = join(temp, 'kassa');
+// Another folder, another repository's: where session C works.
+const site = join(temp, 'site');
 const env = { ...process.env, KEEPPLAIN_HOME: home, CLAUDE_CONFIG_DIR: claude, CURSOR_CONFIG_DIR: cursor, CODEX_HOME: join(temp, 'codex'), KEEPPLAIN_CLAUDE_APP_DIR: join(temp, 'app'), KEEPPLAIN_NO_UPDATE_CHECK: '1', KEEPPLAIN_URL: 'http://127.0.0.1:9' };
 for (const name of ['CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_SESSION_ID', 'CLAUDE_CODE_ENTRYPOINT', 'CODEX_THREAD_ID']) delete env[name];
 const snapshots = join(home, 'snapshots');
@@ -33,10 +36,13 @@ const T0 = Date.parse('2026-11-20T09:00:00Z');
 const A = 'c0ffee00-0000-4000-8000-0000000000a1';
 const B = 'c0ffee00-0000-4000-8000-0000000000b2';
 const CUR = 'cafe0000-0000-4000-8000-0000000000c3';
+const C = 'c0ffee00-0000-4000-8000-0000000000c4';
 const ASK_COMMAND = 'Raise the retry limit of the payment call everywhere it is set';
 const ASK_EDIT = 'Now log the payment call with its amount before it goes out';
 const ASK_NOTES = 'Keep a note of the payment limits in the notes file please';
 const ASK_CHECK = 'Check the payment file once more before I send it out';
+const ASK_THIRD = 'Look at the third file and tell me what it holds';
+const ASK_SUB = 'Have a subagent set the two sub values to two';
 
 const git = (args) => execFileSync('git', ['-c', 'user.name=Olga', '-c', 'user.email=olga@example.com', '-c', 'commit.gpgsign=false', ...args], {
     cwd: repo, env: { ...process.env, GIT_AUTHOR_DATE: new Date(T0).toISOString(), GIT_COMMITTER_DATE: new Date(T0).toISOString() }, stdio: ['ignore', 'pipe', 'ignore'],
@@ -45,14 +51,17 @@ const file = (path) => join(repo, path);
 const write = (path, lines) => writeFileSync(file(path), `${lines.join('\n')}\n`);
 const snap = (kind, at, id = A) => assert.ok(takeSnapshot({ session_id: id, cwd: repo }, kind, { dir: snapshots, now: at, budgetMs: 60_000 }), `snapshot ${kind}`);
 
-/** A Claude Code session file of steps, each {at, prompt?, say?, call?: {name, input, result, toolUseResult?}}. */
-function session(id, steps) {
-    const dir = join(claude, 'projects', repo.replace(/[^A-Za-z0-9]/g, '-'));
+/**
+ * A Claude Code session file of steps, each {at, prompt?, say?, call?: {name, input, result, toolUseResult?}}; with
+ * subagent, that session's subagent's file of them (its folder's subagents/agent-<id>.jsonl).
+ */
+function session(id, steps, cwd = repo, { subagent = null } = {}) {
+    const dir = subagent ? join(claude, 'projects', cwd.replace(/[^A-Za-z0-9]/g, '-'), id, 'subagents') : join(claude, 'projects', cwd.replace(/[^A-Za-z0-9]/g, '-'));
     mkdirSync(dir, { recursive: true });
     const lines = [];
     let n = 0;
     for (const step of steps) {
-        const base = () => ({ sessionId: id, cwd: repo, uuid: `${id}-${n++}`, timestamp: new Date(step.at + n).toISOString() });
+        const base = () => ({ sessionId: id, cwd, uuid: `${subagent ?? id}-${n++}`, timestamp: new Date(step.at + n).toISOString(), ...(subagent ? { isSidechain: true, agentId: subagent } : {}) });
         if (step.prompt) lines.push({ ...base(), type: 'user', message: { role: 'user', content: step.prompt } });
         if (step.say) lines.push({ ...base(), type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: step.say }] } });
         if (step.call) {
@@ -61,7 +70,7 @@ function session(id, steps) {
             lines.push({ ...base(), type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: use, content: step.call.result }] }, ...(step.call.toolUseResult ? { toolUseResult: step.call.toolUseResult } : {}) });
         }
     }
-    const path = join(dir, `${id}.jsonl`);
+    const path = join(dir, subagent ? `agent-${subagent}.jsonl` : `${id}.jsonl`);
     writeFileSync(path, lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
 
     return path;
@@ -87,6 +96,11 @@ const ready = (async () => {
     git(['init', '-q', '-b', 'main']);
     write('pay.ts', ['// Payments.', 'const LIMIT = 3;', 'const RETRIES = 3;', 'export function pay(order) {', '  return order.total;', '}']);
     write('other.ts', ['// Other.', 'export const OTHER = 1;']);
+    write('sync.ts', ['// Synced.', 'export const SYNCED = 1;']);
+    write('extra.ts', ['// Extra.', 'export const EXTRA = 1;']);
+    write('third.ts', ['// Third.', 'export const THIRD = 1;']);
+    write('sub.ts', ['// Sub.', 'export const SUB = 1;']);
+    write('subcmd.ts', ['// Subcmd.', 'export const SUBCMD = 1;']);
     git(['add', '-A']);
     git(['commit', '-q', '-m', 'Payments']);
 
@@ -109,6 +123,20 @@ const ready = (async () => {
     // Between that stop and prompt 3, no other session at work: the person alone changes the first line.
     write('pay.ts', ['// Payments, checked.', ...readFileSync(file('pay.ts'), 'utf8').replace(/\n$/, '').split('\n').slice(1)]);
     snap('prompt', T0 + 2.5 * H);
+    snap('stop', T0 + 2.5 * H + 60_000);
+    // Between that stop and prompt 4, session C of another folder is at work: a sync of its writes one file into this
+    // working tree, naming no file of it; a sed of its writes another by its path.
+    write('sync.ts', ['// Synced.', 'export const SYNCED = 2;']);
+    write('extra.ts', ['// Extra.', 'export const EXTRA = 2;']);
+    snap('prompt', T0 + 2.75 * H);
+    // Prompt 4: A's agent only reads a file while C's sync writes it.
+    write('third.ts', ['// Third.', 'export const THIRD = 2;']);
+    snap('stop', T0 + 2.8 * H);
+    // Prompt 5: A's subagent edits one file and writes another by a command; the snapshots see both.
+    snap('prompt', T0 + 2.82 * H);
+    const subEdit = edit('sub.ts', 2, ['export const SUB = 2;']);
+    write('subcmd.ts', ['// Subcmd.', 'export const SUBCMD = 2;']);
+    snap('stop', T0 + 2.86 * H);
     // After the last snapshot, a line nobody's snapshot or edit saw.
     write('pay.ts', [...readFileSync(file('pay.ts'), 'utf8').replace(/\n$/, '').split('\n'), '// reviewed']);
 
@@ -118,11 +146,40 @@ const ready = (async () => {
         { at: T0 + 1 * H + 3000, say: 'Done.' },
         { at: T0 + 2 * H + 1000, prompt: ASK_EDIT, say: 'Logging before the call.' },
         { at: T0 + 2 * H + 2000, call: log },
-        // A command that names the file in the same interval: the snapshot's change is still the edit's, once.
-        { at: T0 + 2 * H + 2500, call: { name: 'Bash', input: { command: 'node --check pay.ts' }, result: '' } },
+        // A command that writes the file in the same interval: the snapshot's change is still the edit's, once.
+        { at: T0 + 2 * H + 2500, call: { name: 'Bash', input: { command: 'npx prettier --write pay.ts' }, result: '' } },
         { at: T0 + 2 * H + 3000, say: 'Done.' },
         { at: T0 + 2.5 * H + 1000, prompt: ASK_CHECK, say: 'Looks right.' },
+        { at: T0 + 2.75 * H + 1000, prompt: ASK_THIRD, say: 'Reading it first.' },
+        { at: T0 + 2.76 * H, call: { name: 'Bash', input: { command: 'cat third.ts' }, result: 'export const THIRD = 1;' } },
+        { at: T0 + 2.82 * H + 1000, prompt: ASK_SUB, say: 'A subagent will do it.' },
+        { at: T0 + 2.82 * H + 2000, call: { name: 'Agent', input: { description: 'Bump the sub values', prompt: 'Set SUB and SUBCMD to 2', subagent_type: 'general-purpose' }, result: 'Both are 2 now.' } },
+        { at: T0 + 2.85 * H, say: 'Done.' },
     ]);
+    // The subagent: its edit of one file, its command that writes the other.
+    session(A, [
+        { at: T0 + 2.82 * H + 3000, prompt: 'Set SUB and SUBCMD to 2' },
+        { at: T0 + 2.83 * H, call: subEdit },
+        { at: T0 + 2.84 * H, call: { name: 'Bash', input: { command: "sed -i 's/SUBCMD = 1/SUBCMD = 2/' subcmd.ts" }, result: '' } },
+        { at: T0 + 2.845 * H, say: 'Both are 2 now.' },
+    ], repo, { subagent: 'a5ub0000000000001' });
+    session(C, [
+        { at: T0 + 2.6 * H, prompt: 'Sync the shared files into the payments repository', say: 'Running the sync.' },
+        { at: T0 + 2.6 * H + 1000, call: { name: 'Bash', input: { command: 'npm run sync' }, result: 'synced' } },
+        { at: T0 + 2.6 * H + 2000, call: { name: 'Bash', input: { command: `sed -i 's/EXTRA = 1/EXTRA = 2/' ${file('extra.ts').replace(/\\/g, '/')}` }, result: '' } },
+        // A file of the same name in a folder of its own: not this working tree's.
+        { at: T0 + 2.6 * H + 3000, call: { name: 'Bash', input: { command: "cd notes && sed -i 's/SYNCED = 1/SYNCED = 2/' sync.ts" }, result: '' } },
+        { at: T0 + 2.77 * H, call: { name: 'Bash', input: { command: 'npm run sync' }, result: 'synced' } },
+        // Two that name A's third file by its path and do not write it: a formatter that only checks, and a sed whose
+        // expression names it while it writes a file of its own.
+        { at: T0 + 2.78 * H, call: { name: 'Bash', input: { command: `./vendor/bin/pint --test ${file('third.ts').replace(/\\/g, '/')}` }, result: 'PASS' } },
+        { at: T0 + 2.78 * H + 1000, call: { name: 'Bash', input: { command: `sed -i 's#${file('third.ts').replace(/\\/g, '/')}#third.js#' notes.md` }, result: '' } },
+        // And three more: a note whose quoted text holds a ; and a >, a script that reads it and writes another file,
+        // and a script put into a file of its own and not run.
+        { at: T0 + 2.78 * H + 2000, call: { name: 'Bash', input: { command: `echo "checked; > ${file('third.ts').replace(/\\/g, '/')} is fine" >> notes.md` }, result: '' } },
+        { at: T0 + 2.78 * H + 3000, call: { name: 'Bash', input: { command: `python - <<'EOF'\nsrc = open('${file('third.ts').replace(/\\/g, '/')}').read()\nopen('notes.html', 'w').write(src)\nEOF` }, result: '' } },
+        { at: T0 + 2.78 * H + 4000, call: { name: 'Bash', input: { command: `cat > later.mjs <<'EOF'\nimport { writeFileSync } from 'node:fs';\nwriteFileSync('${file('third.ts').replace(/\\/g, '/')}', '');\nEOF` }, result: '' } },
+    ], site);
     session(B, [
         { at: T0 + 1 * H + 61_000, prompt: ASK_NOTES, say: 'Bumping OTHER.' },
         { at: T0 + 1.5 * H, call: { name: 'Bash', input: { command: "sed -i 's/OTHER = 1/OTHER = 2/' other.ts" }, result: '' } },
@@ -189,6 +246,8 @@ test('a line the agent wrote by a command it ran: its session, its request, the 
     const e = b.edits[line.edit];
     assert.deepEqual([e.session, e.basis, e.by, e.request.text], [A, 'snapshot', 'agent', ASK_COMMAND]);
     assert.match(e.command.text, /sed -i/);
+    // The command as it was typed, and what its text says of the file.
+    assert.deepEqual([e.command.command, e.command.writes], ["sed -i 's/RETRIES = 3/RETRIES = 5/' pay.ts", 'writes']);
     const files = await app.ok('sessions.files', { id: A });
     assert.deepEqual(files.files.find((f) => f.path === 'pay.ts').by_command, true);
 });
@@ -224,6 +283,49 @@ test('a line the person changed between the agent\'s turns: by hand, after its s
     assert.deepEqual([other.edits[o.edit]?.session, other.edits[o.edit]?.basis], [B, 'snapshot']);
 });
 
+test('a session of another folder at work between the agent\'s turns: never "by hand"; its command that writes a file by its path is who wrote that file', { timeout: 120_000 }, async () => {
+    await ready;
+    // C's sync wrote it, naming no file: by hand or by one of those at work, C named among them.
+    const sync = await blame('sync.ts');
+    const line = sync.at('export const SYNCED = 2;');
+    assert.deepEqual([line.edit, line.none], [null, 'between_turns']);
+    assert.deepEqual(sync.edits[line.hand].others.map((o) => o.id), [C]);
+    // C's sed wrote this one by its path: C's work, as A's snapshots saw it.
+    const extra = await blame('extra.ts');
+    const e = extra.edits[extra.at('export const EXTRA = 2;').edit];
+    assert.deepEqual([e?.session, e?.basis, e?.seen_in, e?.command?.writes], [C, 'snapshot', A, 'writes']);
+});
+
+test('an agent\'s command that only reads the file while another session is at work: who changed it is not known, and it is not among the agent\'s changes', { timeout: 120_000 }, async () => {
+    await ready;
+    const b = await blame('third.ts');
+    const line = b.at('export const THIRD = 2;');
+    // Nor C's: its commands that name the file by its path only check it or write another.
+    assert.deepEqual([line.edit, line.none], [null, 'during_turns']);
+    // Its command names the file and only reads it.
+    assert.deepEqual([b.edits[line.hand].command?.command, b.edits[line.hand].command?.writes], ['cat third.ts', 'names']);
+    assert.deepEqual(b.edits[line.hand].others.map((o) => o.id), [C]);
+    const files = await app.ok('sessions.files', { id: A });
+    assert.equal(files.files.find((f) => f.path === 'third.ts'), undefined);
+});
+
+test('a subagent at work in the interval: its edit wins over the snapshot, and what the snapshot saw names it', { timeout: 120_000 }, async () => {
+    await ready;
+    // Its edit, as the session's own edits do: not the snapshot's change.
+    const sub = await blame('sub.ts');
+    const e = sub.edits[sub.at('export const SUB = 2;').edit];
+    assert.deepEqual([e?.session, e?.basis ?? null, e?.subagent?.id], [A, null, 'a5ub0000000000001']);
+    // Its command's file: from the snapshot, the agent's (the subagent is the agent at work), its command the subagent's,
+    // and the subagents at work in the interval named.
+    const cmd = await blame('subcmd.ts');
+    const c = cmd.edits[cmd.at('export const SUBCMD = 2;').edit];
+    assert.deepEqual([c?.session, c?.basis, c?.by, c?.command?.subagent?.id, c?.command?.writes], [A, 'snapshot', 'agent', 'a5ub0000000000001', 'writes']);
+    assert.deepEqual(c.subagents.map((s) => s.id), ['a5ub0000000000001']);
+    // Among the session's files, by a command, though no call of the session's is known to have started the subagent.
+    const files = await app.ok('sessions.files', { id: A });
+    assert.equal(files.files.find((f) => f.path === 'subcmd.ts')?.by_command, true);
+});
+
 test('no line of the snapshots: said apart from no snapshots at all', { timeout: 120_000 }, async () => {
     await ready;
     const b = await blame('pay.ts');
@@ -235,7 +337,7 @@ test('no line of the snapshots: said apart from no snapshots at all', { timeout:
 test('what was read of the snapshots stays when they are gone and the session is read again', { timeout: 120_000 }, async () => {
     await ready;
     rmSync(join(snapshots, `${A}.json`), { force: true });
-    appendFileSync(pathA, `${JSON.stringify({ sessionId: A, cwd: repo, uuid: `${A}-late`, timestamp: new Date(T0 + 2 * H + 200_000).toISOString(), type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'Anything else?' }] } })}\n`);
+    appendFileSync(pathA, `${JSON.stringify({ sessionId: A, cwd: repo, uuid: `${A}-late`, timestamp: new Date(T0 + 2.9 * H).toISOString(), type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'Anything else?' }] } })}\n`);
     await indexAll({ home, env, now: T0 + 3 * H });
     const { db } = await openStore(dbPath(home), { readonly: true });
     assert.equal(db.query('select turns from sessions where id = ?').get(A).turns > 6, true, 'read again');
@@ -254,4 +356,72 @@ test('a Cursor session without hooks: its folder from its transcripts\' folder, 
     assert.equal(s.cwd, shop);
     assert.ok(s.project);
     assert.ok(changes.includes('routes/api.php') && changes.includes('tests/LoginThrottleTest.php'), JSON.stringify(changes));
+});
+
+/** What Blame says of each line of the files the snapshots saw change, to compare one reading with another. */
+async function verdicts() {
+    const out = {};
+    for (const path of ['pay.ts', 'other.ts', 'sync.ts', 'extra.ts', 'third.ts']) {
+        const b = await blame(path);
+        out[path] = b.lines.map((l) => {
+            const e = b.edits[l.edit ?? l.hand];
+            return [l.text, l.edit ? 'edit' : l.none, e?.session ?? null, e?.basis ?? null, e?.by ?? null];
+        });
+    }
+    return out;
+}
+
+const treeCounts = async () => {
+    const tree = await openTree(home, { readonly: true });
+    try {
+        return { intervals: tree.query('select count(*) as n from intervals').get().n, files: tree.query('select count(*) as n from files').get().n };
+    } finally {
+        tree.close();
+    }
+};
+
+test('what the snapshots saw outlives the index: Blame says the same after a rebuild and after a new schema, the snapshots gone, and the facts are written once', { timeout: 180_000 }, async () => {
+    await ready;
+    const before = await verdicts();
+    const facts = await treeCounts();
+    assert.ok(facts.files > 0);
+    // Every snapshot gone (they go after 14 days).
+    rmSync(snapshots, { recursive: true, force: true });
+    await indexAll({ home, env, now: T0 + 3 * H, rebuild: true });
+    assert.deepEqual(await verdicts(), before, 'a rebuild in place');
+    assert.deepEqual(await treeCounts(), facts, 'nothing written twice');
+    // An index of another schema: emptied at its next opening and read again.
+    const { db } = await openStore(dbPath(home));
+    db.exec('pragma user_version = 21');
+    db.close();
+    await indexAll({ home, env, now: T0 + 3 * H });
+    assert.deepEqual(await verdicts(), before, 'a new schema');
+    assert.deepEqual(await treeCounts(), facts, 'what the old index held carried once');
+    // An index of schema 21 as the program before kept it, with no store beside it: its tree_changes carried into the
+    // store before it is emptied, the one copy of what the snapshots saw.
+    for (const x of ['', '-wal', '-shm']) rmSync(join(home, `tree.db${x}`), { force: true });
+    const old = (await openStore(dbPath(home))).db;
+    old.exec('pragma user_version = 21');
+    old.close();
+    await indexAll({ home, env, now: T0 + 3 * H });
+    assert.deepEqual(await verdicts(), before, 'from schema 21, no store yet');
+});
+
+test('who changed what the snapshots saw is worked out again at each reading, from the facts and the session\'s file', { timeout: 180_000 }, async () => {
+    await ready;
+    // The agent's call found in the session's file between the stop of prompt 2 and prompt 3: that interval is the agent's.
+    appendFileSync(pathA, `${JSON.stringify({ sessionId: A, cwd: repo, uuid: `${A}-late-call`, timestamp: new Date(T0 + 2.2 * H).toISOString(), type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'late', name: 'Bash', input: { command: "sed -i 's/Payments./Payments, checked./' pay.ts" } }] } })}\n`);
+    await indexAll({ home, env, now: T0 + 3 * H });
+    const b = await blame('pay.ts');
+    const e = b.edits[b.at('// Payments, checked.').edit];
+    assert.deepEqual([e?.session, e?.by, e?.command?.writes], [A, 'agent', 'writes'], 'no longer by hand');
+});
+
+test('the keeping time takes a session\'s facts with it', { timeout: 180_000 }, async () => {
+    await ready;
+    const { setKeepDays } = await import('../../scripts/local/cli.mjs');
+    const { pruneOld } = await import('../../scripts/local/index.mjs');
+    setKeepDays(30, home);
+    await pruneOld({ home, now: Date.now() + 40 * 86_400_000 });
+    assert.deepEqual(await treeCounts(), { intervals: 0, files: 0 });
 });
