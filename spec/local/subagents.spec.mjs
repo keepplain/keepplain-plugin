@@ -48,8 +48,8 @@ for (const [run, text] of Object.entries(given.journals)) writeFileSync(join(pro
 const site = sessionSubagents(readFileSync(fixture('claude-code-subagents.with.slim.jsonl'), 'utf8'));
 const alone = transcriptTurns(slimJsonl(readFileSync(fixture('claude-code-subagents.jsonl'), 'utf8')), { fewest: 1 });
 
-function serve() {
-    const child = spawn(process.execPath, [KEEPPLAIN, 'serve', '--stdio'], { cwd: temp, env, stdio: ['pipe', 'pipe', 'pipe'] });
+function serve(over = {}) {
+    const child = spawn(process.execPath, [KEEPPLAIN, 'serve', '--stdio'], { cwd: temp, env: { ...env, ...over }, stdio: ['pipe', 'pipe', 'pipe'] });
     const answers = new Map();
     createInterface({ input: child.stdout }).on('line', (line) => {
         const m = JSON.parse(line);
@@ -270,6 +270,50 @@ test('a subagent no call of the session starts is unplaced: no cursor of another
         assert.deepEqual([excerpt.subagent.id, excerpt.subagent.unplaced, excerpt.cursor], ['a1f0c2d3e4b5a6978', true, total - 1]);
     } finally {
         db.close();
+    }
+});
+
+test('a subagent\'s head says how many files it changed outside the project over its whole conversation, as the renderer counts it read whole: a file once', { timeout: 120_000 }, async () => {
+    const root = join(temp, 'outside');
+    const [outHome, outClaude] = [join(root, 'kp'), join(root, 'claude')];
+    const dir = join(outClaude, 'projects', '-home-you-harbor');
+    mkdirSync(dir, { recursive: true });
+    copyFileSync(fixture('claude-code-subagents.jsonl'), join(dir, `${ID}.jsonl`));
+    // Two subagents' edits moved out of the project: one of its two files, and a file another edits twice.
+    const moved = (text) => text.split('/home/you/harbor/config/api.php').join('/home/you/elsewhere/api.php').split('/home/you/harbor/tests/Feature/Api/RateLimitTest.php').join('/home/you/elsewhere/RateLimitTest.php');
+    for (const f of given.files) {
+        const path = join(dir, ID, f.path);
+        mkdirSync(dirname(path), { recursive: true });
+        writeFileSync(path, moved(f.text));
+        writeFileSync(path.replace(/\.jsonl$/, '.meta.json'), JSON.stringify(f.meta));
+    }
+    for (const [run, text] of Object.entries(given.journals)) writeFileSync(join(dir, ID, 'subagents', 'workflows', run, 'journal.jsonl'), text);
+    Object.assign(process.env, { KEEPPLAIN_HOME: outHome, CLAUDE_CONFIG_DIR: outClaude });
+    try {
+        await indexAll({ home: outHome });
+    } finally {
+        Object.assign(process.env, { KEEPPLAIN_HOME: home, CLAUDE_CONFIG_DIR: claude });
+    }
+    const app = serve({ KEEPPLAIN_HOME: outHome, CLAUDE_CONFIG_DIR: outClaude });
+    try {
+        const subs = (await app.ok('sessions.get', { id: ID })).subagents.subagents;
+        const counted = {};
+        for (const s of subs) {
+            // Read whole, part by part, and counted as transcriptHtml.ts subCounts counts a whole one.
+            const turns = [];
+            for (let cursor = 0; cursor !== null;) {
+                const part = await app.ok('sessions.subagent', { id: ID, agent: s.id, cursor, limit: 3 });
+                turns.push(...part.turns);
+                cursor = part.next_cursor;
+            }
+            const changed = new Map(turns.filter((t) => t.change).map((t) => [`${t.change.root ?? ''}/${t.change.path}`, t.change.outside === true]));
+            assert.equal(s.files_outside, [...changed.values()].filter(Boolean).length, s.id);
+            counted[s.id] = s.files_outside;
+        }
+        assert.deepEqual(Object.entries(counted).filter(([, n]) => n), [['b72e19a0c4d5f6081', 1], ['d5e60f1a2b3c4d5e6', 1]]);
+        assert.ok(subs.every((s) => s.files_outside <= s.stats.files), 'no more than it changed');
+    } finally {
+        await app.close();
     }
 });
 

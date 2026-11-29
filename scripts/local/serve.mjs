@@ -365,7 +365,10 @@
  *   The app gathers the heads and runs with unplaced true and draws them after the session's last part
  *   (renderUnplacedSubagents, "Subagents no call of this session names"). turn_count (new 29.11.2026): its turns as
  *   the renderer counts them (subagentTurnCount: what it was told and said, not its tool calls and their answers), the
- *   site's SubagentView.turnCount, the same before it is opened, in parts and whole. fork?: {call, copied} (new
+ *   site's SubagentView.turnCount, the same before it is opened, in parts and whole. files_outside (new 29.11.2026,
+ *   the site's SubagentView.filesOutside): how many of the files it changed are outside the project, over its whole
+ *   conversation, as the renderer counts a whole one (transcriptHtml.ts subCounts: a file once by root/path, its change
+ *   outside), so a block read in part says ", k outside the project" as it will once read whole. fork?: {call, copied} (new
  *   29.11.2026): a fork (agentType fork) began with a copy of its parent's conversation up to call; those copied lines
  *   are not kept nor counted (lib/slim.mjs forkOwn): its turns, stats and usage are its own. report_cursor (new 29.11.2026): the session's Turn its report came in as (a user turn of
  *   origin subagent, its id), to lead from the block to the report and back without reading the whole session; null

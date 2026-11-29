@@ -1004,6 +1004,15 @@ export function passagesOf(turns) {
 }
 
 /**
+ * How many of the files a subagent's turns changed are outside the project: each file once, by root/path, outside as
+ * its last change says (transcriptHtml.ts subCounts, the count of a conversation read whole).
+ */
+export function filesOutside(turns) {
+    const changed = new Map((turns ?? []).filter((t) => t.change).map((t) => [`${t.change.root ?? ''}/${t.change.path}`, t.change.outside === true]));
+    return [...changed.values()].filter(Boolean).length;
+}
+
+/**
  * A session's subagents and workflow runs ({subagents, workflows}: sessionSubagents) as the index keeps them, in the
  * order the plugin sends them (a run before its agents): {rows: [{id, kind, cursor, head, view}], views}. cursor: the
  * session's turn that started it (its Agent call, or its result: sub; a workflow run's Workflow result: run); a nested
@@ -1045,11 +1054,13 @@ export function subagentRows(read, turns) {
         // one's notification is no turn).
         const report = turns.findIndex((t) => t.origin?.kind === 'subagent' && t.origin.id === v.id);
         // turn_count: its turns as the renderer counts them (subagentTurnCount: what it was told and what it said, not
-        // its tool calls and their answers), the same before it is read, in parts and whole.
+        // its tool calls and their answers), the same before it is read, in parts and whole. files_outside: how many of
+        // the files it changed are outside the project, over its whole conversation, as the renderer counts a whole one
+        // (transcriptHtml.ts subCounts: a file once by root/path, outside true), for a view that reads it in parts.
         rows.push({
             id: v.id, kind: 'subagent', cursor: cursorOf(v), view: v,
             head: {
-                ...head, turn_count: subagentTurnCount(v.turns), unplaced: lostSubs.has(v.id), report_cursor: report >= 0 ? report : null, report_at: report >= 0 ? (turns[report].at ?? null) : null,
+                ...head, turn_count: subagentTurnCount(v.turns), files_outside: filesOutside(v.turns), unplaced: lostSubs.has(v.id), report_cursor: report >= 0 ? report : null, report_at: report >= 0 ? (turns[report].at ?? null) : null,
                 // A stopped one: in which of the person's prompts (the last they sent by then), as the renderer counts it
                 // over the whole session (withReports), for a view that draws it a part at a time.
                 ...(v.stopped?.at != null ? { stopped: { at: v.stopped.at, prompt: v.stopped.prompt ?? (prompted.filter((at) => at !== null && at <= v.stopped.at).length || null) } } : {}),

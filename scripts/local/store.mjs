@@ -116,8 +116,11 @@ import { dirname, join } from 'node:path';
  * 18: lib/slim.mjs of 29.11.2026: a stopped subagent's head says when (stopped: the TaskStop call's time, or the
  * notification's), and the index adds in which of the person's prompts (stopped.prompt); a fork's model is its own
  * (from its answers, not "inherit") and its task is without the <fork-boilerplate> wrapping.
+ * 19: a subagent's head says how many of the files it changed are outside the project over its whole conversation
+ * (files_outside, the renderer's count of a whole one), for a view that reads it in parts. Not in the file sent to the
+ * site.
  */
-export const SCHEMA = 18;
+export const SCHEMA = 19;
 
 /** contentless_delete, which the passages' index needs, came in SQLite 3.43 (macOS 14's own). */
 const OLDEST_SQLITE = [3, 43, 0];
