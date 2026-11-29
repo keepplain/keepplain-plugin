@@ -270,20 +270,24 @@
  *   among them. A path is taken as the index keeps it (from its repository's root) when one is so; else by whole parts
  *   at its end (changed 29.11.2026): a file's name, its last parts, or a longer path that ends with it (an absolute
  *   one), backslashes as slashes; never a piece of a part ("a.py" finds no "scenes_a.py"). paths: [{given, found:
- *   [path], files: [{path, sessions: [{session_id, task, cursor, op, own, subagent?}], more}]}] (new 29.11.2026), each
+ *   [path], files: [{path, sessions: [{session_id, title, agent, agent_name, at, started_by, task, cursor, op, own,
+ *   subagent?, subagent_description?}], more}]}] (new 29.11.2026; title to started_by added 29.11.2026, named as a
+ *   matched session is, by one rule), each
  *   path given and the files it named: several when a name fits files in other folders or repositories, none when
  *   nothing fits. The tasks page by next_cursor, but a task shows three of its sessions, so a file may have sessions no
  *   card shows: files gives, per file, the sessions that changed it (within the scope; the newest first, each at its
- *   last edit of the file: cursor, op, own, subagent when a subagent made it), up to 50, more how many beyond. A file's
- *   sessions are reached there, whatever the cards show.
+ *   last edit of the file: cursor, op, own, subagent when a subagent made it, and subagent_description its name as an
+ *   excerpt's subagent.description gives it, subagentName), up to 50, more how many beyond. A file's sessions are
+ *   reached and named there, whatever the cards show.
  *   Paging: next_cursor, passed back as cursor, gives the next tasks. ms: the time the search took in this process.
  *   SearchTask: {id, title, project: IndexProject|null, updated_at, agent, agent_name, matched_sessions: [{session_id,
  *   title, agent, agent_name, at, in: title|text|change, started_by: StartedBy|null (a hit in a session another one
  *   started: say whose, "in a session started by <title>"), excerpt?: {cursor, text_offset, role, from?: {kind, name?},
  *   pasted?, text} (from and pasted: the Turn's origin and pasted, on a user turn), change?: {path,
  *   commit, op, cursor, request: {cursor, text}|null, found_by: commit|agent_session|path, own, subagent?: agent id (a
- *   subagent made it: cursor is the session's turn that started it), basis?, before?, unconfirmed? (the change's
- *   marks, as on its Turn), files?: [{path, op, cursor, own, subagent?, basis?, before?, unconfirmed?}] (found by paths:
+ *   subagent made it: cursor is the session's turn that started it), subagent_description? (its name: subagentName, as
+ *   excerpt.subagent.description), basis?, before?, unconfirmed? (the change's marks, as on its Turn), files?: [{path,
+ *   op, cursor, own, subagent?, subagent_description?, basis?, before?, unconfirmed?}] (found by paths:
  *   every file of them the session changed, each at its last edit; change itself is the last of those; two files of one
  *   name are two entries)}, rejected?: {by, note?},
  *   superseded?: {reason}, note?}]} (up to three sessions, best first). excerpt is where in the session the words are:

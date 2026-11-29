@@ -452,19 +452,24 @@ export const INDEX_METHODS = {
             };
             const found = engine.search(db, args, { memory: await s.memory(), cwd: null, show: visible });
             const at = db.query(`select agent, ${AT} as at, parent, parent_kind, parent_cursor, (select coalesce(p.title, '') || char(10) || coalesce(p.first_prompt, '') from sessions p where p.id = sessions.parent) as parent_named from sessions where id = ?`);
+            // A session as the answer names it, on a card and beside a file it changed: one rule for both.
+            const named = (id, title) => {
+                const row = at.get(id);
+                return { session_id: id, title, agent: row?.agent ?? null, agent_name: row ? agentName(row.agent) : null, at: iso(row?.at), started_by: row ? startedBy(row) : null };
+            };
+            const filesFound = found.paths?.map((q) => ({ ...q, files: q.files.map((f) => ({ ...f, sessions: f.sessions.map(({ session_id: id, title, agent: _agent, ...rest }) => ({ ...named(id, title), ...rest })) })) }));
             const tasks = found.tasks.map((t) => ({
                 id: t.id, title: t.title, project: t.project_id ? cat.projects.get(t.project_id) ?? null : null, updated_at: t.updated_at, agent: t.agent, agent_name: t.agent ? agentName(t.agent) : null,
                 matched_sessions: (t.matched_sessions ?? []).map(({ session_id: id, title, in: where, excerpt, change, rejected, superseded, note }) => {
-                    const row = at.get(id);
                     return {
-                        session_id: id, title, agent: row?.agent ?? null, agent_name: row ? agentName(row.agent) : null, at: iso(row?.at), in: where, started_by: row ? startedBy(row) : null,
+                        ...named(id, title), in: where,
                         ...(excerpt ? { excerpt } : {}), ...(change ? { change } : {}), ...(rejected ? { rejected } : {}), ...(superseded ? { superseded } : {}), ...(note ? { note } : {}),
                     };
                 }),
             }));
 
             return {
-                status: found.status, tasks, ...(found.words_matched ? { words_matched: found.words_matched } : {}), ...(found.paths ? { paths: found.paths } : {}),
+                status: found.status, tasks, ...(found.words_matched ? { words_matched: found.words_matched } : {}), ...(filesFound ? { paths: filesFound } : {}),
                 next_cursor: found.next_cursor === null ? null : Number(found.next_cursor), scope: found.scope, ms: Math.round(performance.now() - t0),
             };
         },

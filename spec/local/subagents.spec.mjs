@@ -155,6 +155,15 @@ test('the app gets a session with its subagents: heads at their calls, each conv
         const turn = site.subagents.flatMap((s) => s.turns).filter((t) => t.change?.path === path).at(-1);
         assert.equal(turn.change.basis, 'call');
         assert.deepEqual([change.subagent, change.basis, change.before ?? null], [site.subagents.filter((s) => s.turns.some((t) => t.change?.path === path)).at(-1).id, 'call', turn.change.before ?? null]);
+        // The subagent's name beside its edit, as an excerpt names it; and beside the file, the session as its card names it.
+        const editor = site.subagents.filter((s) => s.turns.some((t) => t.change?.path === path)).at(-1);
+        assert.equal(change.subagent_description, subagentName(editor));
+        assert.ok(change.files.every((f) => !f.subagent || f.subagent_description === subagentName(site.subagents.find((s) => s.id === f.subagent))));
+        const card = behind.tasks[0].matched_sessions[0];
+        const beside = behind.paths[0].files[0].sessions[0];
+        assert.deepEqual(['session_id', 'title', 'agent', 'agent_name', 'at', 'started_by'].map((k) => beside[k]), ['session_id', 'title', 'agent', 'agent_name', 'at', 'started_by'].map((k) => card[k]));
+        assert.ok(beside.title && beside.agent_name && beside.at);
+        assert.deepEqual([beside.subagent, beside.subagent_description], [editor.id, subagentName(editor)]);
         // A file written over: its new content only, on the subagent's turn as the app gets it.
         const over = site.subagents.find((s) => s.turns.some((t) => t.change?.before === 'unknown'));
         if (over) {

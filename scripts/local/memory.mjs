@@ -248,7 +248,7 @@ export function search(db, args = {}, { memory = null, cwd = null, show = readab
             id: taskId, title: show(task?.title ?? 'Task'), project_id: task?.project ?? null, project: null, space: { type: 'personal' }, status: 'open',
             updated_at: task ? new Date(task.updated_at).toISOString() : null, agent: last?.agent ?? null, url: null,
             ...(matched.length ? { matched_sessions: matched.map(({ s, excerpt, found }) => ({
-                session_id: s.id, title: show(s.title || firstLine(s.first_prompt)),
+                session_id: s.id, title: sessionTitleOf(s, show),
                 in: inTitle.has(s.id) ? 'title' : (perSession.get(s.id) ?? []).some(Boolean) ? 'text' : 'change',
                 ...(excerpt ? { excerpt } : {}),
                 ...(changes?.[s.id] ? { change: changes[s.id] } : {}),
@@ -268,7 +268,7 @@ export function search(db, args = {}, { memory = null, cwd = null, show = readab
         ...(words.length ? { words_matched: partial ? 'all_but_one' : 'all' } : String(args.query ?? '').trim() ? { words_matched: 'none' } : {}),
         choice_required: cards.length > 1 || more, next_cursor: more ? String(offset + limit) : null, scope: inProject ? 'project' : 'all', personal_history_enabled: true,
         // Each path given and the files it named: more than one when a name or the end of a path fits files elsewhere.
-        ...(resolved ? { paths: resolved.map((r) => ({ given: r.given, found: r.paths, files: r.paths.map((path) => fileSessions(db, path, byId, allowed)) })) } : {}),
+        ...(resolved ? { paths: resolved.map((r) => ({ given: r.given, found: r.paths, files: r.paths.map((path) => fileSessions(db, path, byId, allowed, show)) })) } : {}),
     };
 }
 
@@ -324,8 +324,9 @@ export function changesBehind(db, args, byId, show = readable) {
     const describe = (row, extra) => ({
         path: row?.kind === 'file' ? row.value : null, commit: row?.kind === 'commit' ? row.value : args.commit?.toLowerCase() ?? null, op: row?.op ?? null, cursor: row?.cursor ?? null,
         times: null, request: row && row.request_cursor !== null ? { cursor: row.request_cursor, text: show(row.request ?? '') } : null,
-        // A subagent made it (at the session's turn that started it), and the change's own marks (changes.mjs).
-        ...(row?.agent ? { subagent: row.agent } : {}), ...(row?.basis ? { basis: row.basis } : {}), ...(row?.before ? { before: row.before } : {}), ...(row?.unconfirmed ? { unconfirmed: true } : {}),
+        // A subagent made it (at the session's turn that started it; its name, as an excerpt names it), and the change's
+        // own marks (changes.mjs).
+        ...(row?.agent ? { subagent: row.agent, subagent_description: subagentNamed(db, row.session, row.agent, show) } : {}), ...(row?.basis ? { basis: row.basis } : {}), ...(row?.before ? { before: row.before } : {}), ...(row?.unconfirmed ? { unconfirmed: true } : {}),
         ...extra,
     });
     // The files the paths name (resolvePaths): as kept, or by their end; blame gives git's paths and takes them as kept.
@@ -355,7 +356,7 @@ export function changesBehind(db, args, byId, show = readable) {
             found[row.session] = describe(row, { found_by: 'path', own });
         }
         for (const [session, byPath] of Object.entries(files)) {
-            found[session].files = Object.values(byPath).map(({ path, op, cursor, own, subagent, basis, before, unconfirmed }) => ({ path, op, cursor, own, ...(subagent ? { subagent } : {}), ...(basis ? { basis } : {}), ...(before ? { before } : {}), ...(unconfirmed ? { unconfirmed } : {}) }));
+            found[session].files = Object.values(byPath).map(({ path, op, cursor, own, subagent, subagent_description, basis, before, unconfirmed }) => ({ path, op, cursor, own, ...(subagent ? { subagent, subagent_description } : {}), ...(basis ? { basis } : {}), ...(before ? { before } : {}), ...(unconfirmed ? { unconfirmed } : {}) }));
         }
     }
 
@@ -385,6 +386,16 @@ export function subagentName(head) {
     return 'Subagent';
 }
 
+/** A session's title as a search names it, on its card and beside a file it changed: the agent's name for it, else its first prompt's first line. */
+const sessionTitleOf = (s, show = readable) => show(s.title || firstLine(s.first_prompt));
+
+/** Subagent $agent of session $session by its name (subagentName over its head, as an excerpt gives it), or its id. */
+function subagentNamed(db, session, agent, show = readable) {
+    const row = db.query("select head from subagents where session = ? and id = ? and kind = 'subagent'").get(session, agent);
+
+    return show(subagentName(row ? JSON.parse(row.head) : {}));
+}
+
 /** How many sessions a file found by a path brings with it (fileSessions); more says how many it has beyond. */
 const FILE_SESSIONS = 50;
 
@@ -392,14 +403,18 @@ const FILE_SESSIONS = 50;
  * The sessions that changed file $path (as kept), those the search may show ($allowed), the newest first: [{session_id,
  * task, cursor, op, own, subagent?}] up to FILE_SESSIONS, each at its last edit of the file. {path, sessions, more}.
  */
-function fileSessions(db, path, byId, allowed) {
+function fileSessions(db, path, byId, allowed, show = readable) {
     const last = new Map();
     for (const row of db.query("select session, cursor, op, own, agent from changes where kind = 'file' and value = ? order by cursor").all(path)) last.set(row.session, row);
     const all = [...last].map(([id, row]) => ({ s: byId.get(id), row })).filter(({ s }) => allowed(s)).sort((a, b) => b.s.at - a.s.at);
 
     return {
         path,
-        sessions: all.slice(0, FILE_SESSIONS).map(({ s, row }) => ({ session_id: s.id, task: s.task, cursor: row.cursor, op: row.op, own: Boolean(row.own), ...(row.agent ? { subagent: row.agent } : {}) })),
+        // Each as the cards name a session (sessionTitleOf), and a subagent's edit with its name (subagentNamed).
+        sessions: all.slice(0, FILE_SESSIONS).map(({ s, row }) => ({
+            session_id: s.id, title: sessionTitleOf(s, show), agent: s.agent, task: s.task, cursor: row.cursor, op: row.op, own: Boolean(row.own),
+            ...(row.agent ? { subagent: row.agent, subagent_description: subagentNamed(db, s.id, row.agent, show) } : {}),
+        })),
         more: Math.max(0, all.length - FILE_SESSIONS),
     };
 }
