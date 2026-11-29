@@ -101,13 +101,17 @@ const ready = (async () => {
     write('third.ts', ['// Third.', 'export const THIRD = 1;']);
     write('sub.ts', ['// Sub.', 'export const SUB = 1;']);
     write('subcmd.ts', ['// Subcmd.', 'export const SUBCMD = 1;']);
+    write('hand.ts', ['// Hand.', 'export const HAND = 1;']);
     git(['add', '-A']);
     git(['commit', '-q', '-m', 'Payments']);
 
+    // A line before any snapshot: in the commit by hand below, and in no interval.
+    write('hand.ts', ['// Hand.', '// before the snapshots', 'export const HAND = 1;']);
     snap('start', T0 + 1 * H - 60_000);
     // Prompt 1: the agent changes the file by a command, no edit of its shows it.
     snap('prompt', T0 + 1 * H);
     write('pay.ts', ['// Payments.', 'const LIMIT = 3;', 'const RETRIES = 5;', 'export function pay(order) {', '  return order.total;', '}']);
+    write('hand.ts', ['// Hand.', '// before the snapshots', 'export const HAND = 2;']);
     // Session B, in the same working tree, from before A's stop: its agent changes another file by a command.
     snap('start', T0 + 1 * H + 50_000, B);
     snap('prompt', T0 + 1 * H + 60_000, B);
@@ -128,6 +132,11 @@ const ready = (async () => {
     // working tree, naming no file of it; a sed of its writes another by its path.
     write('sync.ts', ['// Synced.', 'export const SYNCED = 2;']);
     write('extra.ts', ['// Extra.', 'export const EXTRA = 2;']);
+    // And the person's line in another file, C at work.
+    write('hand.ts', ['// Hand.', '// before the snapshots', 'export const HAND = 2;', 'export const BY_PERSON = 1;']);
+    // And a file of its own, longer than a diff is kept: its lines past the cut are nobody's for sure.
+    write('big.ts', Array.from({ length: 400 }, (_, k) => `export const BIG_${k + 1} = ${k + 1};`));
+    write('loose.ts', Array.from({ length: 400 }, (_, k) => `export const LOOSE_${k + 1} = ${k + 1};`));
     snap('prompt', T0 + 2.75 * H);
     // Prompt 4: A's agent only reads a file while C's sync writes it.
     write('third.ts', ['// Third.', 'export const THIRD = 2;']);
@@ -137,12 +146,18 @@ const ready = (async () => {
     const subEdit = edit('sub.ts', 2, ['export const SUB = 2;']);
     write('subcmd.ts', ['// Subcmd.', 'export const SUBCMD = 2;']);
     snap('stop', T0 + 2.86 * H);
+    // A commit by hand of that file, naming no session: its lines are found in what the snapshots saw in its window.
+    const at = new Date(T0 + 2.87 * H).toISOString();
+    git(['add', 'big.ts', 'loose.ts']);
+    execFileSync('git', ['-c', 'user.name=Olga', '-c', 'user.email=olga@example.com', '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', `Loose values\n\nAgent-Session: ${A}`, '--', 'loose.ts'], { cwd: repo, env: { ...process.env, GIT_AUTHOR_DATE: at, GIT_COMMITTER_DATE: at }, stdio: 'ignore' });
+    execFileSync('git', ['-c', 'user.name=Olga', '-c', 'user.email=olga@example.com', '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'Hand values', '--', 'hand.ts', 'big.ts'], { cwd: repo, env: { ...process.env, GIT_AUTHOR_DATE: at, GIT_COMMITTER_DATE: at }, stdio: 'ignore' });
     // After the last snapshot, a line nobody's snapshot or edit saw.
     write('pay.ts', [...readFileSync(file('pay.ts'), 'utf8').replace(/\n$/, '').split('\n'), '// reviewed']);
 
     pathA = session(A, [
         { at: T0 + 1 * H + 1000, prompt: ASK_COMMAND, say: 'Raising RETRIES with sed.' },
         { at: T0 + 1 * H + 2000, call: { name: 'Bash', input: { command: "sed -i 's/RETRIES = 3/RETRIES = 5/' pay.ts" }, result: '' } },
+        { at: T0 + 1 * H + 2500, call: { name: 'Bash', input: { command: "sed -i 's/HAND = 1/HAND = 2/' hand.ts" }, result: '' } },
         { at: T0 + 1 * H + 3000, say: 'Done.' },
         { at: T0 + 2 * H + 1000, prompt: ASK_EDIT, say: 'Logging before the call.' },
         { at: T0 + 2 * H + 2000, call: log },
@@ -324,6 +339,34 @@ test('a subagent at work in the interval: its edit wins over the snapshot, and w
     // Among the session's files, by a command, though no call of the session's is known to have started the subagent.
     const files = await app.ok('sessions.files', { id: A });
     assert.equal(files.files.find((f) => f.path === 'subcmd.ts')?.by_command, true);
+});
+
+test('a commit by hand naming no session: its lines from what the snapshots saw in its window, found so and said so, judged as any other', { timeout: 120_000 }, async () => {
+    await ready;
+    const b = await blame('hand.ts');
+    // The agent's command wrote it: its edit from the snapshots, found by them, not by an edit of the agent's.
+    const e = b.edits[b.at('export const HAND = 2;').edit];
+    assert.deepEqual([e?.session, e?.basis, e?.found_by, e?.command?.writes], [A, 'snapshot', 'snapshots_before', 'writes']);
+    // The person's line, C at work then: not by hand, and found so too.
+    const person = b.at('export const BY_PERSON = 1;');
+    assert.deepEqual([person.edit, person.none, b.edits[person.hand]?.found_by], [null, 'between_turns', 'snapshots_before']);
+    assert.deepEqual(b.edits[person.hand].others.map((o) => o.id), [C]);
+    // A line no interval holds: as without them.
+    assert.equal(b.at('// before the snapshots').none, 'no_session');
+    // A file the person made then: its lines in the kept diff not known whose (C at work), those past the cut not
+    // taken for the person's (by hand) as the rest of the diff's.
+    const big = await blame('big.ts');
+    assert.equal(big.at('export const BIG_1 = 1;').none, 'between_turns');
+    assert.equal(big.at('export const BIG_390 = 390;').none, 'no_session');
+});
+
+test('a file the person made while another session was at work, its diff cut: its lines past the cut not taken for the person\'s', { timeout: 120_000 }, async () => {
+    await ready;
+    // A commit whose trailer names A: A's intervals are its edits, the person's among them. The kept lines: not known
+    // whose (C at work); those past the cut: cut, not by hand as the rest of the diff would make them.
+    const loose = await blame('loose.ts');
+    assert.equal(loose.at('export const LOOSE_1 = 1;').none, 'between_turns');
+    assert.equal(loose.at('export const LOOSE_390 = 390;').none, 'cut');
 });
 
 test('no line of the snapshots: said apart from no snapshots at all', { timeout: 120_000 }, async () => {

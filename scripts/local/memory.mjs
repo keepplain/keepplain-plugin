@@ -710,7 +710,9 @@ function editsBefore(db, { committed_at: committedAt, after, project, paths }, b
     const at = Math.floor(Date.parse(committedAt ?? '') / 1000);
     if (!Number.isFinite(at) || !paths.length) return {};
     const since = Math.max(at - REWORK_DAYS * 86400, Math.floor(Date.parse(after ?? '') / 1000) || 0);
-    const rows = db.query(`select c.* from changes c join sessions s on s.id = c.session where c.kind = 'file' and c.own = 1 and c.value in (${paths.map(() => '?').join(',')})
+    // An agent's edit, as the site's: not what the git snapshots saw (basis snapshot), which Blame finds in the same window
+    // apart (blame-edits.mjs, snapshots_before).
+    const rows = db.query(`select c.* from changes c join sessions s on s.id = c.session where c.kind = 'file' and c.own = 1 and (c.basis is null or c.basis != 'snapshot') and c.value in (${paths.map(() => '?').join(',')})
         and c.turn_at > ? and c.turn_at <= ?${project ? ' and s.project = ?' : ''} order by c.turn_at, c.cursor`).all(...paths, since, at + 60, ...(project ? [project] : []));
     const found = {};
     for (const row of rows) {

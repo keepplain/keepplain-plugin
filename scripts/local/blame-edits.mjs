@@ -11,6 +11,9 @@
  *     after the file's commit before it; a line none of those wrote, also the project's other edits of the file in that
  *     time (after the commit before, within REWORK_DAYS, up to the commit): a commit its trailer puts to the session that
  *     made it, whose lines its side sessions wrote;
+ *   - a line of a commit no session is known to have made (no trailer here, no agent's edit in that time): what the git
+ *     snapshots saw change in that same time (snapshots_before), judged as below; none of it holding the line, it has
+ *     no session still;
  *   - a line not committed yet: the edits of the file after its last commit by the sessions of this working tree (their
  *     folder in the repository's root), not of another worktree or copy of the project, whose changes are not here.
  * How a line is bound to one of them: each hunk of an edit's diff (its new side: the lines it kept around and the ones
@@ -19,7 +22,8 @@
  * (match text); else to the latest that holds it at several places equally (match repeated: the same text written
  * twice, a "return null;"); a blank line or a bracket between two lines one edit wrote, in the same commit, is that
  * edit's (match neighbors); a line past the kept part of the one edit of its scope that made the file (or wrote it
- * over whole), when its diff is cut, is that edit's, not checked (match past_cut). Text alone, line by line, gave a
+ * over whole), when its diff is cut, is that edit's, not checked (match past_cut; never a snapshot's change, whose
+ * maker is judged by the lines it holds). Text alone, line by line, gave a
  * later edit's "}" written elsewhere (measured on this computer's index, 29.11.2026: one bound line in ten).
  * The edits of a scope are the agents' calls (changes) and what the plugin's git snapshots saw change between the
  * session's turns (tree_changes, schema 21), each ordered by when it began: an edit inside an interval is later than
@@ -369,6 +373,7 @@ export function blameEdits(db, result, context, { show = readable, keepFrom = nu
     const scopeOf = (sha) => {
         if (scopes.has(sha)) return scopes.get(sha);
         let [first, then] = [[], []];
+        let snapshotsOnly = false;
         const commit = commits[sha];
         if (sha === UNCOMMITTED) {
             if (!context.rev) first = rows.filter((r) => r.turn_at !== null && r.turn_at > lastCommit && here(r));
@@ -378,9 +383,18 @@ export function blameEdits(db, result, context, { show = readable, keepFrom = nu
             const from = Math.max(seconds(context.after?.[sha]) ?? 0, until === null ? 0 : until - REWORK_DAYS * 86400);
             first = rows.filter((r) => by.has(r.session) && (until === null || r.turn_at === null || r.turn_at <= until + SLACK_S)
                 && (by.get(r.session) !== 'edits_before' || (r.turn_at !== null && r.turn_at > from)));
-            if (until !== null && (commit.sessions.length || commit.none === 'not_sent')) then = rows.filter((r) => !by.has(r.session) && (r.own || r.by === 'human') && r.turn_at !== null && r.turn_at > from && r.turn_at <= until + SLACK_S);
+            const inWindow = (r) => r.turn_at !== null && r.turn_at > from && r.turn_at <= until + SLACK_S;
+            if (until !== null && (commit.sessions.length || commit.none === 'not_sent')) then = rows.filter((r) => !by.has(r.session) && (r.own || r.by === 'human') && inWindow(r));
+            // A commit no session here is known to have made, and no agent's edit in its window (edits_before found
+            // none): the intervals of the git snapshots in that same window that saw the file change (snapshots_before),
+            // judged as any other (who changed it, by hand only when nobody was at work). The site has no such facts for
+            // such a commit: here alone.
+            else if (until !== null && !commit.sessions.length && !commit.local && ['unknown', 'not_found'].includes(commit.none)) {
+                then = rows.filter((r) => r.tree && (r.own || r.by === 'human') && inWindow(r));
+                snapshotsOnly = true;
+            }
         }
-        const scope = { first, then, all: [...first, ...then] };
+        const scope = { first, then, all: [...first, ...then], snapshotsOnly };
         scopes.set(sha, scope);
         return scope;
     };
@@ -406,6 +420,11 @@ export function blameEdits(db, result, context, { show = readable, keepFrom = nu
         const clear = pick(first) ?? pick(then);
         const several = clear ? null : first.find((e) => e.claims.get(i)) ?? then.find((e) => e.claims.get(i));
         let chosen = clear ?? several;
+        // How the edit's session was found: by the commit (blameAnswer's found_by), in the commit's time by an agent's
+        // edit (edits_before) or by what the git snapshots saw then (snapshots_before: an interval, not an edit), or as
+        // an edit after the last commit. Of the edit the scope holds, also when the line goes to another session's command.
+        const byOf = (e) => (line.commit === UNCOMMITTED ? 'after_last_commit' : e && then.includes(e) ? (e.row.tree ? 'snapshots_before' : 'edits_before') : null);
+        const found = byOf(chosen);
         // A snapshot sees the whole working tree, and sessions run side by side in one: what one saw change in its
         // interval may be another's work. An edit of an agent's, or another session's interval of its agent, that holds
         // the line at that time is who wrote it; the person only when no agent did.
@@ -425,14 +444,13 @@ export function blameEdits(db, result, context, { show = readable, keepFrom = nu
                 const others = othersOf(chosen.row);
                 const writers = others.filter((o) => o.writes);
                 if (writers.length === 1) chosen = asOther(chosen, writers[0]);
-                else if (others.length) return { edit: chosen, verdict: chosen.row.by === 'human' ? 'between_turns' : 'during_turns', others, match: chosen.claims.get(i).several ? 'repeated' : 'text', hunk: chosen.claims.get(i).hunk };
+                else if (others.length) return { edit: chosen, by: found, verdict: chosen.row.by === 'human' ? 'between_turns' : 'during_turns', others, match: chosen.claims.get(i).several ? 'repeated' : 'text', hunk: chosen.claims.get(i).hunk };
             }
         }
-        // How the edit's session was found: by the commit (blameAnswer's found_by), in the commit's time, or as an edit
-        // after the last commit.
-        const byOf = (e) => (line.commit === UNCOMMITTED ? 'after_last_commit' : e && then.includes(e) ? 'edits_before' : null);
-        if (chosen) return { edit: chosen, by: byOf(chosen), match: chosen.claims.get(i).several ? 'repeated' : 'text', hunk: chosen.claims.get(i).hunk };
-        if (!scope.length) {
+        if (chosen) return { edit: chosen, by: byOf(chosen) ?? (chosen.row.seen_in ? found : null), match: chosen.claims.get(i).several ? 'repeated' : 'text', hunk: chosen.claims.get(i).hunk };
+        // A line of a commit no session is known to have made, which no interval of the snapshots in its window holds: as
+        // it was without them (no_session, before_index), not an edit that is not there (not_in_edits, cut).
+        if (!scope.length || scopes.snapshotsOnly) {
             const none = line.commit === UNCOMMITTED ? 'uncommitted' : commit.sessions.length ? 'not_in_edits' : commit.local ? 'not_indexed_yet' : commit.none === 'not_sent' ? 'session_gone'
                 : commit.none === 'not_asked' ? 'not_asked' : keptSince !== null && (seconds(commit.committed_at ?? commit.author_time) ?? Infinity) * 1000 < keptSince ? 'before_index' : 'no_session';
             return { edit: null, none, ...(none === 'uncommitted' ? { snapshots: hereSnapshots } : none === 'not_in_edits' ? { snapshots: false } : {}) };
@@ -442,8 +460,9 @@ export function blameEdits(db, result, context, { show = readable, keepFrom = nu
         const cut = scope.find((e) => e.change?.truncated);
         // Past the kept part of the one edit of its scope that wrote the whole file (made it, or wrote over it): that
         // edit's, not checked (match past_cut). With two such edits, which of them is not known.
-        // A snapshot's change an edit of the same interval shows (edited) is that edit, not one more.
-        const whole = scope.filter((e) => (e.row.op === 'add' || e.row.before === 'unknown') && !(e.row.tree && e.row.edited));
+        // Not a snapshot's change: who made it is judged by the lines it holds (above: by hand only when nobody else was
+        // at work, the agent's only by a command that writes the file), never past them.
+        const whole = scope.filter((e) => (e.row.op === 'add' || e.row.before === 'unknown') && !e.row.tree);
         if (whole.length === 1 && whole[0].change?.truncated && !wrote && i > Math.max(-1, ...whole[0].claims.keys())) {
             return { edit: whole[0], by: byOf(whole[0]), match: 'past_cut', hunk: Math.max(0, whole[0].hunks.length - 1) };
         }

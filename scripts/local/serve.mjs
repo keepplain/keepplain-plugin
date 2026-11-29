@@ -684,7 +684,8 @@
  *   CommitSession: {id, agent, agents, title, url: null, own, found_by: commit (it made the commit) | agent_session (its
  *   trailer) | edits_before (a commit by hand, or one whose trailer names no session here: its agent edited the file
  *   after the commit before, within 7 days, up to this one; the site's ChangeSearch::editsBefore and its name, but every
- *   such session, the latest edit first, where the site gives the last one) | path, at, cursor (its last edit of the
+ *   such session, the latest edit first, where the site gives the last one; changed 29.11.2026: an edit, never a change
+ *   only the git snapshots saw, which Edit.found_by snapshots_before tells apart) | path, at, cursor (its last edit of the
  *   file then), request: {cursor, text}|null (the person's request before that edit), subagent?, basis?, before?,
  *   unconfirmed?}. none: null (sessions found), not_found, not_sent (a trailer names a session the index does not
  *   have), uncommitted, not_asked (beyond the 300 newest commits). shown: {agent, mark, text, more}, the command's
@@ -700,6 +701,8 @@
  *     past_cut: the edit made the file (or wrote it over whole) and is the only such of the line's commit, but its
  *       diff is kept only in part and the line is past it: likely its, not checked (on this computer's index, eight
  *       lines in ten of a diff cut on purpose were the edit's; the others changed after it, none was another edit's).
+ *       Changed 29.11.2026: never a change the git snapshots saw, whose maker is told only by the lines it holds (by
+ *       hand only when nobody else was at work): a line past its cut is cut, or, in a commit no session made, no_session.
  *   hunk: which of edit.hunks holds it. An edit is an edit of the agent's (a call: Edit, Write, a patch, a subagent's)
  *   or, new 29.11.2026 (schema 21), what the plugin's git snapshots saw change between the session's turns (basis
  *   "snapshot"): a call's edit at the same place wins, and so does another session's edit at that time. Changed
@@ -731,6 +734,10 @@
  *   {id, cursor}), subagent?: {id, name, cursor (its own turn: sessions.subagent)}, path (the name it had then), op,
  *   at, own, found_by (as its commit's CommitSession; edits_before also for an edit of another session in the commit's
  *   time, where its trailer's session wrote no such line: a session that committed what its side sessions wrote;
+ *   snapshots_before (new 29.11.2026) for what the git snapshots saw change in an interval of a session's in that same
+ *   time, not an edit (also for a commit no session is known to have made, sessions [], and with by_hand,
+ *   between_turns, during_turns): show it apart from edits_before, "found by what the snapshots saw", not "by an
+ *   edit"; the site gives no such answer, its edits_before having no snapshots of that time to look in;
  *   after_last_commit for one not committed yet, by a session of this working tree), request: {cursor, text, at (when
  *   it was sent), from: person (prompt: its number among the person's) | session (message: its number; by: the sending
  *   session's name, by_id: its address (local_…), by_session: its id in the index; from the message's tag, else, for
