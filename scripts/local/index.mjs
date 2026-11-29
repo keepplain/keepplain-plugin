@@ -601,8 +601,8 @@ export async function indexSession(db, s, { stat = statSync(s.path), titles = ne
         });
         const sub = db.query('insert into subagents (session, id, kind, position, cursor, head, turns, data) values (?, ?, ?, ?, ?, ?, ?, ?)');
         subs.rows.forEach((r, i) => sub.run(s.id, r.id, r.kind, i, r.cursor, JSON.stringify(r.head), r.view?.turns.length ?? 0, r.view ? packTurns(r.view.turns) : null));
-        const change = db.query('insert into changes (session, kind, value, op, own, cursor, request_cursor, request, turn_at, agent, basis, before, unconfirmed) values (?,?,?,?,?,?,?,?,?,?,?,?,?)');
-        for (const c of [...changes, ...subChanges]) change.run(s.id, c.kind, c.value, c.op ?? null, c.own ? 1 : 0, c.cursor ?? null, c.request_cursor ?? null, c.request ?? null, c.turn_at ?? null, c.agent ?? null, c.basis ?? null, c.before ?? null, c.unconfirmed ? 1 : 0);
+        const change = db.query('insert into changes (session, kind, value, op, own, cursor, request_cursor, request, turn_at, agent, basis, before, unconfirmed, additions, deletions) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)');
+        for (const c of [...changes, ...subChanges]) change.run(s.id, c.kind, c.value, c.op ?? null, c.own ? 1 : 0, c.cursor ?? null, c.request_cursor ?? null, c.request ?? null, c.turn_at ?? null, c.agent ?? null, c.basis ?? null, c.before ?? null, c.unconfirmed ? 1 : 0, c.additions ?? null, c.deletions ?? null);
         insertUsage(db, s.id, read.usage.rows(stat.mtimeMs));
         insertUsage(db, s.id, read.subUsage.rows(stat.mtimeMs), 1);
     })();

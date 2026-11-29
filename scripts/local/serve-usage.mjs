@@ -22,7 +22,8 @@ const AGENTS_MS = 10 * 60_000;
 /**
  * The actions the program counts itself, by the method of this server the app takes them with (a method that answered
  * without an error, an index run only when it started one): each once, whoever asks for it. blame is the program's
- * too (keepplain blame, which the Blame screen runs, counts it). Not taken from usage.count, so none is counted twice.
+ * too: the Blame screen's blame.file here, keepplain blame in a terminal. Not taken from usage.count, so none is counted
+ * twice.
  */
 const PROGRAM_COUNTS = {
     'memory.add': () => 'memory_add',
@@ -34,6 +35,8 @@ const PROGRAM_COUNTS = {
     'storage.clear': () => 'storage_clear',
     'storage.keep': (p) => (p.days !== undefined ? 'storage_keep' : null),
     'index.run': (p, r) => (r?.started ? (p.rebuild ? 'index_rebuild' : 'index_run') : null),
+    // The Blame screen asks for a file here (blame.file); keepplain blame counts its own.
+    'blame.file': () => 'blame',
 };
 const PROGRAM_ACTIONS = new Set(['blame', 'memory_add', 'memory_edit', 'memory_archive', 'memory_restore', 'memory_unaccept', 'task_withdraw', 'storage_clear', 'storage_keep', 'index_run', 'index_rebuild']);
 /** What the app counts itself (usage.count): the rest of the contract's actions. */
@@ -158,7 +161,7 @@ export const USAGE_METHODS = {
                 if (!SCREENS.includes(value)) throw new RpcError(-32602, `screen is one of ${SCREENS.join(', ')}: the site refuses a report with any other, so it is not counted.`, { allowed: SCREENS });
                 kind = 'screens';
             } else if (k === 'action') {
-                if (PROGRAM_ACTIONS.has(value)) throw new RpcError(-32602, `${value} is counted by the program itself (${value === 'blame' ? 'keepplain blame, which the Blame screen runs' : 'the method the app takes it with'}): not by the app.`, { allowed: APP_ACTIONS });
+                if (PROGRAM_ACTIONS.has(value)) throw new RpcError(-32602, `${value} is counted by the program itself (${value === 'blame' ? 'blame.file, which the Blame screen asks' : 'the method the app takes it with'}): not by the app.`, { allowed: APP_ACTIONS });
                 if (!APP_ACTIONS.includes(value)) throw new RpcError(-32602, `action is one of ${APP_ACTIONS.join(', ')}: the site refuses a report with any other, so it is not counted.`, { allowed: APP_ACTIONS });
                 kind = 'actions';
             } else {

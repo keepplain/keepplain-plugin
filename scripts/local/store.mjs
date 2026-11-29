@@ -27,7 +27,8 @@
  *     the session's turn that started that subagent (subagents.cursor); basis, before, unconfirmed: the change's own
  *     marks (lib/slim.mjs FileChange: basis "call", taken from the call's input, as a subagent's edits are; before
  *     "unknown", a file written over whose old content is not known; unconfirmed 1, the tool's answer did not say it
- *     applied);
+ *     applied); additions, deletions: the lines a file's change added and removed (its diff's counts, whole even when
+ *     the diff is cut; null for a commit);
  *   - tasks: the pieces of work sessions are grouped into (tasks.mjs);
  *   - usage: the tokens its model calls spent (lib/usage.mjs, as the site counts them), per hour and model: the app's
  *     statistics (serve-storage.mjs). cache_write_5m and cache_write_1h are the part of cache_write the agent gave a
@@ -119,8 +120,12 @@ import { dirname, join } from 'node:path';
  * 19: a subagent's head says how many of the files it changed are outside the project over its whole conversation
  * (files_outside, the renderer's count of a whole one), for a view that reads it in parts. Not in the file sent to the
  * site.
+ * 20: a change of a file says how many lines it added and removed (changes.additions, deletions: the counts of its
+ * diff, Turn.change), for the files agents changed lately and those of a session (serve: changes.recent,
+ * sessions.files) without reading every session's turns; and lib/turns.mjs of 29.11.2026: a call whose answer has no
+ * text (ToolSearch's, links alone) carries no_output among its flags, so the answers after it are not drawn under it.
  */
-export const SCHEMA = 19;
+export const SCHEMA = 20;
 
 /** contentless_delete, which the passages' index needs, came in SQLite 3.43 (macOS 14's own). */
 const OLDEST_SQLITE = [3, 43, 0];
@@ -228,7 +233,9 @@ create table if not exists changes (
     agent text,
     basis text,
     before text,
-    unconfirmed integer not null default 0
+    unconfirmed integer not null default 0,
+    additions integer,
+    deletions integer
 );
 create index if not exists changes_value on changes(kind, value);
 create index if not exists changes_session on changes(session);

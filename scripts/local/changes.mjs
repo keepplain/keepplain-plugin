@@ -113,8 +113,11 @@ function changeOf(turn, committing, printed) {
         if (change.outside || path.startsWith('…') || `/${path}`.includes('/../') || change.root) return null;
         // Its marks as the site's FileChange has them: taken from the call's input (a subagent's), the old content not
         // known (a file written over), not confirmed by the tool's answer.
+        const count = (n) => (Number.isInteger(n) && n >= 0 ? n : null);
         return {
             kind: 'file', value: path, op: typeof change.op === 'string' ? change.op.slice(0, 16) : null, own: change.source !== 'git',
+            // The lines it added and removed, as its diff counts them (lib/turns.mjs, changeTurn).
+            additions: count(change.additions), deletions: count(change.deletions),
             ...(change.basis === 'call' ? { basis: 'call' } : {}), ...(change.before === 'unknown' ? { before: 'unknown' } : {}), ...(change.unconfirmed === true ? { unconfirmed: true } : {}),
         };
     }

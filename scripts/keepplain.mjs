@@ -47,7 +47,9 @@
  *   keepplain sessions [--limit=N]            the Claude Code, Codex, Cursor and Pi sessions of this folder, newest first (lib/sessions.mjs)
  *     --all [--days=N]                            every folder's, changed in the last 30 days, each with its project
  *   keepplain blame <file> [-L <from>,<to>]   git blame of a file with the agent session behind each line (lib/blame.mjs):
- *     --rev=<commit> -w --color=auto|always|never  the commits go to the site, the code never; --json for the desktop app
+ *     --rev=<commit> -w --color=auto|always|never  the commits go to the site, the code never; --json for the desktop app;
+ *                                                 with the local index on, the agent's edit behind each line and the
+ *                                                 request it answered (local/blame-edits.mjs), the sessions from here
  *   keepplain limits install|status|fit|share|uninstall   what a Claude plan's usage limits are made of, measured on
  *                                                 this computer from Claude Code's limit figures and the transcripts
  *                                                 (limits/cli.mjs); share sends only the fitted numbers (POST /api/v1/limits)
@@ -1183,15 +1185,19 @@ async function sessions() {
  * `blame <file>`: each line's commit and the session behind it (lib/blame.mjs). The commits go to the site when this
  * computer is signed in, the code never; a trailer naming a session the site does not hold is looked for here.
  */
-/** blame's lookup on the local index, when it is on and this is the program as Bun runs it; null otherwise. */
-async function localAsk() {
+/**
+ * blame's lookup on the local index, when it is on and this is the program as Bun runs it; null otherwise. {ask: the
+ * sessions behind the commits, edits: the edit behind each line (local/blame-edits.mjs)}.
+ */
+async function localBlame() {
     if (!globalThis.Bun || !(await import('./local/cli.mjs')).localOn()) return null;
     const { dbPath, openStore } = await import('./local/store.mjs');
     const opened = await openStore(dbPath(credentialsHome()), { readonly: true });
     if (!opened) return null;
-    const { blameAnswer } = await import('./local/memory.mjs');
+    const [{ blameAnswer }, { blameEdits }, { keepCutoff }] = await Promise.all([import('./local/memory.mjs'), import('./local/blame-edits.mjs'), import('./local/cli.mjs')]);
+    const keepFrom = keepCutoff(credentialsHome());
 
-    return async (body) => blameAnswer(opened.db, body);
+    return { ask: async (body) => blameAnswer(opened.db, body), edits: async (result, context) => blameEdits(opened.db, result, context, { keepFrom }) };
 }
 
 async function blame() {
@@ -1208,11 +1214,14 @@ async function blame() {
         else if (rest[i] === '-w') ignoreWhitespace = true;
         else if (!rest[i].startsWith('-') && file === null) file = rest[i];
     }
+    const here = await localBlame();
     const result = await collectBlame({
         file, lines, ignoreWhitespace, rev: option('rev') ?? null,
         projectKey: (root) => projectOf(root)?.key ?? null,
-        // With the local index on, the sessions behind each commit are this computer's (scripts/local/memory.mjs).
-        ask: (await localAsk()) ?? (token ? (body) => api('POST', '/api/v1/blame', json(body), true, 30_000) : null),
+        // With the local index on, the sessions behind each commit are this computer's (scripts/local/memory.mjs), and
+        // so is the edit behind each line (scripts/local/blame-edits.mjs).
+        ask: here?.ask ?? (token ? (body) => api('POST', '/api/v1/blame', json(body), true, 30_000) : null),
+        edits: here?.edits ?? null,
         local: async (id) => {
             const agent = agentOfSession(id, env);
             const path = agent ? sessionPath(agent, id, env) : null;

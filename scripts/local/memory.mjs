@@ -335,7 +335,13 @@ export function changesBehind(db, args, byId, show = readable) {
     const lastEdit = (session) => (paths.length ? db.query(`select * from changes where session = ? and kind = 'file' and value in (${paths.map(() => '?').join(',')}) order by cursor desc limit 1`).get(session, ...paths) : null);
     if (args.commit) {
         const sha = String(args.commit).toLowerCase();
-        for (const row of db.query("select * from changes where kind = 'commit' and (value like ? || '%' or ? like value || '%') order by own desc, cursor").all(sha, sha)) {
+        // A sha kept short or long, either the start of the other: all start with the same 7 characters, which the index
+        // on (kind, value) finds without reading every change (blame asks this for each commit of a file).
+        const head = sha.slice(0, 7);
+        const commitRows = sha.length >= 7
+            ? db.query("select * from changes where kind = 'commit' and value >= ? and value < ? || 'g' order by own desc, cursor").all(head, head).filter((r) => r.value.startsWith(sha) || sha.startsWith(r.value))
+            : db.query("select * from changes where kind = 'commit' and (value like ? || '%' or ? like value || '%') order by own desc, cursor").all(sha, sha);
+        for (const row of commitRows) {
             found[row.session] ??= describe(lastEdit(row.session) ?? row, { found_by: 'commit', own: Boolean(row.own) });
         }
     }
@@ -662,24 +668,59 @@ export { WITHHELD };
  * `keepplain blame` from this computer: the answer the site's POST /api/v1/blame gives (BlameSessions), for one
  * request's commits, from the local index. {commits: {sha: {sessions, closed, none}}}.
  */
-export function blameAnswer(db, body) {
+export function blameAnswer(db, body, { show = readable } = {}) {
     const { byId } = catalog(db);
-    const order = { commit: 0, agent_session: 1, path: 2 };
+    const order = { commit: 0, agent_session: 1, edits_before: 2, path: 3 };
     const commits = {};
     for (const c of body.commits ?? []) {
         const sha = String(c.sha ?? '').toLowerCase();
         if (!/^[0-9a-f]{7,40}$/.test(sha)) continue;
-        const found = changesBehind(db, { commit: sha, paths: [c.path ?? body.path].filter(Boolean), match: 'exact', subject: c.subject ?? null, agent_sessions: c.agent_sessions ?? [] }, byId);
+        const paths = [c.path ?? body.path].filter(Boolean);
+        let found = changesBehind(db, { commit: sha, paths, match: 'exact', subject: c.subject ?? null, agent_sessions: c.agent_sessions ?? [] }, byId, show);
+        // A commit no session here made or is named by: one made by hand after the agents' edits (the site's
+        // ChangeSearch::editsBefore, also when its trailer names a session this computer does not have). Its work is theirs.
+        if (!Object.keys(found).length) found = editsBefore(db, { ...c, project: body.project_key ?? null, paths }, byId, show);
         const sessions = Object.entries(found).filter(([id]) => byId.has(id))
-            .sort(([a, x], [b, y]) => (x.own ? 0 : 1) - (y.own ? 0 : 1) || (order[x.found_by] ?? 9) - (order[y.found_by] ?? 9) || byId.get(b).at - byId.get(a).at)
+            .sort(([a, x], [b, y]) => (x.own ? 0 : 1) - (y.own ? 0 : 1) || (order[x.found_by] ?? 9) - (order[y.found_by] ?? 9) || (y.turn_at ?? 0) - (x.turn_at ?? 0) || byId.get(b).at - byId.get(a).at)
             .map(([id, change]) => {
                 const s = byId.get(id);
-                // Beyond the site's answer: a subagent made the change (its id), and the change's marks (changesBehind).
+                // Beyond the site's answer: a subagent made the change (its id), the change's marks (changesBehind), and
+                // the person's request it answered ({cursor, text}, as search gives it).
                 const marks = Object.fromEntries(['subagent', 'basis', 'before', 'unconfirmed'].filter((k) => change[k]).map((k) => [k, change[k]]));
-                return { id, agent: s.agent, agents: [s.agent], title: readable(s.title || firstLine(s.first_prompt)), url: null, own: Boolean(change.own), found_by: change.found_by, at: new Date(s.at).toISOString(), cursor: change.cursor, ...marks };
+                return { id, agent: s.agent, agents: [s.agent], title: show(s.title || firstLine(s.first_prompt)), url: null, own: Boolean(change.own), found_by: change.found_by, at: new Date(s.at).toISOString(), cursor: change.cursor, request: change.request, ...marks };
             });
         commits[sha] = { sessions, closed: [], none: sessions.length ? null : c.agent_sessions?.length ? 'not_sent' : 'not_found' };
     }
 
     return { commits };
+}
+
+/** How far back a commit by hand is put to the agents' edits before it (the site's coders.commits.rework_days). */
+export const REWORK_DAYS = 7;
+
+/**
+ * The sessions behind a commit by hand (the site's ChangeSearch::editsBefore): those of $project whose agent edited
+ * one of its $paths after the file was last committed before it ($after; within REWORK_DAYS) and up to its time
+ * ($committed_at, a minute's slack for the clocks). Unlike the site, which takes the last editor of each file, every
+ * such session, the one that edited last first: the lines tell which edit wrote what (blame-edits.mjs). Each at its
+ * last edit in that time, found_by edits_before, own (its agent's work, whoever committed it). Nothing without the
+ * commit's time: an edit after it would pass for its work.
+ */
+function editsBefore(db, { committed_at: committedAt, after, project, paths }, byId, show) {
+    const at = Math.floor(Date.parse(committedAt ?? '') / 1000);
+    if (!Number.isFinite(at) || !paths.length) return {};
+    const since = Math.max(at - REWORK_DAYS * 86400, Math.floor(Date.parse(after ?? '') / 1000) || 0);
+    const rows = db.query(`select c.* from changes c join sessions s on s.id = c.session where c.kind = 'file' and c.own = 1 and c.value in (${paths.map(() => '?').join(',')})
+        and c.turn_at > ? and c.turn_at <= ?${project ? ' and s.project = ?' : ''} order by c.turn_at, c.cursor`).all(...paths, since, at + 60, ...(project ? [project] : []));
+    const found = {};
+    for (const row of rows) {
+        if (!byId.has(row.session)) continue;
+        found[row.session] = {
+            path: row.value, commit: null, op: row.op, cursor: row.cursor, times: null, turn_at: row.turn_at,
+            request: row.request_cursor !== null ? { cursor: row.request_cursor, text: show(row.request ?? '') } : null,
+            ...(row.agent ? { subagent: row.agent } : {}), found_by: 'edits_before', own: true,
+        };
+    }
+
+    return found;
 }

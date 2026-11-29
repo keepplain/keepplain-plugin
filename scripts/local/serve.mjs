@@ -32,6 +32,7 @@
  *           record), unchanged (memory.edit with the same text), not_asked (tasks.decide: data {why, session}),
  *           not_answered (tasks.withdraw: data {why, session}), indexing
  *           (storage.clear of the index while an index run holds it: data {why, run}; clear once it is over)
+ *   -32006  the file cannot be blamed (blame.file); data: {why, file, lines?}
  *   -32005  the index of this computer's sessions is not built yet; data: {built: false}. Every method of search,
  *           sessions, tasks and stats answers it until the first index.run is done; index.status says how far it is.
  *
@@ -651,6 +652,80 @@
  * builds.refresh {} → BuildsStatus & {asking}: the site asked now, when a sent session is on screen; at most once a
  *   minute (asking false: asked within the minute, or nothing to ask). Not waited for: builds.changed says how it went.
  *
+ * ── Blame: the agent's edit behind each line of a file (new 29.11.2026; serve-blame.mjs) ────────────────────────────
+ * The answer `keepplain blame <file> --json` gives (lib/blame.mjs), in two steps so the code shows at once: blame.file
+ * waits for git blame alone (a fifth of a second on this computer, whatever the size); blame.edits for the rest of git
+ * (the commits' times and trailers, the file's history: started with the first step) and the index (a third of a
+ * second to half a second). The two answers together are the command's: commits[sha] of the first with the second's
+ * fields, lines[i] of the first with the second's lines[i]. How a line is bound to an edit: scripts/local/blame-edits.mjs.
+ * blame.file {file: absolute path, from?: n, to?: n} → {ticket, file (its path in the repository), root, rev: "HEAD",
+ *   lines: [{n, commit: sha, text}], commits: {sha: Commit}}. from and to (together): only those lines, as git blame
+ *   -L; a file of more than 10 000 lines needs them. Commit: {short, subject (null for the lines not committed: sha of
+ *   forty zeros), author, author_time, committed_at: null, path (the file's name in that commit), agent_sessions: [],
+ *   sessions: [], closed: [], none: "unknown" | "uncommitted", local: null} (committed_at, agent_sessions and the
+ *   sessions come with blame.edits). -32006 the file cannot be blamed: data {why, file, lines?}; why: not_found,
+ *   folder, not_git (not in a git repository), not_in_repository, too_long (lines: how many it has; ask for a part).
+ *   -32602 for a path that is not absolute, or from and to apart or reversed. The usage report's actions.blame.
+ * blame.edits {ticket} → {ticket, status: "ok", project: key|null, commits: {sha: {committed_at, agent_sessions (its
+ *   Agent-Session trailers), sessions: [CommitSession], closed: [], none, local: null, shown}}, lines: [LineEdit],
+ *   edits: {key: Edit}, kept_since: ISO|null, summary: [{kind, lines}], sessions: [CommitSession & {key, lines}]}. The
+ *   second step of the blame.file that gave ticket; a ticket is taken once and kept 10 minutes (the last eight):
+ *   -32002 otherwise (ask blame.file again). -32005 without an index. kept_since: since when the index holds this
+ *   project's sessions (its first session here, or the start of the keeping time, the later). summary and sessions
+ *   count the lines by the edit behind each (kind: the edit's agent, none for a line no agent edit wrote, uncommitted
+ *   for one not committed that none wrote either; sessions: those whose edits wrote lines, the most lines first), not
+ *   by commit.
+ *   CommitSession: {id, agent, agents, title, url: null, own, found_by: commit (it made the commit) | agent_session (its
+ *   trailer) | edits_before (a commit by hand, or one whose trailer names no session here: its agent edited the file
+ *   after the commit before, within 7 days, up to this one; the site's ChangeSearch::editsBefore and its name, but every
+ *   such session, the latest edit first, where the site gives the last one) | path, at, cursor (its last edit of the
+ *   file then), request: {cursor, text}|null (the person's request before that edit), subagent?, basis?, before?,
+ *   unconfirmed?}. none: null (sessions found), not_found, not_sent (a trailer names a session the index does not
+ *   have), uncommitted, not_asked (beyond the 300 newest commits). shown: {agent, mark, text, more}, the command's
+ *   gutter for the commit.
+ *   LineEdit, in the order of the lines: {n, edit: key, match, hunk} or {n, edit: null, none, last?}. match, how sure
+ *   the binding is, the surest first:
+ *     text: the edit's diff, laid over the file with its context, holds this line at this one place;
+ *     neighbors: a blank line or a bracket between two lines the edit holds so, in the same commit;
+ *     repeated: the edit wrote this text, but at several places alike (a "return null;"): one of them is this one;
+ *     past_cut: the edit made the file (or wrote it over whole) and is the only such of the line's commit, but its
+ *       diff is kept only in part and the line is past it: likely its, not checked (on this computer's index, eight
+ *       lines in ten of a diff cut on purpose were the edit's; the others changed after it, none was another edit's).
+ *   hunk: which of edit.hunks holds it. none, why no edit: not_in_edits (the agents' edits of its commit, or since the
+ *   last commit, wrote other lines: it was changed by hand, or by a command an agent ran; the index does not read the
+ *   git snapshots that would tell which, so never "by hand"), cut (an edit's diff is kept only in part: not checked),
+ *   withheld (the file may hold secrets: its edits' content is not kept), before_index (its commit is older than
+ *   kept_since: KeepPlain held no sessions of the project when it was written), no_session (no session behind its
+ *   commit, in the time the index holds), session_gone (its trailer names a session not on this computer), not_asked,
+ *   uncommitted (not committed, and no agent edit of the file since its last commit). last: {edit: key, wrote?: text}:
+ *   with not_in_edits, the edit that wrote at this place and what it wrote there (the file has something else now:
+ *   "the agent wrote = 3, the file has = 4"); with cut, the edit cut short.
+ *   Edit: {key, session, agent, title, cursor (the session's turn of the edit; open the session there: sessions.turns
+ *   {id, cursor}), subagent?: {id, name, cursor (its own turn: sessions.subagent)}, path (the name it had then), op,
+ *   at, own, found_by (as its commit's CommitSession; edits_before also for an edit of another session in the commit's
+ *   time, where its trailer's session wrote no such line: a session that committed what its side sessions wrote;
+ *   after_last_commit for one not committed yet, by a session of this working tree), request: {cursor, text, from:
+ *   person (prompt: its number among the person's) | session (message: its number, by: who sent it) | null}|null (the
+ *   request is one of 20 characters or more, as search takes it), then: {cursor, prompt, text}|null (the person's last
+ *   prompt between the request and the edit, a short one: "go on"), prompts (how many the session has: "prompt 3 of
+ *   6"), said: the agent's last words before the edit (after the request; up to 400 characters)|null, hunks: [{header
+ *   ("@@ -12,6 +12,9 @@", null where the edit gave no line numbers: a subagent's, Cursor's), old_start, new_start
+ *   (null then too), at (the file's line it begins at now), lines: ["+…", "-…", " …"] (null, with at null, for a hunk
+ *   none of whose lines is in the file now: the whole diff is the turn's text in sessions.turns)}], truncated? (the
+ *   diff is cut at 300 lines or 20 000 characters), withheld?, before?: "unknown" (a file written over: only its new
+ *   content), unconfirmed? (the tool's answer did not say it applied), basis?: "call" (read from the call, not from
+ *   what the tool did), additions, deletions, lines (how many of the file's lines it holds now)}. Its key names it for
+ *   this answer only.
+ * changes.recent {project?: key, limit?: 1..200 (default 30)} → {files: [{path, project: Project, file: absolute
+ *   path|null (on this computer, in the project's folder), at (the last edit), edits, additions, deletions (their
+ *   lines, summed over the edits), sessions: [{id, agent, agent_name, title, at}] (the five latest), more, agents,
+ *   uncommitted: true|false|null (git status of the project's folder; null when it is not here)}]}: the files agents
+ *   edited, the latest first. -32602 for an unknown project.
+ * sessions.files {id} → {session_id, files: [{path, op (its last edit's), ops, edits, additions, deletions, cursor
+ *   (its last edit's turn), first_cursor, at, own, by_session (the session's agent edited it, not only its subagents),
+ *   subagents: [{id, name}], file: absolute path|null}]}: the files the session changed, in the order it first did.
+ *   -32002 for an unknown id.
+ *
  * ── Notifications ────────────────────────────────────────────────────────────────────────────────────────────────────
  * index.progress {run: Run}: a run going on did more, at most twice a second; listing, then running with done of total.
  * index.finished {run: Run}: the run is over: done, failed, stopped, or busy. Its sessions, tasks and doubts are in the
@@ -725,6 +800,7 @@ import { RpcError, WAY } from './rpc.mjs';
 import { agentName, closeIndex, heldIndex, INDEX_METHODS, stopWatching } from './serve-index.mjs';
 import { askPricesWhileServing, pruneAtStart, STORAGE_METHODS, stopAskingPrices } from './serve-storage.mjs';
 import { BUILD_METHODS, buildsWhileServing, stopBuilds } from './serve-builds.mjs';
+import { BLAME_METHODS } from './serve-blame.mjs';
 import { countMethod, noteApp, stopUsage, USAGE_METHODS, usageWhileServing } from './serve-usage.mjs';
 
 export { RpcError, WAY };
@@ -1113,6 +1189,9 @@ export const METHODS = {
 
     // What became of the sessions sent to the site: serve-builds.mjs.
     ...BUILD_METHODS,
+
+    // Blame: the edit behind each line, and the files agents changed: serve-blame.mjs.
+    ...BLAME_METHODS,
 };
 
 /**

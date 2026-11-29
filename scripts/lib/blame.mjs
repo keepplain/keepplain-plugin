@@ -8,7 +8,7 @@
 import { execFile } from 'node:child_process';
 import { required } from './programs.mjs';
 import { existsSync, statSync } from 'node:fs';
-import { dirname, isAbsolute, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { relativeTo } from './edits.mjs';
 import { Failure } from './failure.mjs';
@@ -122,49 +122,101 @@ async function details(root, shas) {
 }
 
 /**
- * For each commit of the file, when the file was committed before it: the site puts a commit by hand to the edits made
- * since then (ChangeSearch, edits_before), not to older ones another commit took. Through renames.
+ * The file's commits, through renames: for each, when the file was committed before it (after: the site puts a commit
+ * by hand to the edits made since then, ChangeSearch edits_before, not to older ones another commit took); the names
+ * the file had (names: its edits in the sessions are kept under the name it had then); when it was last committed
+ * (last: an edit after it is not committed yet).
  */
-async function previousCommits(root, path, rev) {
-    const text = await git(root, ['log', '--follow', '--format=%H%x09%cI', ...(rev ? [rev] : []), '--', path]).catch(() => '');
-    const history = text.split('\n').map((line) => line.replace(/\r$/, '').split('\t')).filter(([sha]) => /^[0-9a-f]{40}$/.test(sha ?? ''));
+async function fileHistory(root, path, rev) {
+    const text = await git(root, ['log', '--follow', '--format=%H%x09%cI', '--name-only', ...(rev ? [rev] : []), '--', path]).catch(() => '');
+    const history = [];
+    const names = new Set([path]);
+    for (const line of text.split('\n').map((l) => l.replace(/\r$/, ''))) {
+        const [sha, at] = line.split('\t');
+        if (/^[0-9a-f]{40}$/.test(sha ?? '') && at) history.push([sha, at]);
+        else if (line.trim() && history.length) names.add(line.trim());
+    }
     const after = {};
     history.forEach(([sha], i) => {
         if (history[i + 1]) after[sha] = history[i + 1][1];
     });
 
-    return after;
+    return { after, names: [...names].slice(0, 20), last: history[0]?.[1] ?? null };
 }
 
 /**
- * The blame of $file with the session behind each commit. $projectKey gives the repository's project key from its root
- * (lib/git.mjs, projectOf); $ask posts one request's body to the site and returns its answer, or is null when this
- * computer is not signed in; $local describes a session of this computer by its id, or returns null. status: ok,
- * signed_out, or unreachable with the site's or the network's message.
+ * The blame of $file with the session behind each commit, and with $edits the agent's edit behind each line. One call
+ * of the two steps below (readBlame, then lookUp): the terminal's and --json's answer.
  */
-export async function collectBlame({ file, cwd = process.cwd(), rev = null, lines = null, ignoreWhitespace = false, projectKey = () => null, ask = null, local = null }) {
+export async function collectBlame(options) {
+    return lookUp(await readBlame(options), options);
+}
+
+/**
+ * The first step: what git says, at once. {result: {file, root, rev, lines, commits}, context}: each commit without
+ * its sessions yet (sessions [], none 'unknown', and 'uncommitted' for the lines not committed), and without when it
+ * was committed and its trailers (committed_at null, agent_sessions []: lookUp fills them in); context is what the
+ * second step needs, not part of the answer. Each git command takes a quarter of a second to start on Windows: this
+ * step waits for git blame alone (the repository's root is asked beside it), and the rest (the commits' times and
+ * trailers, the file's history, the project's key) starts now and is waited for by the second. The file must have at
+ * most MAX_LINES lines, or be given $lines (git blame's -L).
+ */
+export async function readBlame({ file, cwd = process.cwd(), rev = null, lines = null, ignoreWhitespace = false, projectKey = () => null }) {
     if (!file) throw new Failure('Which file? keepplain blame <file>');
     if (lines !== null && !/^\d+(,[+-]?\d+)?$/.test(lines)) throw new Failure(`-L takes <from>,<to> line numbers, as git blame does: ${lines}`);
     if (rev !== null && (!/^[\w./~^@{}-]{1,200}$/.test(rev) || rev.startsWith('-'))) throw new Failure(`That is not a commit: ${rev}`);
-    const { root, path } = await locate(file, cwd, rev);
-    const project = projectKey(root);
-    const blamed = parsePorcelain(await git(root, ['blame', '--porcelain', ...(ignoreWhitespace ? ['-w'] : []), ...(lines ? ['-L', lines] : []), ...(rev ? [rev] : []), '--', path]));
+    const blameArgs = (path) => ['blame', '--porcelain', ...(ignoreWhitespace ? ['-w'] : []), ...(lines ? ['-L', lines] : []), ...(rev ? [rev] : []), '--', path];
+    // A file of the working tree is blamed from its own folder while its repository is looked for.
+    const absolute = isAbsolute(file) ? file : resolve(cwd, file);
+    const here = rev === null && existsSync(absolute) && statSync(absolute).isFile();
+    const [{ root, path }, early] = await Promise.all([locate(file, cwd, rev), here ? git(dirname(absolute), blameArgs(basename(absolute))).catch((e) => e) : null]);
+    if (early instanceof Error) throw early;
+    const history = fileHistory(root, path, rev);
+    const blamed = parsePorcelain(early ?? (await git(root, blameArgs(path))));
     if (blamed.lines.length > MAX_LINES && lines === null) {
+        history.catch(() => {});
         throw new Failure(`${path} has ${blamed.lines.length} lines. Blame a part of it: -L <from>,<to>.`);
     }
 
     const shas = Object.keys(blamed.commits).filter((sha) => sha !== UNCOMMITTED);
-    const dated = await details(root, shas);
-    const after = await previousCommits(root, path, rev);
+    const pending = Promise.all([details(root, shas), history]);
+    // Waited for by lookUp; a failure is its to tell.
+    pending.catch(() => {});
     const commits = {};
     for (const [sha, c] of Object.entries(blamed.commits)) {
         commits[sha] = {
             short: sha.slice(0, 7), subject: sha === UNCOMMITTED ? null : c.summary, author: c.author, author_time: c.author_time,
-            committed_at: dated[sha]?.committed_at ?? null, path: c.filename ?? path, agent_sessions: dated[sha]?.agent_sessions ?? [],
+            committed_at: null, path: c.filename ?? path, agent_sessions: [],
             sessions: [], closed: [], none: sha === UNCOMMITTED ? 'uncommitted' : 'unknown', local: null,
         };
     }
 
+    return {
+        result: { file: path, root, rev: rev ?? 'HEAD', lines: blamed.lines, commits },
+        context: { project: null, projectKey, path, rev, pending },
+    };
+}
+
+/**
+ * The second step, over the first's answer: the sessions behind its commits and, with $edits, the edit behind each
+ * line. $ask posts one request's body to the site (or answers it from the local index) and returns its answer, or is
+ * null when this computer is not signed in; $local describes a session of this computer by its id, or returns null;
+ * $edits (local/blame-edits.mjs) takes the result and the context and gives {edits, lines: [{n, edit, ...}]}, the lines
+ * in the result's order. status: ok, signed_out, or unreachable with the site's or the network's message. The first
+ * step's result is changed in place and returned, with its summary and sessions.
+ */
+export async function lookUp({ result, context }, { ask = null, local = null, edits = null } = {}) {
+    const { commits } = result;
+    // What the first step started: each commit's time and trailers, the file's history, the project's key.
+    const [dated, history] = await context.pending;
+    for (const [sha, commit] of Object.entries(commits)) {
+        commit.committed_at = dated[sha]?.committed_at ?? null;
+        commit.agent_sessions = dated[sha]?.agent_sessions ?? [];
+    }
+    Object.assign(context, { after: history.after, names: history.names, last_commit_at: history.last });
+    context.project = context.projectKey ? context.projectKey(result.root) : null;
+    const { project, path, after } = context;
+    const shas = Object.keys(commits).filter((sha) => sha !== UNCOMMITTED);
     // The newest commits first: those are the ones agents made. Older than the limit, not looked up.
     const time = (sha) => Date.parse(commits[sha].committed_at ?? commits[sha].author_time ?? '') || 0;
     const asked = [...shas].sort((a, b) => time(b) - time(a));
@@ -220,7 +272,12 @@ export async function collectBlame({ file, cwd = process.cwd(), rev = null, line
         }
     }
 
-    return withShown({ file: path, root, rev: rev ?? 'HEAD', status, ...(message ? { message } : {}), lines: blamed.lines, commits });
+    // The edit behind each line, from the local index: its lines take {edit, match, ...} beside {n, commit, text}.
+    const found = edits ? await edits(result, context) : null;
+    if (found) found.lines.forEach((l, i) => Object.assign(result.lines[i], l));
+    const { file, root, rev, lines } = result;
+
+    return withShown({ file, root, rev, status, ...(message ? { message } : {}), lines, commits, ...(found ? { edits: found.edits, kept_since: found.kept_since ?? null } : {}) });
 }
 
 /** What the gutter says of a commit: its agent (for the colour), the mark, the words and how many more sessions. */
@@ -249,6 +306,18 @@ function withShown(result, names = {}) {
     for (const commit of Object.values(result.commits)) commit.shown = shownOf(commit, { ...AGENT_NAMES, ...names });
     for (const line of result.lines) {
         const commit = result.commits[line.commit];
+        // With the edit behind each line (the local index), the lines are counted by who wrote them: the edit's agent and
+        // session; a line no agent edit wrote is no agent's, whatever its commit's sessions.
+        if (result.edits) {
+            const edit = line.edit ? result.edits[line.edit] : null;
+            const kind = edit ? edit.agent ?? 'other' : line.commit === UNCOMMITTED ? 'uncommitted' : 'none';
+            counts.set(kind, (counts.get(kind) ?? 0) + 1);
+            if (edit) {
+                const s = commit.sessions.find((x) => x.id === edit.session) ?? { id: edit.session, agent: edit.agent, agents: [edit.agent], title: edit.title, url: null, own: edit.own, found_by: edit.found_by };
+                sessions.set(edit.session, { key: edit.session, ...s, closed: false, local: false, lines: (sessions.get(edit.session)?.lines ?? 0) + 1 });
+            }
+            continue;
+        }
         const kind = commit.sessions[0] || commit.closed[0] || commit.local ? (commit.shown.agent ?? 'other') : commit.none === 'uncommitted' ? 'uncommitted' : 'none';
         counts.set(kind, (counts.get(kind) ?? 0) + 1);
         const session = commit.sessions[0] ? { key: commit.sessions[0].id, ...commit.sessions[0], closed: false, local: false }
@@ -266,19 +335,41 @@ function withShown(result, names = {}) {
 
 const AGENT_NAMES = { 'claude-code': 'Claude Code', codex: 'Codex', cursor: 'Cursor', pi: 'Pi', antigravity: 'Antigravity', copilot: 'Copilot', 'gemini-cli': 'Gemini CLI', windsurf: 'Windsurf', aider: 'Aider' };
 
+/** What a line says when the local index found no agent edit that wrote it, in a commit it found sessions for. */
+const UNBOUND = { not_in_edits: 'no agent edit wrote it', cut: "the agent's edit, cut short", withheld: 'edited, content not kept' };
+
+/**
+ * The gutter of one line. With the edits of the local index: an edit's line says its agent and the person's request
+ * it answered (the session's title without one); a line no edit wrote, in a commit of sessions, says so rather than
+ * lend it the session; the others as their commit. Without them, its commit's (shownOf).
+ */
+function gutterOf(result, line) {
+    const commit = result.commits[line.commit];
+    if (!result.edits || line.edit === undefined) return commit.shown;
+    const edit = line.edit ? result.edits[line.edit] : null;
+    if (edit) {
+        const about = String(edit.request?.text || edit.title || 'untitled session').replace(/\s+/g, ' ').trim();
+
+        return { agent: edit.agent, mark: edit.own ? '●' : '○', text: `${AGENT_NAMES[edit.agent] ?? edit.agent ?? 'Agent'} · “${about}”`, more: 0 };
+    }
+    if (UNBOUND[line.none]) return { agent: null, mark: ' ', text: UNBOUND[line.none], more: 0 };
+
+    return commit.shown;
+}
+
 /** The blame for a terminal: the gutter on the first line of each run of a session's lines, a bar of its colour on all. */
 export function renderBlame(result, { color = false } = {}) {
     const paint = (code, text) => (color ? `\x1b[38;5;${code}m${text}\x1b[0m` : text);
     const colorOf = (agent) => COLORS[agent] ?? (agent ? 250 : DIM);
     const cut = (text, width) => (text.length > width ? `${text.slice(0, width - 1)}…` : text.padEnd(width));
-    const label = (kind) => ({ none: 'no session', uncommitted: 'not committed' })[kind] ?? AGENT_NAMES[kind] ?? kind;
+    // With the edits, a line of no agent may still be in a commit of a session: none says no agent edit wrote it.
+    const label = (kind) => ({ none: result.edits ? 'no agent edit' : 'no session', uncommitted: 'not committed' })[kind] ?? AGENT_NAMES[kind] ?? kind;
     const width = String(result.lines.at(-1)?.n ?? 1).length;
     const out = [`${result.file}${result.rev !== 'HEAD' ? ` at ${result.rev}` : ''}`, ''];
     let previous = null;
     for (const line of result.lines) {
-        const commit = result.commits[line.commit];
-        const shown = commit.shown;
-        // Commits of one session read as one block: its name once.
+        const shown = gutterOf(result, line);
+        // Lines of one edit (or, without edits, commits of one session) read as one block: its words once.
         const said = `${shown.mark} ${shown.text}${shown.more ? ` +${shown.more}` : ''}`;
         const tint = colorOf(shown.agent);
         out.push(`${paint(tint, color ? '▌' : '')}${paint(shown.agent ? tint : DIM, cut(said === previous ? '' : said, GUTTER))} ${paint(DIM, String(line.n).padStart(width))} │ ${line.text}`);
