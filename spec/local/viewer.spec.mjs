@@ -63,7 +63,8 @@ function claudeFile(config, id, cwd, lines, { copied = [], at = T0 } = {}) {
 
 /** `keepplain serve --stdio` as the app starts it. */
 function serve(w) {
-    const env = { ...process.env, KEEPPLAIN_HOME: w.home, CLAUDE_CONFIG_DIR: w.claude, CODEX_HOME: join(w.root, 'codex'), KEEPPLAIN_NO_UPDATE_CHECK: '1' };
+    // KEEPPLAIN_URL: nothing answers there; the server asks the site for its price table, and a test asks nothing of it.
+    const env = { ...process.env, KEEPPLAIN_HOME: w.home, CLAUDE_CONFIG_DIR: w.claude, CODEX_HOME: join(w.root, 'codex'), KEEPPLAIN_NO_UPDATE_CHECK: '1', KEEPPLAIN_URL: 'http://127.0.0.1:9' };
     for (const name of ['CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_SESSION_ID', 'CLAUDE_CODE_ENTRYPOINT', 'CODEX_THREAD_ID', 'PI_SESSION_ID', 'PI_SESSION_FILE', 'CURSOR_AGENT', 'CURSOR_TRACE_ID', 'CURSOR_TRANSCRIPT_PATH', 'ANTIGRAVITY_CONVERSATION_ID']) delete env[name];
     const child = spawn(process.execPath, [KEEPPLAIN, 'serve', '--stdio'], { cwd: temp, env, stdio: ['pipe', 'pipe', 'pipe'] });
     const answers = new Map();

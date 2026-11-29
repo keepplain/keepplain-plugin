@@ -266,7 +266,7 @@ test('enable --json says each step as an event; one agent failing does not stop 
     assert.equal(done.auto, 'off');
 
     // Without --yes it asks, so the app always passes it.
-    assert.deepEqual(events((await cli(['enable', '--json'])).out), [{ error: 'keepplain enable asks before it changes anything: run it in a terminal, or add --yes to go ahead with the defaults.' }]);
+    assert.deepEqual(events((await cli(['enable', '--json'])).out), [{ error: 'keepplain enable asks before it changes anything: run it in a terminal, or add --yes to go ahead with the defaults.', code: 'failed' }]);
 });
 
 test('status --json says how things are, per agent; disable of one agent keeps the plugin for the others', async () => {

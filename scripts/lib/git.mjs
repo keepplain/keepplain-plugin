@@ -5,10 +5,10 @@
  */
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { basename, dirname, resolve } from 'node:path';
-import { ranOutOfTime, required } from './programs.mjs';
+import { basename, dirname, join, resolve } from 'node:path';
+import { gitRanOutOfTime, gitSkipped, gitTimeout, program, ranOutOfTime, required } from './programs.mjs';
 
 export const MAX_SUBJECTS = 20;
 // More hashes than titles: the site matches a team repository's commits to the session by them (KeepPlain plan, stage 12.1).
@@ -17,14 +17,62 @@ export const MAX_SHAS = 50;
 export const MAX_COMMIT_FILES = 100;
 
 function git(cwd, args) {
+    // Git ran out of its time a moment ago in this process: it is not asked again for a while (programs.mjs, gitLate).
+    if (gitSkipped()) return null;
     const began = Date.now();
     try {
-        return execFileSync(required('git'), ['-C', cwd, ...args], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true }).trim();
+        return execFileSync(required('git'), ['-C', cwd, ...args], { encoding: 'utf8', timeout: gitTimeout(5000), stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true }).trim();
     } catch (error) {
         // Out of time, git in PATH may be a launcher on Windows: the git.exe it started is stopped with it.
-        ranOutOfTime(error, began);
+        gitRanOutOfTime(error, began);
 
         return null;
+    }
+}
+
+/**
+ * The repository a folder is in, read from the disk with no git: {tree, root, gitDir}, or null where no folder at or
+ * above it holds a .git. tree is the working tree's top (where its .git is: a worktree's own folder); root the main
+ * working tree, as projectOf names the project (a worktree's .git file names its git dir, whose commondir is the main
+ * repository's); gitDir the common git dir, where the configuration is. What git says can differ (a GIT_DIR set, a
+ * bare repository): this is for telling "git did not answer here" from "there is no repository here", and for finding
+ * a folder's project among those the memory knows when git does not answer.
+ */
+export function repositoryOnDisk(cwd) {
+    if (!cwd) return null;
+    let dir = resolve(cwd);
+    for (;;) {
+        const dot = join(dir, '.git');
+        const stat = statSync(dot, { throwIfNoEntry: false });
+        if (stat?.isDirectory()) return { tree: dir, root: dir, gitDir: dot };
+        if (stat?.isFile()) {
+            let gitDir = null;
+            try {
+                const named = /^gitdir:\s*(.+?)\s*$/m.exec(readFileSync(dot, 'utf8'))?.[1];
+                if (named) {
+                    gitDir = resolve(dir, named);
+                    const common = join(gitDir, 'commondir');
+                    if (existsSync(common)) gitDir = resolve(gitDir, readFileSync(common, 'utf8').trim());
+                }
+            } catch {
+                // an unreadable .git file: the folder is still a working tree
+            }
+            const root = gitDir && basename(gitDir) === '.git' ? dirname(gitDir) : dir;
+
+            return { tree: dir, root, gitDir };
+        }
+        const up = dirname(dir);
+        if (up === dir) return null;
+        dir = up;
+    }
+}
+
+/** Whether the repository's configuration on disk names an origin (a [remote "origin"] section). */
+function originOnDisk(repo) {
+    try {
+        return /^\s*\[remote\s+"origin"\]/m.test(readFileSync(join(repo.gitDir, 'config'), 'utf8'));
+    } catch {
+        return false;
     }
 }
 
@@ -156,9 +204,17 @@ export function projectOf(cwd) {
     if (!existsSync(dir)) dir = cwd.match(WORKTREE)?.[1] ?? dir;
 
     const common = existsSync(dir) ? git(dir, ['rev-parse', '--path-format=absolute', '--git-common-dir']) : null;
+    // A repository is there on the disk, and git said nothing of it (out of time, stopped, failing): which project it is
+    // is not known. Not the key of the folder's path, which only a folder outside git has: a key made that way would be
+    // another project's, written down for this folder (memory-store.mjs, projectKeys) and never the same again.
+    const disk = existsSync(dir) ? repositoryOnDisk(dir) : null;
+    // With no git on this computer at all, a folder keeps the key of its path as before: it is the same every time.
+    if (!common && disk && program('git')) return null;
     if (common) {
         const root = basename(common) === '.git' ? dirname(common) : common.replace(/\.git$/, '');
         const origin = git(dir, ['remote', 'get-url', 'origin']);
+        // The configuration names an origin, and git did not give it: the same, the key would be the path's.
+        if (origin === null && disk && originOnDisk(disk)) return null;
         const identity = remoteIdentity(origin);
 
         return { key: sha256(identity ? `remote:${identity}` : `path:${pathKey(root)}`), name: folderName(root), root: resolve(root), remote: origin === null ? githubRemote(dir) : normalizeRemote(origin) };

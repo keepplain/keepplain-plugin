@@ -35,8 +35,17 @@ function repository(dir, files = {}) {
 
 let db;
 const STACKS = ['laravel', 'php'];
-const keys = () => projectKeys(db, projectOf(repo));
-const propose = (args, at = repo) => remember(db, { kind: 'fact', quote: 'так и есть', ...args }, { project: projectOf(at), keys: projectKeys(db, projectOf(at)), stacks: STACKS, newScan });
+/**
+ * The project of a folder, asked of git once per folder for the file. Asked anew at every step, one test had git run
+ * fourteen times, near the 5 s the runner gives a test; a git the runner stopped then read as "no project".
+ */
+const named = new Map();
+const projectAt = (at) => {
+    if (!named.has(at)) named.set(at, projectOf(at));
+    return named.get(at);
+};
+const keys = () => projectKeys(db, projectAt(repo));
+const propose = (args, at = repo) => remember(db, { kind: 'fact', quote: 'так и есть', ...args }, { project: projectAt(at), keys: projectKeys(db, projectAt(at)), stacks: STACKS, newScan });
 /** A record in force, confirmed in a terminal. */
 function inForce(args, at = repo) {
     const made = propose(args, at);
@@ -76,7 +85,7 @@ after(() => {
     }
 });
 
-test('rules kept before the site sent records are fetched whole, so a warm cache cannot keep them from the memory', async () => {
+test('rules kept before the site sent records are fetched whole, so a warm cache cannot keep them from the memory', { timeout: 60_000 }, async () => {
     const dir = mkdtempSync(join(temp, 'rules-'));
     const old = { hash: 'h1', text: '## KeepPlain rules\n- Always answer in Russian.\n', full_text: '## KeepPlain rules\n- Always answer in Russian.\n', matched: [], rules: 1, sections: [], team: null };
     const withRecords = { ...old, records: [{ id: '42', version: 'abc123def456', scope: 'everywhere', stack: '*', label: 'Everywhere', from: 'yours', line: 'Always answer in Russian.', keywords: [] }] };
@@ -100,7 +109,7 @@ test('rules kept before the site sent records are fetched whole, so a warm cache
     assert.equal(again.records.length, 1);
 });
 
-test('gate: a record is put in force, or pinned, only from a terminal; an agent\'s shell is refused', async () => {
+test('gate: a record is put in force, or pinned, only from a terminal; an agent\'s shell is refused', { timeout: 60_000 }, async () => {
     const opts = { home, cwd: repo };
     const add = ['add', '--kind', 'fact', '--text', 'The agent wrote this one for itself.', '--scope', 'everywhere'];
     await assert.rejects(memoryMain(add, { ...opts, interactive: false }), /in a terminal/);
@@ -119,7 +128,7 @@ test('gate: a record is put in force, or pinned, only from a terminal; an agent\
     assert.equal(getMemory(db, mine.id).pinned, true);
 });
 
-test('taking back a kept replacement puts the record it replaced in force again', async () => {
+test('taking back a kept replacement puts the record it replaced in force again', { timeout: 60_000 }, async () => {
     const old = inForce({ session_id: 's-undo-1', text: 'Mail of the shop goes out through Cloudflare.' });
     const next = reviseMemory(db, { session_id: 's-undo-2', id: old, text: 'Mail of the shop goes out through Postmark.', reason: 'The provider changed.' }, { newScan });
     assert.equal(next.replaces, old);
@@ -142,7 +151,7 @@ test('taking back a kept replacement puts the record it replaced in force again'
     assert.ok(feed(db, keys(), { stacks: STACKS }).some((m) => m.id === old), 'and sessions start with it again');
 });
 
-test('two records of one area on one anchor are both given; only a narrower area overrides a broader one', () => {
+test('two records of one area on one anchor are both given; only a narrower area overrides a broader one', { timeout: 60_000 }, () => {
     const anchors = [{ type: 'file', value: 'mail.php', role: 'relates_to' }];
     const first = inForce({ session_id: 's-topic-1', text: 'Outgoing mail is queued, never sent inline.', anchors });
     const second = inForce({ session_id: 's-topic-2', text: 'Mail templates live next to the mailer class.', anchors });
@@ -155,7 +164,7 @@ test('two records of one area on one anchor are both given; only a narrower area
     }
 });
 
-test('a record that matched a prompt but did not fit is given by a later prompt of the session', () => {
+test('a record that matched a prompt but did not fit is given by a later prompt of the session', { timeout: 60_000 }, () => {
     const when = { keywords: ['invoice', 'invoices', 'billing'] };
     const a = inForce({ session_id: 's-fit-1', kind: 'procedure', text: 'Invoices are numbered per calendar year.', when });
     const b = inForce({ session_id: 's-fit-2', kind: 'procedure', text: 'Billing runs on the first working day of the month.', when });
@@ -168,17 +177,17 @@ test('a record that matched a prompt but did not fit is given by a later prompt 
     assert.deepEqual(ask(), [], 'and none is given twice');
 });
 
-test('a team\'s rule from the site is kept for the repository it came for, and reaches no other project', () => {
+test('a team\'s rule from the site is kept for the repository it came for, and reaches no other project', { timeout: 60_000 }, () => {
     const client = join(temp, 'client');
     repository(client, { 'composer.json': JSON.stringify({ require: { 'laravel/framework': '^11' } }) });
-    const clientKeys = projectKeys(db, projectOf(client));
+    const clientKeys = projectKeys(db, projectAt(client));
     const rules = [
         { id: 'team-1', version: 'v1', scope: 'everywhere', stack: '*', from: 'Acme team', team: 'acme', line: 'Acme: never push to main without a review.', keywords: [] },
         { id: 'team-2', version: 'v1', scope: 'stack', stack: 'laravel', from: 'Acme team', team: 'acme', line: 'Acme: restart Horizon through the deploy pipeline.', keywords: ['horizon', 'queue', 'deploy'] },
         { id: 'mine-1', version: 'v1', scope: 'everywhere', stack: '*', from: 'yours', team: null, line: 'Stop after the commit unless asked to push.', keywords: [] },
     ];
     // Fetched for the shop, the team's repository; the person accepts them.
-    assert.deepEqual(ingestSiteRules(db, rules, { project: projectOf(repo) }), { added: 3, updated: 0, replaced: 0, unchanged: 0 });
+    assert.deepEqual(ingestSiteRules(db, rules, { project: projectAt(repo) }), { added: 3, updated: 0, replaced: 0, unchanged: 0 });
     // A team's rule that comes with no repository to keep it for is left out.
     assert.equal(ingestSiteRules(db, [{ ...rules[0], id: 'team-9' }]).added, 0);
     acceptAllSite(db);
@@ -193,11 +202,11 @@ test('a team\'s rule from the site is kept for the repository it came for, and r
     assert.deepEqual(atPrompt(clientKeys, 's-team-2'), []);
 
     // A second repository of the team gets its own copies when its rules are fetched; the person's rule is not doubled.
-    assert.deepEqual(ingestSiteRules(db, rules, { project: projectOf(client) }), { added: 2, updated: 0, replaced: 0, unchanged: 1 });
-    assert.deepEqual(ingestSiteRules(db, rules, { project: projectOf(repo) }), { added: 0, updated: 0, replaced: 0, unchanged: 3 });
+    assert.deepEqual(ingestSiteRules(db, rules, { project: projectAt(client) }), { added: 2, updated: 0, replaced: 0, unchanged: 1 });
+    assert.deepEqual(ingestSiteRules(db, rules, { project: projectAt(repo) }), { added: 0, updated: 0, replaced: 0, unchanged: 3 });
 });
 
-test('review in a folder that is no project goes through what waits in every project, each named', async () => {
+test('review in a folder that is no project goes through what waits in every project, each named', { timeout: 60_000 }, async () => {
     const blog = join(temp, 'blog');
     repository(blog);
     const inShop = propose({ session_id: 's-rev-1', text: 'The shop deploys on Fridays.' });

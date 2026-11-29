@@ -41,7 +41,7 @@ import { agentArgs, commandIn } from './agent.mjs';
 import { autoMode, catchUp, inBackground, removeStaleTemps, RUNNING_MODES, sessionAutoMode, settled, stillHeld, syncIfDue, trackSession, waitForSend } from './auto.mjs';
 import { pastDue } from './past.mjs';
 import { siteUrl } from './config.mjs';
-import { savedToken } from './credentials.mjs';
+import { home, savedToken } from './credentials.mjs';
 import { antigravityEvent, antigravityOutput, lastAntigravityPrompt, newAntigravityPrompt, noteAntigravityEvent, pruneAntigravityNotes } from './antigravity.mjs';
 import { cursorEvent, noteCursorEvent, pruneCursorNotes, readCursorSidecar } from './cursor.mjs';
 import { readEvent } from './event.mjs';
@@ -56,12 +56,17 @@ import { SESSION_ID } from './session.mjs';
 import { sessionPath } from './sessions.mjs';
 import { pruneSidecars, writeSidecar } from './sidecar.mjs';
 import { pruneSnapshots, takeSnapshot } from './snapshots.mjs';
+import { capGitTime, deferStopping } from './programs.mjs';
+
+/** The longest one git command may take in a hook (runHook). */
+export const HOOK_GIT_MS = 1000;
 import { sweepPrepared } from './prepared.mjs';
 import { repositoryFacts, rulesFetchDue, rulesOn, siteRuleCount } from './rules.mjs';
 import { rulesCheckDue, rulesNotice, teamRuleUses } from './team-rules.mjs';
 import { shareCheckDue, takeNotices } from './share.mjs';
 import { keepUnsaid, pruneUnsaid, showsMessages, takeUnsaid, unsaidContext } from './unsaid.mjs';
 import { currentHead, projectOf, repositoryRoot } from './git.mjs';
+import { usageCount, usageSendDue } from './usage-metrics.mjs';
 
 export const HOOK_EVENTS = ['session-start', 'prompt', 'reply', 'stop', 'stop-failure', 'tool', 'session-end'];
 
@@ -80,6 +85,12 @@ export { readEvent };
  * runs alongside.
  */
 export async function runHook(agent, name, options = {}) {
+    // A hook has three seconds. One git command that hangs is cut at HOOK_GIT_MS, and those after it are not waited for
+    // (programs.mjs, gitLate): the memory reads the project of a folder it knows from the disk (memory-store.mjs,
+    // projectArea), so a slow git costs the snapshot, not the records.
+    capGitTime(HOOK_GIT_MS);
+    // What a git it stopped had started is stopped by a run of the program of its own, not waited for here.
+    deferStopping((pid, since) => inBackground(['stop-started-by', String(pid), String(since)]));
     if (reads(agent)) return readerHook(agent, name, options);
 
     return agent === 'antigravity' ? antigravityHook(name, options) : dispatch(agent, name, options);
@@ -212,8 +223,14 @@ async function dispatch(agent, name, { snapshot = agent !== 'codex', event = nul
         else if (name === 'tool' && agent === 'cursor') cursorTool(context);
         else if (name === 'tool') syncIfDue(context.site, context.id, { path: event.transcript_path, agent, args: context.agentArgs });
         else if (name === 'session-end') await sessionEnd(context);
+        // The day's usage report (lib/usage-metrics.mjs), with the person's yes: once a day is over, sent by a process of
+        // the installed program's in the background; the hook itself never goes to the network. Not under Node: the
+        // report's sizes are read from the index, which only the program as Bun runs it reads.
+        if (name === 'session-start' && globalThis.Bun && usageSendDue(home())) inBackground(['usage', 'send']);
     } catch {
-        // A missing git, an unreadable home folder or odd input must not get in the way of the session.
+        // A missing git, an unreadable home folder or odd input must not get in the way of the session. Counted, with the
+        // person's yes, for the usage report (faults.hook_failures): never what went wrong, only that it did.
+        usageCount(home(), 'faults.hook_failures', agent);
     }
 }
 
@@ -275,7 +292,7 @@ function sessionStart({ event, agent, site, id, agentArgs, memory = null }, emit
     }
     // Neither can tell the library's attach tool which conversation it is in: the start says it.
     if ((agent === 'cursor' || agent === 'antigravity') && id && SESSION_ID.test(id)) {
-        out.additional_context = [out.additional_context, `KeepPlain current session: client=${agent}_plugin session_id=${id}. Use this exact id if attaching this conversation to a previous task; detect the repository again at query time.`].filter(Boolean).join('\n');
+        out.additional_context = [out.additional_context, `KeepPlain current session: client=${agent}_plugin\nsession_id=${id}\nUse this exact id if attaching this conversation to a previous task; detect the repository again at query time.`].filter(Boolean).join('\n');
     }
     // Cursor's prompt hook takes no context: what it has to say goes into this start's, when the start is answered.
     const unsaid = agent === 'cursor' && emit ? unsaidContext(takeUnsaid(agent, id)) : '';
@@ -312,6 +329,7 @@ async function memoryAtStart({ event, agent, id }) {
 
         return await (await import('../local/memory-hooks.mjs')).memoryAtStart({ agent, session: id, cwd: event.cwd, tools: localOn(), visible, source: event.source ?? null });
     } catch {
+        usageCount(home(), 'faults.hook_failures', agent);
         return null;
     }
 }
@@ -419,6 +437,7 @@ async function memoryAtPrompt({ event, agent, id }) {
     try {
         return await (await import('../local/memory-hooks.mjs')).memoryAtPrompt({ agent, session: id, cwd: event.cwd, prompt: event.prompt });
     } catch {
+        usageCount(home(), 'faults.hook_failures', agent);
         return null;
     }
 }

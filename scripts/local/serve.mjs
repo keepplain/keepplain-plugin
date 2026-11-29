@@ -28,7 +28,8 @@
  *   -32004  the record is not in a state this decision applies to; data: {why, record}. why is its status (active,
  *           candidate, archived, superseded) or: not_confirmed (takeBack of a record nobody confirmed), no_request
  *           (declineArchive with no agent request open), not_flagged (clearCheck on a record with no mark), not_site
- *           (acceptSite on a record that is not a site rule), not_asked (tasks.decide: data {why, session}),
+ *           (acceptSite on a record that is not a site rule), not_last (memory.unaccept after the person changed the
+ *           record), unchanged (memory.edit with the same text), not_asked (tasks.decide: data {why, session}),
  *           not_answered (tasks.withdraw: data {why, session}), indexing
  *           (storage.clear of the index while an index run holds it: data {why, run}; clear once it is over)
  *   -32005  the index of this computer's sessions is not built yet; data: {built: false}. Every method of search,
@@ -49,16 +50,18 @@
  *    (a candidate nobody decided on, by time or by newer ones), revised (its agent dropped or rewrote it); superseded for
  *    a record replaced. confirmed_by: app|cli|chat|null (how the person confirmed
  *    it or added it: the app marks those not decided in the app), confirmed_version|null,
- *    created_at, updated_at, confirmed_at: ISO time|null}
+ *    created_at, updated_at, confirmed_at: ISO time|null, edited_at: ISO time|null (when the person last rewrote the
+ *    text: memory.edit; the text is theirs from then, the quote is where the record came from)}
  *   Project: {key, keys, name|null, root|null}: key and name and folder as last seen; keys, every key the project has had
  *   (its origin's address, or its folder's path without one). A project is named by any of its keys in params.
  *   InboxItem: Record & {replaces_record: Record|null (a replacement: the record it would switch off, shown beside it),
  *   deferred_at: ISO|null (the person skipped this version)}.
  *
  * ── Methods ─────────────────────────────────────────────────────────────────────────────────────────────────────────
- * serve.hello {} → {server: "keepplain", version, protocol: 1, methods: [names], decisions: {allowed: true} |
+ * serve.hello {app?: version} → {server: "keepplain", version, protocol: 1, methods: [names], decisions: {allowed: true} |
  *   {allowed: false, why, variables}}. Call it first: decisions.allowed false means this process was started from an
- *   agent's environment and every decision below will be refused (-32001); reads still answer.
+ *   agent's environment and every decision below will be refused (-32001); reads still answer. app: the app's own
+ *   version ("0.4.0"), for the daily usage report's "app"; kept only when the person turned the reports on.
  *
  * Reads (never refused):
  * memory.inbox {} → {candidates: [InboxItem], site: {count, records: [InboxItem]}, flagged: [InboxItem],
@@ -76,7 +79,8 @@
  *   triggers, anchors, evidence with the quotes and their state (evidence[].turn: the cursor of the turn the quote is in,
  *   as sessions.turns gives that session now, null when it is in none; bound again whenever the index reads the
  *   session anew), history: [{at, event, version, by, way, session_id,
- *   text, note?, agent, agent_name}]) with project: Project|null. history[].way is how each step was taken: app, cli,
+ *   text, note?, agent, agent_name}]) with project: Project|null and edited_at (Record's: when the person last rewrote
+ *   the text; added 29.11.2026). history[].way is how each step was taken: app, cli,
  *   chat, mcp (an agent), rules-fetch (the site), disk, queue, turn. history[].agent: on a step an agent took (by
  *   "agent": proposed, revised, rejected, archive_proposed), the agent id: as the agent named itself, else the one that
  *   proposed the record, else the agent of the step's session in the index; null on the person's and the system's steps,
@@ -105,6 +109,22 @@
  * memory.takeBack {id} → {record, restored: id|null}. Undoes a confirmation (of any way: app, cli, chat): the record goes
  *   to the archive and, for a replacement, the record it superseded is in force again (restored). -32004 not_confirmed for
  *   a record the person added themself: archive it instead.
+ * memory.unaccept {id} → {record, restored: id|null}. The Undo of an Accept: the record waits for the person's decision
+ *   again, as it was before it — a candidate at the same version, text and quote, back in the inbox (not the archive,
+ *   which takeBack is), what the accept noted forgotten, and for a replacement the record it superseded in force again
+ *   (restored). Available while the confirmation is the person's last step on the record (its history ends with
+ *   "confirmed", or only the agents' and the system's steps follow), whichever way it was confirmed: show the Undo for a
+ *   record in force whose last person step is "confirmed". -32004 not_last once the person did anything else to it
+ *   since (pinned, edited, archived, cleared a check): takeBack and archive are left; not_confirmed for one never
+ *   confirmed (added by the person). History: event "unaccepted" (by person, way app).
+ * memory.edit {id, version, text} → {record}. The person rewrites a record's text (a candidate or one in force), at the
+ *   version the app showed (-32003 when it changed since). The text gets the next version; the history keeps who, when
+ *   and the text before (event "edited", by person, way app, note "was: …"). What stays: the status (a candidate still
+ *   waits — accept it at the new version; a record in force stays in force, confirmed at the new version), kind, area,
+ *   triggers, anchors, and the source quote with its state: they say where the record came from (the person's words in
+ *   a session), not who wrote the text now. Record.edited_at says the text is the person's own since then; no agent can
+ *   change it after that (revise_memory refuses). The text goes through the same checks as an agent's (-32602 with the
+ *   reason); -32004 unchanged for the same text, or the status for a superseded or archived record.
  * memory.archive {id, version?, reason?} → {record}. Takes a record of any status but archived out of use; reason (short
  *   text, default "removed") is kept. With version, a text changed since is not archived (-32003). Also the "yes" to an
  *   agent's archive request.
@@ -146,9 +166,40 @@
  *   "Scheduled run · <name>" (scheduled). at: its last activity, what lists are ordered by. turns: how many turns it has
  *   (prompts, replies, tool calls, results, changed files); prompts: how many of them are the person's prompts, and
  *   messages how many other sessions sent (the stats of sessions.get). task_link, how it came into its task: new (it began it), score (it shared enough with it),
- *   continues / fork (it continues or forks a session of it), agent (an agent attached it, attach_session_to_task),
+ *   continues / fork (it continues or forks a session of it), subagent (a subagent its session ran: started_by kind
+ *   subagent, a Codex guardian; new 28.11.2026), agent (an agent attached it, attach_session_to_task),
  *   person (the person said so, tasks.decide). doubt: the grouping was unsure it belongs to that other task
  *   (tasks.doubts); null otherwise.
+ *   And who started it (changed 28.11.2026: started_by, children and subagents are new): started_by: StartedBy|null,
+ *   children: how many sessions of the index it started (its direct children), subagents: how many subagents a Claude
+ *   Code session ran (the Agent tool: their calls and reports are among its turns; they are no sessions of the index;
+ *   their tokens are the session's, in stats.usage since 28.11.2026, and told apart there: total.subagents).
+ *   sent (new 29.11.2026): Sent|null, the session sent to the site from this computer (null: never, as far as this
+ *   computer remembers).
+ * Sent: {sent_at, how: manual|auto|past, draft_url|null, build: Build|null, deleted_on_site}: when it was last sent, how
+ *   (the send step, auto mode, the import of past sessions), the link of the draft that send made (null once the site
+ *   says its Build is gone), and the Build as the site last said, checked_at when (null: not asked yet, or signed out
+ *   before; draft_url is what there is then). deleted_on_site: the site had a Build for it and now has none ("Deleted on
+ *   the site"). The link is kept for as long as the Build is on the site, past the 90 days sent.json keeps a send.
+ * Build: {slug, state: draft|published|unpublished|hidden|deleted|unavailable, title|null, space: null | {team, name},
+ *   url|null, edit_url|null, share: null | {url, audience: anyone|team|team_admins}, published_at|null, updated_at,
+ *   checked_at}: as the site's POST /api/v1/builds/state answers it (BuildStateController's header). For the screen:
+ *   label by state (Draft, Published, Unpublished, Hidden by moderators, Deleted on the site, No longer available) and
+ *   space.name for a team's; "Copy link" only when share is not null, copying share.url, said honestly by audience
+ *   (anyone: "Anyone with the link can open it"; team: "Everyone in {team} can open it"; team_admins: "{team}'s owners
+ *   and admins can open it"); "Open on the site" when url is not null; "Edit draft" when edit_url and state is draft or
+ *   unpublished. checked_at: show it when the site could not be asked since (builds.status failed).
+ * StartedBy: {kind, id|null, title|null, cursor|null}: the session that started this one. kind: session (in the Claude
+ *   app, with start_session: a side session, a task it proposed and the person started, a hand-off; also a session whose
+ *   first message says another one started it), subagent (a Codex subagent: its "guardian" that reviews an action),
+ *   program (a Claude Code session a program ran, claude -p, in another session's scratchpad). id: that session, in the
+ *   index; null when the index does not have it (removed, older than the keeping time, on another computer, or not
+ *   named anywhere): show "started by another session" and no link. title: its title as its SessionItem has it (null
+ *   with id null). cursor: its turn that started this one (open it there: sessions.turns {id, cursor}), null when no
+ *   turn of it says. A continuation (continues, fork_of: resume, fork) is not a child: it stays a session of its own in
+ *   the lists, with its predecessor in sessions.get. A conversation's later sessions (a child continued) are children of
+ *   the same session as its first. A session started by another has no cycle above it: the index cuts one when the
+ *   records would make it.
  * TaskItem: {id, title, project: IndexProject|null, created_at, updated_at, sessions, agents: [agent], doubts}. A task's
  *   id is its first session's ("t-" and its id), so it stays the same from one indexing to the next; title is its first
  *   session's title (or a task number its prompts name). updated_at: when its last session began. sessions: how many;
@@ -161,8 +212,14 @@
  *   viewer draws (transcriptHtml.ts): {role: user|assistant|tool, text, at: ms|null, flags: [tool_error, interrupted],
  *   call?: the tool's name (text is the name, a space and its input), reply?: true (the result of the call before it),
  *   change?: {path, root?, from?, op: add|update|delete|move, additions, deletions, withheld?, truncated?, outside?,
- *   source?, by?} (a file changed: text is the diff, or a note when there is none to show), commit?: {sha, subject, by},
- *   origin?: {kind: session|subagent|app|scheduled, name?, id?, session?}, pasted?: [[from, to]]}, and three fields of
+ *   source?, by?, basis?: "call", before?: "unknown", unconfirmed?: true} (a file changed: text is the diff, or a note
+ *   when there is none to show; basis "call": taken from the call's input, as every edit of a subagent's is, its
+ *   transcripts holding no result to take it from: an Edit's hunk is "@@ @@", without line numbers; before "unknown":
+ *   a file written over, its new content only, nothing known of what it replaced (deletions 0); unconfirmed: the
+ *   tool's answer did not say it applied. Draw them as the site does: "new content only", "as asked, not confirmed";
+ *   new 29.11.2026), commit?: {sha, subject, by},
+ *   origin?: {kind: session|subagent|app|scheduled, name?, id?, session?}, pasted?: [[from, to]], sub?: the subagent an
+ *   Agent call (or its result) started, run?: the workflow run a Workflow call's result started (Subagents)}, and three fields of
  *   ours: cursor (its place in the session, from 0: what search and excerpts point at), on the person's prompts prompt
  *   (it is the n-th: the viewer's anchor kt-p-<n> and its "n of N"), and on the messages other sessions sent message
  *   (the m-th of them: the anchor kt-m-<m>). origin, on a user turn the person did not write: another session's message
@@ -180,12 +237,18 @@
  *   message, as the site shows the conversation the plugin sends. They are not searched (no excerpt points at them),
  *   nor counted (stats, prompts, the session's times and files): they are the earlier session's, found there too.
  * Run: {status, pid|null, scope: all|sessions, rebuild, started_at, finished_at|null, total, done, indexed, failed,
- *   error|null}: an index run, the last one or the one going on. status: starting (this server started it and it has not
+ *   recounted, error|null}: an index run, the last one or the one going on. status: starting (this server started it and it has not
  *   begun: it waits up to a minute for another run, a hook's, to end), listing (it lists the agents' folders, seconds),
  *   running (done of total sessions looked at, indexed of them read because they were new or changed, failed),
  *   done, failed (error), stopped (its process is gone half way: the next run goes on where it stopped), busy (it waited
  *   for another run in vain). scope sessions: a run of the agent's hook for the session it ended (its total is 1); every
- *   hook run after the app's leaves its own Run in index.status.
+ *   hook run after the app's leaves its own Run in index.status. recounted: sessions whose tokens it counted again from
+ *   their files because the price table's long-context threshold for their model changed (stats.usage), after the rest;
+ *   a run of everything only (scope all: index.run, `keepplain index`), never a hook's. New 28.11.2026: removed, the
+ *   sessions it took out for the keeping time (also one set while it went: it reads the time again at its end), and
+ *   upgrade: {from, to} on the run that reads the index again after an update of the program changed its schema (below,
+ *   index.status upgrade), null on any other. A hook that meets the index held by a run leaves its session to that run,
+ *   which reads it at its end when its file changed since: a session's end is never lost to a run going on.
  * Count: {found, indexed, waiting, new, changed, agents: {agent: waiting}, ms, at}: the agents' sessions on this
  *   computer (found), the index's (indexed), and those a run would read (waiting: new, or changed since they were read).
  *
@@ -195,24 +258,44 @@
  *
  * search.query {query?: text, project?: key, scope?: "project" | "all", task?: id, paths?: [path], commit?: sha,
  *   limit?: 1..10 (default 10), cursor?: n} → {status: found | not_found | not_found_in_project, tasks: [SearchTask],
- *   words_matched?: all | all_but_one | none, next_cursor: n|null, scope: project|all, ms}.
+ *   words_matched?: all | all_but_one | none, paths?, next_cursor: n|null, scope: project|all, ms}.
  *   The search the agents' search_my_work runs (memory.mjs), made to be asked at every key the person presses: query in
  *   the person's words, Russian or English, matched by the words' stems (another form of a word finds it; a translation
  *   does not); an identifier's parts too ("matcher" finds TaskMatcher). Tasks best first: those holding every word, and
  *   those missing one (words_matched all_but_one: the best ones miss a word); a word in a session's title counts more
  *   than one in its text. scope "project" (the default when project is given) searches that project only, "all" every
  *   project; task keeps to one task. Without words, with project or task: its tasks, the last active first.
- *   "Why did this change": paths (relative to the repository), or commit (with project, its folder on this computer is
- *   asked for the commit's Agent-Session trailers and title), find the sessions that changed the file or made the
- *   commit, the words (if any) among them.
+ *   "Why did this change": paths, or commit (with project, its folder on this computer is asked for the commit's
+ *   Agent-Session trailers and title), find the sessions that changed the file or made the commit, the words (if any)
+ *   among them. A path is taken as the index keeps it (from its repository's root) when one is so; else by whole parts
+ *   at its end (changed 29.11.2026): a file's name, its last parts, or a longer path that ends with it (an absolute
+ *   one), backslashes as slashes; never a piece of a part ("a.py" finds no "scenes_a.py"). paths: [{given, found:
+ *   [path], files: [{path, sessions: [{session_id, task, cursor, op, own, subagent?}], more}]}] (new 29.11.2026), each
+ *   path given and the files it named: several when a name fits files in other folders or repositories, none when
+ *   nothing fits. The tasks page by next_cursor, but a task shows three of its sessions, so a file may have sessions no
+ *   card shows: files gives, per file, the sessions that changed it (within the scope; the newest first, each at its
+ *   last edit of the file: cursor, op, own, subagent when a subagent made it), up to 50, more how many beyond. A file's
+ *   sessions are reached there, whatever the cards show.
  *   Paging: next_cursor, passed back as cursor, gives the next tasks. ms: the time the search took in this process.
  *   SearchTask: {id, title, project: IndexProject|null, updated_at, agent, agent_name, matched_sessions: [{session_id,
- *   title, agent, agent_name, at, in: title|text|change, excerpt?: {cursor, text_offset, role, from?: {kind, name?},
+ *   title, agent, agent_name, at, in: title|text|change, started_by: StartedBy|null (a hit in a session another one
+ *   started: say whose, "in a session started by <title>"), excerpt?: {cursor, text_offset, role, from?: {kind, name?},
  *   pasted?, text} (from and pasted: the Turn's origin and pasted, on a user turn), change?: {path,
- *   commit, op, cursor, request: {cursor, text}|null, found_by: commit|agent_session|path, own}, rejected?: {by, note?},
+ *   commit, op, cursor, request: {cursor, text}|null, found_by: commit|agent_session|path, own, subagent?: agent id (a
+ *   subagent made it: cursor is the session's turn that started it), basis?, before?, unconfirmed? (the change's
+ *   marks, as on its Turn), files?: [{path, op, cursor, own, subagent?, basis?, before?, unconfirmed?}] (found by paths:
+ *   every file of them the session changed, each at its last edit; change itself is the last of those; two files of one
+ *   name are two entries)}, rejected?: {by, note?},
  *   superseded?: {reason}, note?}]} (up to three sessions, best first). excerpt is where in the session the words are:
  *   cursor the turn (open the session there: sessions.turns {cursor}), text_offset where in that turn's text, text about
- *   320 characters around them ("…" where cut). change: the turn (cursor) that changed the file or made the commit, the
+ *   320 characters around them ("…" where cut). In a subagent's conversation (new 29.11.2026: their words are searched
+ *   too) excerpt has subagent: {id, description, cursor, text_offset, unplaced?}: cursor and text_offset 0 are the
+ *   session's turn that started it (its block; for one no call starts, unplaced true, the session's last turn, after
+ *   which their group is drawn), subagent.cursor and subagent.text_offset its turn and the place in it
+ *   (sessions.subagent {cursor}); role is that turn's (a user turn there is its task or its lead's message, never the
+ *   person's). Show it as "Subagent · <description>, turn <n>": description is its name as the site's renderer gives it
+ *   (subagentName: its description, its label, the first line of its task, else "Subagent"; changed 29.11.2026). What a subagent edited is among the session's changes, at
+ *   the turn that started it: search by paths finds the session there. change: the turn (cursor) that changed the file or made the commit, the
  *   last request before it (the person's prompt, another session's message or a scheduled run; not a subagent's
  *   report nor the app's event), own (the session made it, not only saw it). rejected / superseded / note: that
  *   part of the work was later found wrong (the agent marked its turn, its commit was reverted, the file was deleted or
@@ -224,6 +307,18 @@
  *   100), offset?: 0..} → {sessions: [SessionItem], total}. Newest first (by at); since and until (an ISO time or
  *   milliseconds) bound at, until excluded. Without filters, every session of the index: there is no limit of days. A
  *   session indexed while the person scrolls comes first and moves the rest down by one; total says how many there are.
+ * sessions.list {…the same, tree: true} → {sessions: [Tree], total, found}. Each session under the one that started it,
+ *   in one answer: the list to draw with children folded under their parent and unfolded in place. The filters choose
+ *   sessions as above; each chosen one comes in its tree (the session at its top in the index, and everything between):
+ *   a child the filters take whose parent they do not take comes under that parent all the same, the parent marked
+ *   matched false (draw it dimmed: "found inside"). Tree: SessionItem & {matched: whether the filters take it, nested:
+ *   [Tree] (its children that are shown: those the filters take and those above one they take), oldest started first}.
+ *   Trees come newest first by the latest at of the sessions in it the filters take; limit and offset count trees (a
+ *   page never cuts one: all of a tree's shown sessions come with it); total: how many trees, found: how many sessions
+ *   the filters take. Fold by SessionItem.children (all its children in the index) and nested (those shown): a parent
+ *   with children 3 and nested 1 under a filter has two more that the filters did not take. A session whose parent is
+ *   not in the index is the top of its tree, started_by.id null. Without tree (or false) the list is flat as above,
+ *   each session with started_by and children. Changed 28.11.2026: tree is new.
  * sessions.get {id} → {session: SessionItem & {continues: id|null, fork_of: id|null}, stats: {prompts, messages,
  *   replies, calls, files, started_at, ended_at}, redacted: {values, home_paths}, prompts: [{kind: "prompt", cursor, n,
  *   text} | {kind: "message", cursor, m, from: name|null, text}], total}. What the viewer shows above the turns, of the
@@ -235,6 +330,68 @@
  *   the messages other sessions sent, not numbered among the prompts: m, the message of the Turn at cursor (its anchor
  *   kt-m-<m>), from, the sending session's name (drawn "Session · <from>", or "Session" without one). stats.prompts is
  *   how many prompts, stats.messages how many messages; total, how many turns there are. The turns come apart: sessions.turns. -32002 for an unknown id.
+ *   Also (new 28.11.2026) parent: SessionItem|null, the session that started it as the lists give it (session.started_by
+ *   says how, and with id null that one is not in the index), and children: [SessionItem & {cursor}], the sessions it
+ *   started, in the order they were started, each with cursor: its own turn that started that one (null when no turn
+ *   says; a turn may start several), to draw "started <child>" at that turn of the viewer. continued_by: [SessionItem &
+ *   {how: continues | fork}] (new 28.11.2026): the sessions that go on from this one, a resume (continues: their
+ *   session.continues is this one) or a fork (fork_of), the oldest first; with session.continues and fork_of, the head's
+ *   "continued from … / continued in …". tokens: {total, subagents} (new 28.11.2026): its tokens as stats.usage counts
+ *   them, and the part its subagents spent.
+ *   subagents: Subagents (new 29.11.2026): a Claude Code session's subagents and workflow runs, to draw it as the site
+ *   does (see Subagents below). With them stats.calls and stats.files are the whole session's (its own and its
+ *   subagents', a file both changed once) and stats has subagents (how many), subagent_calls and subagent_files (their
+ *   part), as the site's transcriptStats(turns, subagents) counts them; prompts and messages stay the session's own.
+ * Subagents (new 29.11.2026): {subagents: [SubagentHead], workflows: [WorkflowHead]}, both empty for a session without
+ *   (every agent but Claude Code). The site's Subagents object (resources/js/lib/transcriptHtml.ts; lib/turns.mjs,
+ *   sessionSubagents; the contract: lib/slim.mjs, SUBAGENTS) with its turns left out: a session may have hundreds of
+ *   subagents, each with a conversation of its own (sessions.subagent gives it, in parts).
+ *   SubagentHead: the site's SubagentView ({id, parent: agent id|null (a nested one: the subagent that started it),
+ *   run: run id|null (a workflow run's agent), label, phase, description (all three empty for the agents of a run an
+ *   older Claude Code made: its journal and .meta.json hold none), agentType, model, background: true|false|null,
+ *   started, ended: ms|null, status: done|failed|stopped|running|no_report, task, report, stats: {calls, files, lines},
+ *   usage (its tokens, SessionUsage form)|null, omitted: null}) without turns, task and report only their first line
+ *   that is not empty, up to 300 characters (what the folded block shows: transcriptHtml.ts, gist; changed 29.11.2026,
+ *   a session of 929 agents gave 2.5 MB), cut: {task, report} (true: there is more of it, in sessions.subagent), and
+ *   cursor: the session's Turn that started it (its Agent call; a nested one's, the call of the top subagent it is drawn
+ *   inside; a workflow agent's, its run's Workflow result), null for one no call starts; unplaced (changed 29.11.2026):
+ *   true for those, by the site's rule (lib/turns.mjs unplacedSubagents over the session's turns and every subagent's:
+ *   a block goes where an Agent or Task call names it, a run's where the Workflow call that began it is answered; a
+ *   nested one whose call is not in its parent's conversation is unplaced too, a workflow agent goes with its run).
+ *   The app gathers the heads and runs with unplaced true and draws them after the session's last part
+ *   (renderUnplacedSubagents, "Subagents no call of this session names"). turn_count (new 29.11.2026): its turns as
+ *   the renderer counts them (subagentTurnCount: what it was told and said, not its tool calls and their answers), the
+ *   site's SubagentView.turnCount, the same before it is opened, in parts and whole. fork?: {call, copied} (new
+ *   29.11.2026): a fork (agentType fork) began with a copy of its parent's conversation up to call; those copied lines
+ *   are not kept nor counted (lib/slim.mjs forkOwn): its turns, stats and usage are its own. report_cursor (new 29.11.2026): the session's Turn its report came in as (a user turn of
+ *   origin subagent, its id), to lead from the block to the report and back without reading the whole session; null
+ *   when none holds it (a foreground one's report comes with its call; an older background one's notification is no
+ *   turn), report_at (new 29.11.2026): that turn's time, ms|null (the app's reported: {at} for "Report came at 14:07 ↓
+ *   below"; null with a report_cursor: "Report came later ↓ below"), stopped?: {at: ms, prompt: n|null} (new 29.11.2026,
+ *   the site's SubagentView.stopped): a stopped one's, when it was stopped (the TaskStop call's time, or the
+ *   notification's when Claude Code killed it; no field without a time) and in which of the person's prompts (the last
+ *   they sent by then, as the renderer counts it over the whole session: "Stopped by the session at 14:12 (prompt 2)";
+ *   null before the first), turns: how many Turns sessions.subagent gives (every
+ *   line of its conversation, tool calls and answers too: to read it in parts; not turn_count, 553 against 60), usd: its tokens priced by the table stats.usage prices with
+ *   (null: no tokens, usage null, or a model without a price). WorkflowHead: the site's WorkflowView ({id, name, summary, started, status}) and
+ *   cursor. In the order the plugin sends them (by when they started, a run before its agents).
+ *   To draw: the app's Subagents is {subagents: heads with turns: [] until opened, workflows, price: (usage) => the usd
+ *   of the head whose usage it is}, passed the same object to every renderTurns part (context.subagents). An Agent
+ *   call's Turn carries sub (the subagent it started) and a Workflow call's result run, so the block stands at its
+ *   call; a block opened fetches sessions.subagent and puts its turns, its whole task and its whole report in that head
+ *   (turns, task, report), then draws the part again: the open block shows them whole (its "Task from …" and "Report").
+ *   Folded, the block's third line for a subagent without a report ("Last said") comes from its turns: none until
+ *   it is opened.
+ *   Running: a subagent of a session still going (its file written within 15 minutes) that has not reported and wrote
+ *   within 15 minutes; read again with the session as it grows (sub_bytes).
+ * sessions.subagent {id, agent, cursor?: n, before?: n, limit?: 1..500 (default 100)} → {session_id, agent, cursor,
+ *   task, report (whole: up to 2000 and 4000 characters, as the plugin sends them), from, to, total, turns: [Turn], next_cursor: n|null, before: n|null} (new 29.11.2026): a part of subagent agent's
+ *   conversation, paged as sessions.turns pages the session's, but cut at limit inside a run of tool turns too (never
+ *   between a call and its result; changed 29.11.2026: a subagent's conversation is mostly one such run, and came whole):
+ *   the app puts the parts together in the head's turns and draws the subagent whole. cursor (of the answer) is the session's turn that
+ *   started it (SubagentHead.cursor). Its turns are read by the same rules as the session's; its task and its lead's
+ *   messages are user turns but never the person's prompts: no Turn here has prompt or message. -32002 for an unknown
+ *   session, or a subagent (or a workflow run's id) it does not have.
  * sessions.turns {id, cursor?: n, before?: n, limit?: 1..500 (default 100)} → {session_id, from, to, total, turns:
  *   [Turn], next_cursor: n|null, before: n|null}. A part of a session's turns, never all of a long one at once (a
  *   session can have tens of thousands): turns from..to-1. With cursor (default 0), from it on; with before, the ones
@@ -260,6 +417,15 @@
  *   index.run builds it); bytes, the index file with its journal; run, the last or running run (a run in progress is
  *   also told by notifications from this call on); waiting, the last index.count's answer, null until one came or once
  *   a run ended since (ask again); counting, whether one goes on. Answers at once, index or not.
+ *   upgrade (new 28.11.2026): {from, to, at, sessions_before} | null. An update of the program that changes the index's
+ *   schema empties it at the first open (an agent's hook, this server, the agents' `keepplain mcp`): from, the schema it
+ *   had; to, this one; at, when it was emptied; sessions_before, how many sessions it held. Whoever opened it starts the
+ *   run that reads everything again (a hook in the background, this server as index.run does, the oldest first); that
+ *   run is Run.upgrade and is followed by index.progress and index.finished as any other. Until it ends, all of it read,
+ *   upgrade stays: show "The index is being rebuilt after an update: run.done of run.total" (a session list then holds
+ *   only what is read so far), however the run is going. A run stopped half way is started again by the next opening or
+ *   index.status (it goes on where it stopped). With no run going yet (the first moments after this server started it,
+ *   run is still the hook's) show the same, without a number.
  * index.count {} → {started}: counts what waits (Count), in a process of its own: it lists every agent's folders, which
  *   takes seconds (2-3 s for 2000 sessions). The answer is index.counted. false when a count goes on already.
  * index.run {rebuild?: boolean} → {started, run: Run}: starts an index run, in a process of its own as the agents' hooks
@@ -335,31 +501,148 @@
  *   refused (-32602). The index is not cleared while an index run holds it: -32004 why indexing. Show storage.usage first:
  *   index.gone is what a clear of the index loses for good.
  * storage.keep {days: null | 30 | 90 | 365} → as storage.keep {}. Sets the keeping time. A shorter one is applied at
- *   once, in a process of its own (`keepplain index prune`; storage.pruned when it is done), and again at every index
- *   run and every start of this server.
+ *   once, in a process of its own (`keepplain index prune`; storage.pruned when it is done), or by the run this server
+ *   has on its way (storage.pruned {by_run} after it), and again at every index run and every start of this server.
+ * stats.prices {online: boolean} → as stats.prices {}. Whether the program may ask the site for its price table at all
+ *   (on by default). Off, it never asks: the costs are at the table last got (from "saved") or the program's own.
  *
  * ── Statistics: tokens and cost ─────────────────────────────────────────────────────────────────────────────────────
  * The tokens are counted as the site counts a session's (lib/usage.mjs, from the site's sessionUsage.ts): read from the
  * session's file when it is indexed, per model and per hour they were spent in. Of each model call: input (what was not
  * read from the cache), cache_write (put in the cache), cache_read (read from it), output. Codex counts its input with the
  * cached part in it; here it is apart, as for the others. A session continued from another counts only its own part.
- * Cursor's files carry no counts (without_tokens says how many sessions gave none). The cost is at list prices, as the
- * site's ModelPricing has them (pricing.mjs: dollars per million tokens of input, cached input read, output); cache
- * writes are priced as input, as the site does (the providers charge more for them: Anthropic 1.25 times). A model not in
- * that table has no price: its tokens are counted, its cost is not (usd null, its tokens in unpriced), never guessed.
- * Spend: {input, cache_write, cache_read, output, tokens (their sum), usd: dollars of the priced tokens | null when none
- *   is priced, unpriced: the tokens of models without a price}. usd with unpriced > 0 is a part of the cost.
+ * A Claude Code session's subagents (the Agent tool, workflows: transcripts of their own beside its file) spent tokens
+ * too: they are the session's, in the hours they ran (since 28.11.2026; before, they were nowhere: on the owner's machine
+ * some 7.6 billion tokens, about 17 % of the cost). A continuation that copied the earlier session's subagent
+ * transcripts does not count them again. A Codex subagent (the guardian) is a session of its own, with its own tokens,
+ * none of them in its parent's.
+ * Cursor's files carry no counts (without_tokens says how many sessions gave none). Of the cache written, Claude Code
+ * says which part is for five minutes and which for an hour (cache_write_5m, cache_write_1h; the rest has no known
+ * lifetime: Codex, Pi, Hermes). A call whose whole prompt (input, cache read and written) is over the model's long-context
+ * threshold is counted apart (long_tokens: those calls' tokens, a part of the four, and only those paid at the upper
+ * prices: of models whose entry in the table has a long tier now; calls told apart by a threshold the table no longer
+ * has are at the lower prices, not in long_tokens, and wait to be counted again: recount_waiting).
+ * The cost is at list prices, by the site's rule (lib/usage.mjs, usageCost; its header is the contract): five minutes and
+ * an hour of cache each at its own price, a write of no known lifetime at five minutes' (note cache_ttl_unknown), a call
+ * past the threshold all at the upper prices, its output too. The table is the site's (pricing.mjs: from the site, else
+ * the one last got from it, else the program's own; prices says which). A model not in it has no price: its tokens are
+ * counted, its cost is not (usd null, its tokens in unpriced), never guessed.
+ * Spend: {input, cache_write, cache_read, output, tokens (the four's sum), cache_write_5m, cache_write_1h, long_tokens,
+ *   usd: dollars of the priced tokens | null when none is priced, unpriced: the tokens of models without a price, notes:
+ *   [what the figure could not know]}. usd with unpriced > 0 is a part of the cost. notes, as the site has them:
+ *   cache_ttl_unknown (cache written with no lifetime given, priced at five minutes, where an hour costs more),
+ *   long_context_unknown (the model has a threshold, the counts do not say which calls passed it: Hermes's totals; all at
+ *   the lower prices; also a session counted before its model had a threshold, until it is counted again),
+ *   long_threshold_changed (counted at another threshold than the table's now: priced by the split as counted, until it
+ *   is counted again, or for good when its file is gone). A session counted at another threshold than the table has now,
+ *   its file still there, is counted again at the next run of everything (index.run; Run.recounted), not by the agents'
+ *   hooks: a threshold of a common model can mean hundreds of sessions and minutes of work (752 sessions, 155 s here).
+ * PriceSource: {from: "site" (the site answered the last time it was asked) | "saved" (the table it last sent: it did not
+ *   answer since, or asking is off, or the table is from another address than the one this server asks) | "built_in"
+ *   (the program's own: it was never reached), version (the table's, an ISO time), site: the address it came from | null,
+ *   fetched_at: when that table came | null, checked_at: when the site last said it is current | null, failed_at: when
+ *   asking it last failed, since then | null, failed: that failure, {at, site: the address asked, error: what went wrong,
+ *   a sentence ("Unable to connect…", "the site answered 503", "no answer in 10 s", "the answer is not a price table")} |
+ *   null, online: whether asking is on}. A server pointed at another address than the one asked last asks it at its
+ *   start, without waiting out the hour.
  *
  * stats.usage {since?: time, until?: time, project?: key, agent?: agent | [agent], model?: model | [model], tz?: zone} →
  *   {period: {since, until, tz}, total: Spend, sessions (how many spent tokens in it), days: [{date: "YYYY-MM-DD"} &
  *   Spend] (oldest first, days with none left out), projects: [{project: IndexProject|null} & Spend], models: [{model,
- *   name, price: {input, cache_read, output}|null} & Spend], agents: [{agent, agent_name} & Spend], without_tokens:
- *   {sessions, agents: [{agent, agent_name, sessions}]}, ms}. Everything the screen shows for a period, at once: the
+ *   name, price_key, price_entry, price: Price|null} & Spend], agents: [{agent, agent_name} & Spend], without_tokens:
+ *   {sessions, agents: [{agent, agent_name, sessions}]}, prices: PriceSource, recount_waiting, ms}. total and each of
+ *   models also have subagents: {tokens, usd}, the part of them Claude Code's subagents spent (in tokens and in usd: 0
+ *   with none, null when none of it is priced), to say "of which subagents" (new 28.11.2026). Price: the model's entry in the table, dollars per
+ *   million tokens: {input, output, cache_read, cache_write_5m, cache_write_1h, long: null | {above (tokens of prompt),
+ *   input, output, cache_read, cache_write_5m, cache_write_1h}}, null where the provider sells no such price (a missing
+ *   cache price is the input's, a missing hour the five minutes', a missing long one the lower one's); price_key, the
+ *   model as the table names it ("claude-opus-5-5"); price_entry, the key of the entry it is priced by (the longest key
+ *   price_key starts with), null with no price. price_entry other than price_key: the model is priced as its family
+ *   ("claude-opus-4-8" by "claude-opus-4"), which the screen should say ("priced as Opus 4"). recount_waiting: the
+ *   sessions of the whole index (not only the period) counted at another threshold than the table's (not those of a
+ *   model whose entry has no threshold now: all of it is at the lower prices, the cost is right), which the next run
+ *   of everything counts again; their cost has the notes meanwhile. Shown after a restart too: it is read from the index
+ *   and the table, not kept from a notification. Everything the screen shows for a period, at once: the
  *   lists by the most tokens first. since and until (an ISO time or ms, until excluded) take the hours that start in
- *   them; without them, everything the index has. project, agent and model narrow every list (model as models[].model
+ *   them; without them, everything the index has. A date alone ("2026-11-01") is that day's start in tz (since 28.11.2026;
+ *   it was UTC's midnight). project, agent and model narrow every list (model as models[].model
  *   gives it: the id the agent wrote). tz, the time zone the days are the person's days in (default this computer's): an
  *   hour belongs to the day it starts in. name: the model as people say it ("Opus 5.5"). without_tokens: the sessions of
  *   the period (by their last activity) with no counts at all (not given with model). -32005 without an index.
+ *   Changed on 28.11.2026: usd is by the rule above (it was cache writes as input, one price a model), price is the whole
+ *   entry (it was {input, cache_read, output}, the same keys still there), and cache_write_5m, cache_write_1h,
+ *   long_tokens, notes, price_key, price_entry, prices (with failed) and recount_waiting are new; nothing was taken away.
+ * stats.prices {} → {prices: PriceSource, online, url: what is asked | null, asking}. Where the price table is from. The
+ *   site is asked (GET <site>/api/v1/pricing) by this server only: shortly after its start and every three hours while it
+ *   runs, never more than once an hour, in the background (nothing waits for it); the index runs and the agents' hooks
+ *   never ask it. The request carries Accept, User-Agent (keepplain/<version>), and If-None-Match / If-Modified-Since
+ *   from the last answer: no token, no cookie, nothing of the person or the computer but the address it comes from.
+ *   A failure leaves the table as it was (failed_at). The screen can say: "Prices: KeepPlain's table of <version>, checked
+ *   <checked_at>", and offer the switch below.
+ * stats.prices {refresh: true} → as stats.prices {}, asking: true: the site asked now, whatever the hour; stats.prices
+ *   (the notification) says how it went. Not a decision.
+ *
+ * ── The daily usage report (only with the person's consent) ─────────────────────────────────────────────────────────
+ * What it holds, how the site checks it and what it answers: lib/usage-report.mjs (the site's contract, synced); how it is
+ * counted, kept and sent: lib/usage-metrics.mjs. Off until the person says yes: then nothing is counted, no file is
+ * written, nothing is sent. The program sends, not the app: this server at its start and every hour, and, while the app
+ * is closed, `keepplain usage send` the agents' hooks start in the background once a day it is due. A report is of a UTC
+ * day that is over, sent after it; a day nothing was counted sends nothing; the last 7 days are sent when missed.
+ * What the app counts (usage.count) is what only it sees: the screens shown and the actions taken in it, and that it
+ * found the program older than it needs. The program counts the rest itself: the hooks' memory and rules given to each
+ * agent and the hooks that failed, failed index runs, its own restarts (a server that ended unasked, started again),
+ * keepplain blame (which the Blame screen runs).
+ * For the app (the site's handover has the owner's texts): ask once after sign-in, both answers of equal weight, nothing
+ * chosen before (usage.consent); Settings: a switch "Send daily usage reports" (usage.consent), "Show what is sent"
+ * (usage.preview: each report as the JSON that goes, JSON.stringify(report, null, 2), with notes beside its keys, and
+ * usage.sent, the last week's), "Turn off and delete what was sent" (usage.forget).
+ * UsageStatus: {on, install|null, since|null, account|null, site, signed_in, sending, next_at|null, retry_at|null,
+ *   blocked: {http, at}|null, forget_waiting, allowed: {screens, actions, faults}}: allowed (added 29.11.2026), what
+ *   usage.count takes, from the contract (lib/usage-report.mjs), known before any refusal; install, the random id made at the yes (deleted at the no); account, the
+ *   account it is of (another sign-in makes a new id); next_at, when the server tries again; retry_at, the site asked to
+ *   wait (429); blocked, the site refused the token (401, 403: nothing goes until another sign-in); forget_waiting,
+ *   installs whose reports the site could not be asked to delete yet (asked again at the next send).
+ * Day: {day, status, at, report, result?, problems?, http?, error?}: what became of a day's report. status: sent
+ *   (result: created, replaced, unchanged), rejected (the site refused it, problems; not sent again), invalid (it did
+ *   not pass the contract's check here, problems; not sent), empty (nothing counted), waiting (sent again later: the day
+ *   not over by the site's clock, a 429, a refused token), failed (no answer; again within the hour). report: the JSON
+ *   as it went (or would have).
+ * usage.status {} → UsageStatus.
+ * usage.count {screen: id} | {action: id} | {fault: "program_outdated"} → {counted}. One a call. screen: a screen shown
+ *   (welcome, home, memory, memory-record, sessions, session, tasks, task, search, stats, blame, limits, storage,
+ *   settings); action: app_start, search, search_empty, session_open, memory_accept, memory_reject, task_answer,
+ *   session_send, link_copy, site_open (UsageStatus.allowed.actions). The program counts the others itself, so the app
+ *   never sends them (refused): blame (keepplain blame), and since 29.11.2026 what the person does through this
+ *   server's methods, each counted once when it answers without an error: memory.add (memory_add), memory.edit
+ *   (memory_edit), memory.archive (memory_archive), memory.restore (memory_restore), memory.unaccept (memory_unaccept),
+ *   tasks.withdraw (task_withdraw), storage.clear (storage_clear), storage.keep (storage_keep), index.run (index_run, or
+ *   index_rebuild with rebuild; only when it started a run). A value not in those lists is refused (-32602, data.allowed): the site refuses a whole
+ *   day's report for one value it does not know, so a new screen goes to the site's contract first. counted false: the
+ *   reports are off, nothing was counted (not an error).
+ * usage.preview {} → {on, install, next: [{day, report, problems}], today: {day, report}, sent: [Day], notes}: what
+ *   goes next, as it would go now (the days over and not sent; problems, what the site's check would say), today's so
+ *   far, the last week's, and notes: a line for each key of a report (FIELD_NOTES), to show beside the JSON. With the
+ *   reports off it is what a report would hold (install null), for the question before the yes; its app is the version
+ *   the app gave serve.hello, kept in this process only until the yes (changed 29.11.2026: null before). Takes a few seconds the
+ *   first time (the agents connected are asked of their commands; then kept 10 minutes).
+ * usage.sent {} → {sent: [Day]}: the last week's, newest first.
+ * Decisions (the person's; -32001 from an agent's environment):
+ * usage.consent {on: boolean} → UsageStatus. on true: a new install id, counting starts; false: nothing more is counted
+ *   or sent, the id and the counts not sent are deleted (what was sent stays shown in usage.sent).
+ * usage.forget {} → {deleted: n|null, asked, waiting, status: UsageStatus}: off as usage.consent {on: false}, the site
+ *   asked to delete what this computer sent (POST /api/v1/usage/forget), and the kept reports deleted. asked false: the
+ *   site could not be asked now (no network, signed out); it is asked again at the next send, and waiting says so.
+ *
+ * ── What became of the sessions sent ────────────────────────────────────────────────────────────────────────────────
+ * The sessions' lists (SessionItem.sent) and sessions.get carry it; lib/build-state.mjs keeps the site's answer. Asked
+ * only with this site's sign-in and when something was sent from this computer: at this server's start, every six
+ * hours, a minute after a send this server notices, and on builds.refresh. The site down: what was got stays, with its
+ * checked_at. 401/403: no more asking until another sign-in; 429: not before the site's retry_after.
+ * BuildsStatus: {signed_in, sent (how many sessions this computer sent), checked_at|null, failed: {at, error, http?}|null,
+ *   retry_at|null, blocked: {http, at}|null}.
+ * builds.status {} → BuildsStatus.
+ * builds.refresh {} → BuildsStatus & {asking}: the site asked now, when a sent session is on screen; at most once a
+ *   minute (asking false: asked within the minute, or nothing to ask). Not waited for: builds.changed says how it went.
  *
  * ── Notifications ────────────────────────────────────────────────────────────────────────────────────────────────────
  * index.progress {run: Run}: a run going on did more, at most twice a second; listing, then running with done of total.
@@ -372,8 +655,24 @@
  *   archive one, the person answered in an agent's chat or the terminal, an index run checked quotes or let candidates
  *   expire), at most once a second; counts are the whole memory's. The decisions taken through this server do not send
  *   it (their answers say what changed). Read again what is on screen.
- * storage.pruned {removed, keep_days, ms?, busy?, error?}: the keeping time was applied (storage.keep, or this server's
- *   start): removed sessions went from the index. busy: an index run held the index; it applies the time itself.
+ * storage.pruned {removed, keep_days, ms?, busy?, by_run?, error?}: the keeping time was applied (storage.keep, or this
+ *   server's start): removed sessions went from the index. busy: an index run held the index; it applies the time itself
+ *   at its end, and then a second storage.pruned comes with by_run true and removed, what that run took out (right after
+ *   its index.finished). Set while a run this server started is on its way (starting or reading: index.run), the time
+ *   is that run's to apply, and only the one storage.pruned {by_run: true, removed} comes, after its index.finished; a
+ *   run that ends busy or failed did not apply it, and the time is then applied on its own (storage.pruned as above).
+ *   Read storage.usage and the lists again then.
+ * usage.sent {sent: [{day, status, result?, problems?, http?}], status: UsageStatus}: this server sent the reports due
+ *   (or tried: the statuses say). Read usage.sent again if it is on screen.
+ * builds.changed {sessions: [id], ...BuildsStatus, error?}: what the site says of the sessions sent changed (sessions:
+ *   whose), or the app asked (builds.refresh), however it went. Read the lists again (SessionItem.sent).
+ * stats.prices {prices: PriceSource, asked: {asked, status: 200 | 304 | "failed", changed, thresholds_changed, error?},
+ *   thresholds_changed}: the site sent another price table, or prices.from changed (the site's now, or no longer), or
+ *   prices.failed did (another address or reason failed; the same failure again an hour later is not news), or the app
+ *   asked (stats.prices {refresh}, however it went).
+ *   Read stats.usage again. thresholds_changed: a model's long-context threshold moved; the sessions counted at the old
+ *   one are counted again at the next run of everything (index.run starts one; stats.usage's recount_waiting says how
+ *   many wait, also once this notification is long gone).
  *
  * ── The bar against an agent deciding for the person ────────────────────────────────────────────────────────────────
  * An agent has a shell, and can start `keepplain serve --stdio` and send memory.accept as well as the app can. The
@@ -397,6 +696,11 @@
  * Of the storage's, both changes are the person's: storage.clear (the index's sessions whose agent's file is gone, the
  * snapshots: what it removes may not come back) and setting the keeping time (storage.keep with days: it takes sessions
  * out of the index for good, while it stays). Reading the space taken, the keeping time and the statistics are reads.
+ * So is asking the site for its price table now (stats.prices {refresh}); whether the program goes to the network for it
+ * at all is the person's (stats.prices {online}), as it is the local version's one request there with the cloud off.
+ * The daily usage report goes to the site only with the person's consent, and giving it and taking it back
+ * (usage.consent, usage.forget) are the person's decisions: an agent that switched them on would send what the person did
+ * not agree to send. Counting (usage.count) and reading are not: they do nothing without the consent.
  */
 import { existsSync, statSync } from 'node:fs';
 import { createInterface } from 'node:readline';
@@ -406,13 +710,15 @@ import { detectStacks } from '../lib/stacks.mjs';
 import { privacyScan } from '../lib/privacy-settings.mjs';
 import { captureMainBranch, clearCheck, setPinned } from './memory-lifecycle.mjs';
 import {
-    archive, confirm, counts, declineArchive, defer, getMemory, inboxAll, KINDS, personAdd, projectOf, projects, reject, restore, shown, takeBack,
+    archive, confirm, counts, declineArchive, defer, getMemory, inboxAll, KINDS, personAdd, projectOf, projects, reject, restore, shown, takeBack, unaccept, editRecord,
 } from './memory-records.mjs';
 import { chatConfirmOn, setChatConfirm } from './memory-settings.mjs';
 import { memoryPath, openMemory } from './memory-store.mjs';
 import { RpcError, WAY } from './rpc.mjs';
 import { agentName, closeIndex, heldIndex, INDEX_METHODS, stopWatching } from './serve-index.mjs';
-import { pruneAtStart, STORAGE_METHODS } from './serve-storage.mjs';
+import { askPricesWhileServing, pruneAtStart, STORAGE_METHODS, stopAskingPrices } from './serve-storage.mjs';
+import { BUILD_METHODS, buildsWhileServing, stopBuilds } from './serve-builds.mjs';
+import { countMethod, noteApp, stopUsage, USAGE_METHODS, usageWhileServing } from './serve-usage.mjs';
 
 export { RpcError, WAY };
 
@@ -454,7 +760,7 @@ export function view(m, project = null) {
         triggers: parse(m.triggers), replaces: m.replaces ?? null, superseded_by: m.superseded_by ?? null,
         check: m.check_flag ? { reason: m.check_reason } : null, pinned: Boolean(m.pinned), archive_reason: m.archive_reason ?? null,
         confirmed_by: m.confirmed_by ?? null, confirmed_version: m.confirmed_version ?? null,
-        created_at: iso(m.created_at), updated_at: iso(m.updated_at), confirmed_at: iso(m.confirmed_at),
+        created_at: iso(m.created_at), updated_at: iso(m.updated_at), confirmed_at: iso(m.confirmed_at), edited_at: iso(m.edited_at),
     };
 }
 
@@ -499,6 +805,8 @@ function turnedDown(n, done, known) {
         case 'no_request': return new RpcError(-32004, `No agent asked to archive #${n}, or the request was declined already.`, { why: done.why, record });
         case 'not_flagged': return new RpcError(-32004, `#${n} has no "check" mark.`, { why: done.why, record });
         case 'not_site': return new RpcError(-32004, `#${n} is not a rule from the site.`, { why: done.why, record });
+        case 'not_last': return new RpcError(-32004, `#${n} was changed after it was accepted, so the accept cannot be undone: take it back or archive it instead.`, { why: done.why, record });
+        case 'unchanged': return new RpcError(-32004, `#${n} says that already.`, { why: done.why, record });
         default: return new RpcError(-32004, `#${n} could not be changed (${done.why}).`, { why: done.why, record });
     }
 }
@@ -511,7 +819,12 @@ function turnedDown(n, done, known) {
  */
 export const METHODS = {
     'serve.hello': {
-        run: (s) => ({ server: 'keepplain', version: s.version, protocol: PROTOCOL, methods: Object.keys(METHODS), decisions: s.decisions() }),
+        run: (s, p) => {
+            // The app's own version, for the usage report's "app" (kept only with the person's consent).
+            if (typeof p?.app === 'string') noteApp(s, p.app);
+
+            return { server: 'keepplain', version: s.version, protocol: PROTOCOL, methods: Object.keys(METHODS), decisions: s.decisions() };
+        },
     },
 
     'memory.inbox': {
@@ -593,7 +906,8 @@ export const METHODS = {
                 Object.assign(step, named(agent));
             }
 
-            return { ...record, project: m.scope === 'project' ? projectOf(projects(db), m.project) : null };
+            // When the person last rewrote the text (Record.edited_at), as memory.inbox and the decisions give it.
+            return { ...record, edited_at: iso(m.edited_at), project: m.scope === 'project' ? projectOf(projects(db), m.project) : null };
         },
     },
 
@@ -693,6 +1007,34 @@ export const METHODS = {
         },
     },
 
+    'memory.unaccept': {
+        decision: true,
+        run: async (s, p) => {
+            const n = id(p);
+            const db = await s.memory({ write: true });
+            const done = unaccept(db, n, { way: WAY });
+            if (!done.ok) throw turnedDown(n, done, () => projects(db));
+
+            return { record: s.record(db, n), restored: done.restored ?? null };
+        },
+    },
+
+    'memory.edit': {
+        decision: true,
+        run: async (s, p) => {
+            const n = id(p);
+            const v = version(p);
+            const words = text(p, 'text', 2000);
+            if (!words?.trim()) throw new RpcError(-32602, 'text is the record\'s new text.');
+            const db = await s.memory({ write: true });
+            const done = editRecord(db, n, { text: words, version: v, way: WAY, newScan: s.newScan });
+            if (!done.ok && done.why === 'invalid') throw new RpcError(-32602, done.message);
+            if (!done.ok) throw turnedDown(n, done, () => projects(db));
+
+            return { record: s.record(db, n) };
+        },
+    },
+
     'memory.archive': {
         decision: true,
         run: async (s, p) => {
@@ -758,6 +1100,12 @@ export const METHODS = {
 
     // Storage and statistics: serve-storage.mjs.
     ...STORAGE_METHODS,
+
+    // The daily usage report, with the person's consent: serve-usage.mjs.
+    ...USAGE_METHODS,
+
+    // What became of the sessions sent to the site: serve-builds.mjs.
+    ...BUILD_METHODS,
 };
 
 /**
@@ -766,9 +1114,13 @@ export const METHODS = {
  * privacy scan of the person's settings; $notify(method, params) sends the app a notification (index runs, counts).
  */
 export class Server {
-    constructor({ home, version = '0', env = process.env, newScan = privacyScan, notify = () => {} } = {}) {
+    constructor({ home, version = '0', env = process.env, newScan = privacyScan, notify = () => {}, site = null } = {}) {
         this.home = home;
         this.version = version;
+        // The KeepPlain site (lib/config.mjs, siteUrl), asked for nothing but its price table (pricing.mjs).
+        this.site = site;
+        this.askingPrices = null;
+        this.pricesTimers = null;
         this.env = env;
         this.newScan = newScan;
         this.notify = notify;
@@ -880,7 +1232,15 @@ export class Server {
             const decision = typeof entry.decision === 'function' ? entry.decision(p) : Boolean(entry.decision);
             if (decision && this.markers.length) throw new RpcError(-32001, `${this.decisions().why} Nothing was changed.`, { variables: this.markers });
 
-            return answer({ result: await entry.run(this, p) });
+            const result = await entry.run(this, p);
+            // What the person did through it, for the usage report (with their consent only): serve-usage.mjs.
+            try {
+                countMethod(this, method, p, result);
+            } catch {
+                // a count that fails never fails the answer
+            }
+
+            return answer({ result });
         } catch (e) {
             if (e instanceof RpcError) return answer({ error: { code: e.code, message: e.message, ...(e.data === undefined ? {} : { data: e.data }) } });
 
@@ -919,6 +1279,9 @@ export class Server {
     close() {
         if (this.memoryWatch) clearInterval(this.memoryWatch);
         this.memoryWatch = null;
+        stopAskingPrices(this);
+        stopUsage(this);
+        stopBuilds(this);
         this.held?.db.close();
         this.held = null;
         stopWatching(this);
@@ -927,12 +1290,17 @@ export class Server {
 }
 
 /** Serves on $input and $output until $input ends. */
-export async function serve({ home, input = process.stdin, output = process.stdout, version = '0', env = process.env } = {}) {
+export async function serve({ home, input = process.stdin, output = process.stdout, version = '0', env = process.env, site = null } = {}) {
     const send = (message) => output.write(`${JSON.stringify(message)}\n`);
-    const server = new Server({ home, version, env, notify: (method, params) => send({ jsonrpc: '2.0', method, params }) });
+    const server = new Server({ home, version, env, site, notify: (method, params) => send({ jsonrpc: '2.0', method, params }) });
     // The keeping time the person set is applied when the app starts (the owner's decision 7), as at every index run.
     pruneAtStart(server);
     server.watchMemory();
+    // The site's price table, in the background (serve-storage.mjs): the program's one request to the network for it.
+    askPricesWhileServing(server);
+    // The daily usage report, with the person's consent, and what became of the sessions sent (both in the background).
+    usageWhileServing(server);
+    buildsWhileServing(server);
     try {
         for await (const line of createInterface({ input, crlfDelay: Infinity })) {
             if (!line.trim()) continue;
@@ -952,10 +1320,10 @@ export async function serve({ home, input = process.stdin, output = process.stdo
 }
 
 /** `keepplain serve --stdio`, from scripts/keepplain.mjs. */
-export async function main(args, { home, version = '0', Failure = Error } = {}) {
+export async function main(args, { home, version = '0', Failure = Error, site = null } = {}) {
     if (!args.includes('--stdio')) throw new Failure('keepplain serve --stdio: the process the KeepPlain app reads its data through, JSON-RPC on stdin and stdout. The app starts it; it takes no other way to talk.');
     const { available } = await import('./store.mjs');
     const ready = await available();
     if (!ready.ok) throw new Failure(ready.why.replace('The local index needs', 'keepplain serve needs'));
-    await serve({ home, version });
+    await serve({ home, version, site });
 }

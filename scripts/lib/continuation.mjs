@@ -51,14 +51,15 @@ export async function continuationOf(id, path, cwd, options = {}) {
     const file = join(indexDir(), `${id}.continues.json`);
     try {
         const saved = JSON.parse(readFileSync(file, 'utf8'));
-        if (saved?.v === 1) return saved.session_id ? { session_id: saved.session_id, at: saved.at ?? null, inherited: new Set(saved.inherited ?? []) } : null;
+        // v1 could name a fork of this session as the one it continues (compare): looked up again.
+        if (saved?.v === 2) return saved.session_id ? { session_id: saved.session_id, at: saved.at ?? null, inherited: new Set(saved.inherited ?? []) } : null;
     } catch {
         // not looked up yet
     }
     const found = await findContinuation(id, path, cwd, options);
     try {
         mkdirSync(indexDir(), { recursive: true, mode: 0o700 });
-        writePrivate(file, JSON.stringify(found ? { v: 1, session_id: found.session_id, at: found.at, inherited: [...found.inherited] } : { v: 1, session_id: null }));
+        writePrivate(file, JSON.stringify(found ? { v: 2, session_id: found.session_id, at: found.at, inherited: [...found.inherited] } : { v: 2, session_id: null }));
     } catch {
         // looked up again next time
     }
@@ -72,7 +73,7 @@ export async function continuationOf(id, path, cwd, options = {}) {
  */
 export async function findContinuation(id, path, cwd, { env = process.env, now = Date.now() } = {}) {
     if (!SESSION_ID.test(id ?? '') || !path) return null;
-    const own = await readUuids(path);
+    const own = { ...(await readUuids(path)), id };
     if (own.list.length === 0) return null;
     cwd ??= own.cwd;
 
@@ -165,6 +166,9 @@ export function compare(own, theirs, told = false) {
     if (!known.has(own.list[0])) return null;
 
     const mine = new Set(own.list);
+    // A fork of this session copies its lines with this session's id ($own.id), where a continuation gives them its
+    // own: it came after this one, whatever the times of the lines this one wrote since say.
+    if (!told && own.id && theirs.sessions?.some((sid, i) => sid === own.id && mine.has(theirs.list[i]))) return null;
     const inherited = new Set();
     let at = null;
     let ownStart = null;
@@ -203,10 +207,12 @@ export async function leftBehind(path, nextPath) {
     return new Set(own.list.slice(last + 1));
 }
 
-/** Every uuid of a session file in order, with the line's time, and the folder it ran in: {list, times, cwd}. */
+/** Every uuid of a session file in order, with the line's time and sessionId, and the folder it ran in: {list, times, sessions, cwd}. */
 export async function readUuids(path) {
     const list = [];
     const times = [];
+    // Each line's sessionId: a fork's copied lines keep the id of the session they were copied from (compare).
+    const sessions = [];
     let cwd = null;
     try {
         for await (const line of createInterface({ input: createReadStream(path, 'utf8'), crlfDelay: Infinity })) {
@@ -214,13 +220,14 @@ export async function readUuids(path) {
             if (!d) continue;
             list.push(d.uuid);
             times.push(typeof d.timestamp === 'string' ? d.timestamp : null);
+            sessions.push(typeof d.sessionId === 'string' ? d.sessionId : null);
             if (!cwd && typeof d.cwd === 'string' && d.cwd) cwd = d.cwd;
         }
     } catch {
         // gone or unreadable: nothing to compare
     }
 
-    return { list, times, cwd };
+    return { list, times, sessions, cwd };
 }
 
 /** A line of a Claude Code session that has its own uuid, parsed; null for any other. */

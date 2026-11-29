@@ -23,7 +23,7 @@ export const isMessage = (turn) => turn?.role === 'user' && !turn.rewound && tur
  * last time, as {prompts, messages, replies, calls, files, started_at, ended_at} (times in ms). A version an edit went
  * back on counts for nothing.
  */
-export function transcriptStats(turns) {
+export function transcriptStats(turns, subagents = []) {
     const files = new Set();
     const stats = { prompts: 0, messages: 0, replies: 0, calls: 0, files: 0, started_at: null, ended_at: null };
     for (const turn of turns) {
@@ -39,9 +39,32 @@ export function transcriptStats(turns) {
         }
     }
     stats.files = files.size;
+    if (!subagents.length) return stats;
 
-    return stats;
+    // With its subagents (sessionSubagents): the session's calls and files with theirs, a file both changed once; a
+    // subagent whose conversation did not come, by its head's counts. The prompts stay the person's.
+    const theirs = new Set();
+    let calls = 0;
+    let unseen = 0;
+    for (const sub of subagents) {
+        if (!sub.turns.length) {
+            calls += sub.stats.calls;
+            unseen += sub.stats.files;
+            continue;
+        }
+        for (const turn of sub.turns) {
+            if (turn.rewound) continue;
+            if (turn.call && turn.call !== HAND_BACK) calls++;
+            if (turn.change) theirs.add(`${turn.change.root ?? ''}/${turn.change.path}`);
+        }
+    }
+    for (const file of theirs) files.add(file);
+
+    return { ...stats, calls: stats.calls + calls, files: files.size + unseen, subagents: subagents.length, subagent_calls: calls, subagent_files: theirs.size + unseen };
 }
+
+/** The tool a subagent hands its report back with: drawn as its report, not a call. */
+const HAND_BACK = 'SubagentHandback';
 
 /**
  * renderTranscript's title of a session: its first prompt; in a session another one ran, the first message it was sent;

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -82,6 +82,31 @@ test('a session held for what it had is left alone until its file grows', () => 
     assert.deepEqual(catchUp(SITE, null, 'claude-code', dir).map((s) => s.id), [id]);
     assert.equal(stillHeld(held), false);
     assert.equal(syncDue(held), true);
+});
+
+test('a session sent before whose own file is the same goes again once its subagents wrote more, not before the five minutes', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ct-auto-'));
+    const id = 'a1b2c3d4-0000-4000-8000-0000000000c1';
+    const { path } = quietSession(dir, id);
+    // A background subagent at work beside it (Claude Code: <folder>/<session>/subagents/agent-*.jsonl).
+    const subagent = join(dir, id, 'subagents', 'agent-a1.jsonl');
+    mkdirSync(join(dir, id, 'subagents'), { recursive: true });
+    writeFileSync(subagent, '{"type":"user"}\n');
+    const sent = trackSession(SITE, id, { sent: { at: Date.now() - HOUR, size: statSync(path).size, final: false, subagents: statSync(subagent).size } }, dir);
+    assert.equal(syncDue(sent), false, 'nothing wrote since');
+
+    appendFileSync(subagent, '{"type":"assistant"}\n');
+    assert.equal(syncDue(sent), true, 'its subagent wrote');
+    assert.equal(syncDue(trackSession(SITE, id, { tried: Date.now() }, dir)), false, 'a send just started');
+
+    // At the next start: caught up once its subagent is quiet too, not while it still writes.
+    assert.deepEqual(catchUp(SITE, null, 'claude-code', dir), [], 'its subagent wrote just now');
+    const quiet = new Date(Date.now() - HOUR);
+    utimesSync(subagent, quiet, quiet);
+    assert.deepEqual(catchUp(SITE, null, 'claude-code', dir).map((s) => s.id), [id]);
+    writeFileSync(subagent, '{"type":"user"}\n');
+    utimesSync(subagent, quiet, quiet);
+    assert.deepEqual(catchUp(SITE, null, 'claude-code', dir), [], 'nothing more than went');
 });
 
 test('only a published or foreign draft is skipped for good; the old team skip is looked at again', () => {

@@ -112,6 +112,8 @@ test('context and excerpts read the turns; a turn that talks to the agent is wit
 
 test('attach puts the current session into the task, and the grouping keeps it there', async () => {
     const task = search(db, { query: 'certbot', project_key: project }).tasks[0];
+    // queue1 is the session going on now: its file has just changed (only such a session is attached, memory.mjs).
+    db.query('update sessions set source_mtime = ? where id = ?').run(Date.now(), 'queue1');
     assert.equal(attach(db, { task_id: task.id, client: 'claude-code', session_id: 'queue1', continues: 'cert1' }).attached, true);
     assert.equal(db.query('select task, task_link from sessions where id = ?').get('queue1').task, task.id);
     const { groupTasks } = await import('../../scripts/local/tasks.mjs');

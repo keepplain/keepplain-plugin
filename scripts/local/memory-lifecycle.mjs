@@ -27,6 +27,7 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { gitRanOutOfTime, gitSkipped, gitTimeout, required } from '../lib/programs.mjs';
 import { gitPath } from './changes.mjs';
 import { areaWhere } from './memory-store.mjs';
 
@@ -37,10 +38,18 @@ export const STALE_DAYS = 30;
 /** Days an undecided candidate may wait before it goes to the archive on its own. */
 export const CANDIDATE_DAYS = 30;
 
+/** Null when git fails or gives nothing; once it ran out of its time, not asked again for a while (programs.mjs). */
+let late = false;
 const git = (cwd, args) => {
+    late = gitSkipped();
+    if (late) return null;
+    const began = Date.now();
     try {
-        return execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true }).trim();
-    } catch {
+        return execFileSync(required('git'), ['-C', cwd, ...args], { encoding: 'utf8', timeout: gitTimeout(5000), stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true }).trim();
+    } catch (error) {
+        // Whether this command gave nothing because git ran out of its time: not an answer (fileInBranch).
+        late = gitRanOutOfTime(error, began);
+
         return null;
     }
 };
@@ -61,8 +70,11 @@ export function mainBranch(root) {
 /** Whether $path is in $branch's tree (git cat-file -e exits 0 when the blob is there). Null when git cannot say. */
 export function fileInBranch(root, branch, path) {
     if (!root || !branch) return null;
+    const out = git(root, ['cat-file', '-e', `${branch}:${path}`]);
+    // Git that did not answer in time said nothing about the file: not that it is gone (that would flag the record).
+    if (out === null && late) return null;
 
-    return git(root, ['cat-file', '-e', `${branch}:${path}`]) !== null;
+    return out !== null;
 }
 
 /** Paths git saw renamed away over $branch's reachable history: old path → new path (so a gone file that moved is not flagged). */
@@ -138,8 +150,12 @@ export function applyChecks(db, keys, stacks, root, { now = Date.now() } = {}) {
     const flaggedMemories = new Set();
     for (const r of rows) {
         if (flaggedMemories.has(r.memory)) continue;
-        if (fileInBranch(root, branch, r.value)) continue; // still in the main branch
+        const there = fileInBranch(root, branch, r.value);
+        // Git did not answer: nothing is flagged on a guess; the next session's start checks again.
+        if (there === null) break;
+        if (there) continue; // still in the main branch
         if (renamed === null) renamed = renamedInBranch(root, branch);
+        if (late) break;
         const to = renamed.get(gitPath(r.value));
         if (to) {
             db.transaction(() => db.query('update memory_anchors set value = ? where id = ?').run(to, r.anchor)).immediate();

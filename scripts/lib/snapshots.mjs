@@ -17,7 +17,7 @@ import { chmodSync, copyFileSync, existsSync, readdirSync, readFileSync, renameS
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { privateDir, writePrivate } from './credentials.mjs';
-import { ranOutOfTime, required } from './programs.mjs';
+import { gitRanOutOfTime, gitSkipped, gitTimeout, required } from './programs.mjs';
 import { SESSION_ID } from './session.mjs';
 import { gitFileChange } from './slim.mjs';
 
@@ -48,6 +48,11 @@ export function snapshotDir(env = process.env) {
 
 /** onTimeout is called when the command ran out of its timeout: by then it is stopped, on Windows with all it started. */
 function git(cwd, args, { env = process.env, input = null, timeout = BUDGET_MS, maxBuffer = 16 * 1024 * 1024, onTimeout = null } = {}) {
+    // Git that ran out of its time a moment ago in this process is not waited for again (programs.mjs, gitLate).
+    if (gitSkipped()) {
+        onTimeout?.();
+        return null;
+    }
     const began = Date.now();
     try {
         return execFileSync(required('git'), ['-C', cwd, '-c', 'core.quotePath=false', ...args], {
@@ -55,12 +60,12 @@ function git(cwd, args, { env = process.env, input = null, timeout = BUDGET_MS, 
             env,
             input: input ?? undefined,
             stdio: [input === null ? 'ignore' : 'pipe', 'pipe', 'ignore'],
-            timeout,
+            timeout: gitTimeout(timeout),
             maxBuffer,
             windowsHide: true,
         }).replace(/\n$/, '');
     } catch (error) {
-        if (ranOutOfTime(error, began)) onTimeout?.();
+        if (gitRanOutOfTime(error, began)) onTimeout?.();
 
         return null;
     }

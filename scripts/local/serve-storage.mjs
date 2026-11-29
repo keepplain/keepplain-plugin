@@ -21,10 +21,11 @@ import { existsSync, lstatSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { KEEP_DAYS, keepDays, setKeepDays } from './cli.mjs';
 import { memoryPath } from './memory-store.mjs';
-import { costOf, modelName, priceOf } from './pricing.mjs';
+import { modelName, PRICES_PATH, priceEntry, priceKey, priceOf, priceTable, pricesOnline, refreshPrices, setPricesOnline, usageCost } from './pricing.mjs';
 import { RpcError } from './rpc.mjs';
-import { agentName, catalog, closeIndex, heldIndex, index as builtIndex, program, runView } from './serve-index.mjs';
+import { agentName, catalog, closeIndex, heldIndex, index as builtIndex, program, runUnderway, runView, watchRuns } from './serve-index.mjs';
 import { clearIndex, dbPath, openStore } from './store.mjs';
+import { countsOf, KEYS as USAGE_KEYS, LONG_KEYS, recountDue } from './usage-hours.mjs';
 
 const HOUR = 3_600_000;
 const DAY = 86_400_000;
@@ -295,12 +296,26 @@ export function prune(s) {
             prune(s);
             return;
         }
-        if (said?.busy) s.notify('storage.pruned', { removed: 0, keep_days: keepDays(s.home), busy: true });
+        if (said?.busy) {
+            // The run that holds the index applies the time at its end: followed, and told again then (by_run).
+            laterByRun(s);
+            s.notify('storage.pruned', { removed: 0, keep_days: keepDays(s.home), busy: true });
+        }
         else if (code === 0 && said) s.notify('storage.pruned', { removed: said.removed, keep_days: said.keep_days, ms: said.ms });
         else s.notify('storage.pruned', { removed: 0, keep_days: keepDays(s.home), error: `keepplain index prune stopped (${code}).` });
     };
     child.on('close', done);
     child.on('error', () => done(-1));
+}
+
+/**
+ * The keeping time left to the run that holds or is about to hold the index: storage.pruned {by_run} when it is done,
+ * or, when it did not get to its end, the time applied on its own then (serve-index.mjs, watchRuns).
+ */
+function laterByRun(s) {
+    s.prunedLater = true;
+    s.pruneNow = () => prune(s);
+    watchRuns(s);
 }
 
 /** At the server's start: the keeping time applied, when the person set one and there is an index. */
@@ -311,27 +326,61 @@ export function pruneAtStart(s) {
 /* ── Statistics ── */
 
 const KEYS = ['input', 'cache_write', 'cache_read', 'output'];
-const zero = () => ({ input: 0, cache_write: 0, cache_read: 0, output: 0, priced: 0, usd: 0 });
-function addTo(t, r, usd) {
-    for (const k of KEYS) t[k] += r[k];
-    if (usd !== null) {
-        t.usd += usd;
-        t.priced += KEYS.reduce((n, k) => n + r[k], 0);
+const zero = () => ({ input: 0, cache_write: 0, cache_read: 0, output: 0, cache_write_5m: 0, cache_write_1h: 0, long: 0, priced: 0, usd: 0, notes: new Set() });
+const tokensOf = (r) => KEYS.reduce((n, k) => n + r[k], 0);
+/** Adds row $r, which costs $cost (usageCost of it: {usd, notes}), into $t. */
+function addTo(t, r, cost) {
+    for (const k of [...KEYS, 'cache_write_5m', 'cache_write_1h']) t[k] += r[k];
+    // The tokens of the calls past the threshold, paid at the upper prices: a part of the four above. Only where the
+    // model's entry has a long tier now (usageCost prices the split by it); a split by a threshold the table no longer
+    // has is all at the lower prices, and waits to be counted again (recount_waiting).
+    if (r.split && cost.long) t.long += r.long_input + r.long_output + r.long_cache_read + r.long_cache_write;
+    if (cost.usd !== null) {
+        t.usd += cost.usd;
+        t.priced += tokensOf(r);
     }
+    for (const n of cost.notes) t.notes.add(n);
 }
-/** Spend as the app gets it: the four kinds of tokens, their sum, the cost of the priced ones, the tokens with no price. */
+/**
+ * Spend as the app gets it: the four kinds of tokens, their sum, the part of the cache written for five minutes and for
+ * an hour, the tokens of the calls past a long-context threshold, the cost of the priced ones, the tokens with no price,
+ * and what the cost could not know (notes).
+ */
 function spend(t) {
-    const tokens = KEYS.reduce((n, k) => n + t[k], 0);
+    const tokens = tokensOf(t);
 
-    return { input: t.input, cache_write: t.cache_write, cache_read: t.cache_read, output: t.output, tokens, usd: t.priced ? Math.round(t.usd * 1e6) / 1e6 : null, unpriced: tokens - t.priced };
+    return {
+        input: t.input, cache_write: t.cache_write, cache_read: t.cache_read, output: t.output, tokens,
+        cache_write_5m: t.cache_write_5m, cache_write_1h: t.cache_write_1h, long_tokens: t.long,
+        usd: t.priced ? Math.round(t.usd * 1e6) / 1e6 : null, unpriced: tokens - t.priced, notes: [...t.notes].sort(),
+    };
 }
 
-function time(p, name) {
+/**
+ * A time of stats.usage: milliseconds, an ISO time, or a date alone ("2026-11-01"), which is that day's midnight in $tz
+ * (the person's day, as the days of the answer are), not in UTC.
+ */
+function time(p, name, tz) {
     const v = p[name];
     if (v === undefined || v === null) return null;
-    const ms = typeof v === 'number' ? v : typeof v === 'string' ? Date.parse(v) : NaN;
-    if (!Number.isFinite(ms)) throw new RpcError(-32602, `${name} is a time: an ISO date ("2026-11-01" or "2026-11-01T09:00:00Z") or milliseconds since 1970.`);
+    const day = typeof v === 'string' ? v.match(/^(\d{4})-(\d{2})-(\d{2})$/) : null;
+    const ms = day ? midnight(Number(day[1]), Number(day[2]), Number(day[3]), tz) : typeof v === 'number' ? v : typeof v === 'string' ? Date.parse(v) : NaN;
+    if (!Number.isFinite(ms)) throw new RpcError(-32602, `${name} is a time: a date ("2026-11-01", the day's start in tz), an ISO time ("2026-11-01T09:00:00Z") or milliseconds since 1970.`);
     return ms;
+}
+
+/** The start of day $y-$m-$d in time zone $tz, in ms: the UTC midnight moved by the zone's offset at that moment. */
+function midnight(y, m, d, tz) {
+    const utc = Date.UTC(y, m - 1, d);
+    if (!Number.isFinite(utc) || new Date(utc).getUTCDate() !== d) return NaN;
+    const parts = new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric' });
+    const offset = (ms) => {
+        const f = Object.fromEntries(parts.formatToParts(new Date(ms)).map((x) => [x.type, Number(x.value)]));
+        return Date.UTC(f.year, f.month - 1, f.day, f.hour, f.minute, f.second) - Math.floor(ms / 1000) * 1000;
+    };
+    // Twice: the offset at the guess may differ from the one at the result when the clocks moved in between.
+    const first = utc - offset(utc);
+    return utc - offset(first);
 }
 
 /** stats.usage: the tokens and cost of the period, by day, project, model and agent at once. */
@@ -339,8 +388,6 @@ async function usageStats(s, p) {
     const t0 = performance.now();
     const db = await builtIndex(s);
     const cat = await catalog(s, db);
-    const since = time(p, 'since');
-    const until = time(p, 'until');
     const tz = p.tz ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
     let day;
     try {
@@ -349,6 +396,8 @@ async function usageStats(s, p) {
     } catch {
         throw new RpcError(-32602, 'tz is a time zone as the system names it ("Europe/Moscow", "UTC").');
     }
+    const since = time(p, 'since', tz);
+    const until = time(p, 'until', tz);
     const where = [];
     const binds = [];
     for (const [name, list, column] of [['agent', p.agent, 's.agent'], ['model', p.model, 'u.model']]) {
@@ -373,27 +422,46 @@ async function usageStats(s, p) {
         binds.push(until);
     }
     const sql = where.length ? `where ${where.join(' and ')}` : '';
-    const rows = db.query(`select u.hour, u.model, s.agent, s.project, sum(u.input) as input, sum(u.output) as output, sum(u.cache_read) as cache_read,
-        sum(u.cache_write) as cache_write from usage u join sessions s on s.id = u.session ${sql} group by u.hour, u.model, s.agent, s.project`).all(...binds);
+    // The cost is linear in the counts, so a row of sums costs what its rows cost together: summed by what the screen
+    // shows, and by the threshold the calls were told apart at (a cost of its own: long_threshold_changed).
+    const sums = [...USAGE_KEYS, ...LONG_KEYS].map((k) => `sum(u.${k}) as ${k}`).join(', ');
+    // subagent: the calls of Claude Code's subagents, a part of their session's (lib/subagents.mjs): told apart, the
+    // same sums otherwise.
+    const rows = db.query(`select u.hour, u.model, u.above, u.split, u.subagent, s.agent, s.project, ${sums} from usage u join sessions s on s.id = u.session ${sql}
+        group by u.hour, u.model, s.agent, s.project, u.above, u.split, u.subagent`).all(...binds);
     const sessions = db.query(`select count(distinct u.session) as n from usage u join sessions s on s.id = u.session ${sql}`).get(...binds).n;
 
+    const table = priceTable(s.home, { site: s.site });
     const total = zero();
     const days = new Map();
     const projects = new Map();
     const models = new Map();
     const agents = new Map();
+    // The subagents' part, of the whole and of each model.
+    const sub = zero();
+    const subModels = new Map();
     const prices = new Map();
     const dayOf = new Map();
     for (const r of rows) {
-        if (!prices.has(r.model)) prices.set(r.model, priceOf(r.model));
-        const usd = costOf(r, prices.get(r.model));
+        if (!prices.has(r.model)) prices.set(r.model, priceOf(table.models, r.model));
+        const cost = usageCost({ models: { [r.model]: countsOf(r) } }, table.models);
+        const priced = { usd: cost.usd, notes: cost.notes, long: Boolean(prices.get(r.model)?.long) };
         if (!dayOf.has(r.hour)) dayOf.set(r.hour, day(r.hour));
         for (const [map, key] of [[days, dayOf.get(r.hour)], [projects, r.project ?? null], [models, r.model], [agents, r.agent]]) {
             if (!map.has(key)) map.set(key, zero());
-            addTo(map.get(key), r, usd);
+            addTo(map.get(key), r, priced);
         }
-        addTo(total, r, usd);
+        addTo(total, r, priced);
+        if (r.subagent) {
+            addTo(sub, r, priced);
+            if (!subModels.has(r.model)) subModels.set(r.model, zero());
+            addTo(subModels.get(r.model), r, priced);
+        }
     }
+    const part = (t) => {
+        const x = spend(t ?? zero());
+        return { tokens: x.tokens, usd: x.tokens === 0 ? 0 : x.usd };
+    };
     const byTokens = (a, b) => b.tokens - a.tokens;
 
     // The sessions of the period that gave no counts at all (Cursor's files carry none), by agent.
@@ -421,14 +489,73 @@ async function usageStats(s, p) {
 
     return {
         period: { since: since === null ? null : new Date(since).toISOString(), until: until === null ? null : new Date(until).toISOString(), tz },
-        total: spend(total), sessions,
+        total: { ...spend(total), subagents: part(sub) }, sessions,
         days: [...days].map(([date, t]) => ({ date, ...spend(t) })).sort((a, b) => (a.date < b.date ? -1 : 1)),
         projects: [...projects].map(([key, t]) => ({ project: key ? cat.projects.get(key) ?? { key, name: null, root: null, here: false } : null, ...spend(t) })).sort(byTokens),
-        models: [...models].map(([model, t]) => ({ model, name: modelName(model), price: prices.get(model) ?? null, ...spend(t) })).sort(byTokens),
+        models: [...models].map(([model, t]) => ({ model, name: modelName(model), price_key: priceKey(model), price_entry: priceEntry(table.models, model), price: prices.get(model) ?? null, ...spend(t), subagents: part(subModels.get(model)) })).sort(byTokens),
         agents: [...agents].map(([agent, t]) => ({ agent, agent_name: agentName(agent), ...spend(t) })).sort(byTokens),
         without_tokens: { sessions: without.reduce((n, r) => n + r.n, 0), agents: without.map((r) => ({ agent: r.agent, agent_name: agentName(r.agent), sessions: r.n })) },
+        prices: table.source,
+        // Of the whole index, not the period: what a run of everything would count again (usage-hours.mjs, recountDue).
+        recount_waiting: recountDue(db, table.models).length,
         ms: Math.round(performance.now() - t0),
     };
+}
+
+/* ── The price table ── */
+
+/** While the server runs, the site is asked for its table this often (it changes up to three times a day). */
+export const PRICES_EVERY_MS = 3 * HOUR;
+/** The first ask after the start: the answers the app asks for first are not kept waiting by it. */
+const PRICES_FIRST_MS = 2000;
+
+/**
+ * Asks the site for its price table (pricing.mjs, refreshPrices: at most once an hour, unless $force), once at a time:
+ * stats.prices when the table changed. Never throws: a failure is the answer's.
+ */
+export function askPrices(s, { force = false } = {}) {
+    if (!s.site) return Promise.resolve({ asked: false, why: 'no_site' });
+    if (s.askingPrices) {
+        if (!force) return s.askingPrices;
+        // The app asked while a timer's ask was going: told when that one is done.
+        return s.askingPrices.then((r) => {
+            s.notify('stats.prices', { prices: priceTable(s.home, { site: s.site }).source, asked: r, thresholds_changed: Boolean(r.thresholds_changed) });
+            return r;
+        });
+    }
+    // What the screen says of where the prices are from: the table's being the site's, and what last failed and why.
+    const said = () => {
+        const { from, failed } = priceTable(s.home, { site: s.site }).source;
+        return JSON.stringify([from, failed?.site ?? null, failed?.error ?? null]);
+    };
+    const before = said();
+    s.askingPrices = refreshPrices({ home: s.home, site: s.site, version: s.version, force })
+        .catch((e) => ({ asked: true, status: 'failed', error: String(e?.message ?? e) }))
+        .then((r) => {
+            // The app asked (force): it is told how it went, whatever it was; otherwise a new table is news, and so is a
+            // change in what the screen says (the site's now or no longer, another address or reason that failed). The
+            // same failure an hour later is not.
+            if (force || (r.asked && r.changed) || said() !== before) s.notify('stats.prices', { prices: priceTable(s.home, { site: s.site }).source, asked: r, thresholds_changed: Boolean(r.thresholds_changed) });
+            return r;
+        })
+        .finally(() => {
+            s.askingPrices = null;
+        });
+
+    return s.askingPrices;
+}
+
+/** At the server's start: the table asked for shortly after, then every PRICES_EVERY_MS while it runs. */
+export function askPricesWhileServing(s) {
+    if (!s.site) return;
+    s.pricesTimers = [setTimeout(() => askPrices(s), PRICES_FIRST_MS), setInterval(() => askPrices(s), PRICES_EVERY_MS)];
+    for (const t of s.pricesTimers) t.unref?.();
+}
+
+/** The timers of askPricesWhileServing stopped (the server closes). */
+export function stopAskingPrices(s) {
+    for (const t of s.pricesTimers ?? []) clearTimeout(t);
+    s.pricesTimers = null;
 }
 
 /* ── The methods ── */
@@ -465,7 +592,11 @@ export const STORAGE_METHODS = {
                 if (p.days !== null && !KEEP_DAYS.includes(p.days)) throw new RpcError(-32602, `days is null (keep everything) or one of ${KEEP_DAYS.join(', ')}.`);
                 setKeepDays(p.days, s.home);
                 if (p.days !== null && existsSync(dbPath(s.home))) {
-                    prune(s);
+                    // A run of this server's on its way (starting, or reading) applies the time itself, at its start or its
+                    // end: told by storage.pruned {by_run} when it is done, not raced for the index by a process of its
+                    // own (which took it first and found nothing yet, or waited a minute for busy).
+                    if (runUnderway(s)) laterByRun(s);
+                    else prune(s);
                     pruning = true;
                 }
             }
@@ -476,5 +607,22 @@ export const STORAGE_METHODS = {
 
     'stats.usage': {
         run: (s, p) => usageStats(s, p),
+    },
+
+    'stats.prices': {
+        // Reading, and asking the site now, are reads; whether the program may ask it at all is the person's.
+        decision: (p) => p.online !== undefined,
+        run: async (s, p) => {
+            if (p.online !== undefined) {
+                if (typeof p.online !== 'boolean') throw new RpcError(-32602, 'online is true (ask the site for its price table) or false (never: the table kept, or the program\'s own).');
+                setPricesOnline(s.home, p.online);
+            }
+            if (p.refresh !== undefined && typeof p.refresh !== 'boolean') throw new RpcError(-32602, 'refresh is true (ask the site now) or false.');
+            // Not waited for (up to ten seconds would hold every answer behind it): stats.prices says how it went.
+            const asking = Boolean(p.refresh && s.site && pricesOnline(s.home));
+            if (asking) askPrices(s, { force: true });
+
+            return { prices: priceTable(s.home, { site: s.site }).source, online: pricesOnline(s.home), url: s.site ? `${s.site}${PRICES_PATH}` : null, asking };
+        },
     },
 };

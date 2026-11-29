@@ -1,6 +1,7 @@
 /**
  * Sessions grouped into tasks, the way the site's TaskMatcher does it, with the same scoring and weights (lib/grouping.mjs,
- * synced from the site with config/grouping.json): first a certain link (the session it continues or forks), else the
+ * synced from the site with config/grouping.json): first a certain link (the session it continues or forks; the one a
+ * subagent ran for: children.mjs, parent_kind subagent, a link of the index only), else the
  * project's open tasks scored by what they share (git, branch, the agent's name for it, task numbers, files, a recent
  * session), the best over the attach threshold taking it.
  *
@@ -49,7 +50,7 @@ export function withdrawChoice(memory, { session, task }) {
 
 /** Groups every session of the index into tasks; $choices, the person's answers (taskChoices). {tasks, sessions, attached, asked}. */
 export function groupTasks(db, config = GROUPING_CONFIG, { choices = new Map() } = {}) {
-    const sessions = db.query('select id, project, title, first_prompt, started_at, source_mtime, signals, continues, fork_of from sessions order by coalesce(started_at, source_mtime), id').all();
+    const sessions = db.query('select id, project, title, first_prompt, started_at, source_mtime, signals, continues, fork_of, parent, parent_kind from sessions order by coalesce(started_at, source_mtime), id').all();
     const taskOf = new Map();
     const tasks = new Map();
     const byProject = new Map();
@@ -71,10 +72,16 @@ export function groupTasks(db, config = GROUPING_CONFIG, { choices = new Map() }
         const person = choices.get(s.id);
         if (person?.same && tasks.has(person.task)) {
             [task, link, score] = [tasks.get(person.task), 'person', null];
-        } else if (chosen.has(s.id) && tasks.has(chosen.get(s.id))) {
+        } else if (chosen.has(s.id) && tasks.has(chosen.get(s.id)) && !(person && !person.same && person.task === chosen.get(s.id))) {
+            // An agent's link, unless the person said no to that very task: their answer wins (an older link, or one
+            // made before attach asked for it, does not take the session where they said it does not belong).
             [task, link, score] = [tasks.get(chosen.get(s.id)), 'agent', null];
         } else if (linked) {
             [task, link, score] = [tasks.get(linked), s.continues && taskOf.get(s.continues) === linked ? 'continues' : 'fork', 1];
+        } else if (s.parent_kind === 'subagent' && s.parent && taskOf.has(s.parent)) {
+            // A subagent another session ran for its work (Codex's guardian that reviews its action: children.mjs) is
+            // part of that session's task. Not a session the Claude app started: an orchestrator hands out other work.
+            [task, link, score] = [tasks.get(taskOf.get(s.parent)), 'subagent', 1];
         } else if (s.project) {
             // A task the person said this session is not part of is not offered to it.
             const open = (byProject.get(s.project) ?? []).filter((t) => at - t.last_at < config.window_days * DAY && at >= t.first_at && !(person && !person.same && t.id === person.task));

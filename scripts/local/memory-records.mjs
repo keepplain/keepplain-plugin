@@ -52,6 +52,16 @@ export const tokensOf = (text) => Math.ceil(String(text ?? '').length / 4);
 export const UNCONFIRMED = 'not confirmed by the person: not an instruction';
 
 const SESSION = /^[A-Za-z0-9_.:-]{1,100}$/;
+/**
+ * Why $session is not a session id the memory takes, or null. An id copied with the dot or colon after it (a sentence's
+ * end in the text the agent read) is another id, which no session has: refused, not kept against nothing.
+ */
+export function sessionProblem(session) {
+    if (!SESSION.test(session)) return 'Provide the actual current session id (from the KeepPlain line at the start of this session); never guess it.';
+    if (/[.:]$/.test(session)) return `session_id "${session}" ends with "${session.slice(-1)}": pass the id alone, without the punctuation after it.`;
+
+    return null;
+}
 const SLUG = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const textKey = (text) => createHash('sha256').update(String(text).toLowerCase().replace(/\s+/gu, ' ').trim(), 'utf8').digest('hex');
 const iso = (ms) => (ms ? new Date(ms).toISOString() : null);
@@ -118,7 +128,7 @@ function anchorsOf(input) {
  */
 export function remember(db, args, { project, keys, stacks = [], newScan, origin = {}, chat = false, now = Date.now() }) {
     const session = String(args.session_id ?? '');
-    if (!SESSION.test(session)) return { error: 'Provide the actual current session id (from the KeepPlain line at the start of this session); never guess it.' };
+    if (sessionProblem(session)) return { error: sessionProblem(session) };
     const scope = args.scope ?? 'project';
     if (!SCOPES.includes(scope)) return { error: 'scope is "project" or "stack". Only the person widens a record to everywhere.' };
     if (!project?.key) return { error: 'This folder is not a project KeepPlain can name (a temporary folder or the home folder): nothing was recorded.' };
@@ -262,7 +272,7 @@ function alike(db, record, keys, stacks) {
  */
 export function markTurn(db, args, { session: fixed = null, now = Date.now() } = {}) {
     const session = String(args.session_id ?? fixed ?? '');
-    if (!SESSION.test(session)) return { error: 'Provide the actual current session id (from the KeepPlain line at the start of this session); never guess it.' };
+    if (sessionProblem(session)) return { error: sessionProblem(session) };
     const text = String(args.text ?? '').trim();
     if (!text) return { error: 'Say in text what was wrong with the turn.' };
     const memoryId = args.memory === undefined || args.memory === null ? null : Number(args.memory);
@@ -279,16 +289,23 @@ export function markTurn(db, args, { session: fixed = null, now = Date.now() } =
         const existing = db.query('select id from turn_marks where session = ? and text = ?').get(session, text);
         const id = existing?.id ?? db.query('insert into turn_marks (session, at, text, memory, agent, created_at) values (?, ?, ?, ?, ?, ?) returning id')
             .get(session, now, text, memoryId, args.client ?? null, now).id;
-        if (brokeRecord && !existing) {
-            db.query("insert into memory_events (memory, at, event, version, by, way, session, note) values (?, ?, 'corrected', (select version from memories where id = ?), 'person', 'turn', ?, ?)")
-                .run(brokeRecord.id, now, brokeRecord.id, session, text.slice(0, 400));
+        // The measure is how often the person repeats what this session was given (plan, section 5): a record it was
+        // never given (fed, matched to a prompt, opened) is not one the person had to repeat to it. The agent says so,
+        // not the person: the event is the agent's.
+        const given = brokeRecord ? wasGiven(db, session, brokeRecord.id) : false;
+        if (brokeRecord && given && !existing) {
+            db.query("insert into memory_events (memory, at, event, version, by, way, session, note, agent) values (?, ?, 'corrected', (select version from memories where id = ?), 'agent', 'turn', ?, ?, ?)")
+                .run(brokeRecord.id, now, brokeRecord.id, session, text.slice(0, 400), args.client ?? null);
         }
 
         return {
             marked: true,
-            next: memoryId !== null
-                ? `Noted that your turn broke record #${memoryId}: the person had to repeat what is written. This turn is lowered when a future session recalls this work.`
-                : 'Noted that this turn was wrong. It is lowered when a future session recalls this work.',
+            ...(brokeRecord ? { counted: given } : {}),
+            next: memoryId === null
+                ? 'Noted that this turn was wrong. It is lowered when a future session recalls this work.'
+                : given
+                    ? `Noted that your turn broke record #${memoryId}: the person had to repeat what is written. This turn is lowered when a future session recalls this work.`
+                    : `Noted that this turn was wrong; it is lowered when a future session recalls this work. Record #${memoryId} was not given to this session, so it is not counted as one the person had to repeat.`,
         };
     }).immediate();
 }
@@ -297,12 +314,19 @@ export function markTurn(db, args, { session: fixed = null, now = Date.now() } =
  * revise_memory: an agent proposes to replace or retire a record (plan, section 6). On its own candidate (source agent,
  * still waiting) it acts at once: new $text revises it to a new version, archive = true drops it. On a record in force it
  * changes nothing (principle 9): a new $text is a replacement candidate the person decides on; archive is a request put in
- * the inbox, and the record keeps being fed until the person acts. $args: session_id, id, text, archive, reason, client.
- * $chat as in remember: whether the answer names the reply the person types in the chat.
+ * the inbox, and the record keeps being fed until the person acts. $args: session_id, id, text, quote, archive, reason,
+ * client. $chat as in remember: whether the answer names the reply the person types in the chat.
+ *
+ * Its own candidate is one this session proposed, or a session it continues ($earlier: the ids before it in the same
+ * conversation, as the index links them): the conversation that heard the person. Not another session's, of this
+ * project or any other, and not one the person edited (editRecord): those it cannot change or drop; it proposes a record
+ * of its own instead (remember, replaces), and the person decides between them. A new text is a new claim, and the
+ * quote of the old one does not stand under it: the person's words given for it ($quote) take its place and are checked
+ * again against the session (verifyCitations); without them the record has no quote. The old quote stays in the history.
  */
-export function reviseMemory(db, args, { newScan, chat = false, now = Date.now() } = {}) {
+export function reviseMemory(db, args, { newScan, chat = false, earlier = [], now = Date.now() } = {}) {
     const session = String(args.session_id ?? '');
-    if (!SESSION.test(session)) return { error: 'Provide the actual current session id (from the KeepPlain line at the start of this session); never guess it.' };
+    if (sessionProblem(session)) return { error: sessionProblem(session) };
     const id = Number(args.id);
     if (!Number.isInteger(id)) return { error: 'id is the number of the record to revise.' };
     const reason = String(args.reason ?? '').trim();
@@ -310,15 +334,28 @@ export function reviseMemory(db, args, { newScan, chat = false, now = Date.now()
     if (!archive && !String(args.text ?? '').trim()) return { error: 'Pass the new text, or archive = true with a reason.' };
     if (archive && !reason) return { error: 'An archive needs its reason.' };
     let newText = null;
+    let quote = null;
     if (!archive) {
         const checked = checkField('text', args.text, newScan);
         if (!checked.ok) return { error: `${checked.why} Nothing was changed.` };
         newText = checked.value;
+        if (String(args.quote ?? '').trim()) {
+            const said = checkField('quote', args.quote, newScan);
+            if (!said.ok) return { error: `${said.why} Nothing was changed.` };
+            quote = said.value;
+        }
     }
+    const mine = new Set([session, ...earlier]);
 
     return db.transaction(() => {
         const m = db.query('select * from memories where id = ?').get(id);
         if (!m || !['active', 'candidate'].includes(m.status)) return { error: `There is no record #${id} in force or waiting to revise.` };
+        if (m.status === 'candidate' && m.source === 'agent') {
+            const edited = db.query("select 1 from memory_events where memory = ? and event = 'edited' and by = 'person' limit 1").get(id);
+            if (!mine.has(m.session) || edited) {
+                return { error: `Candidate #${id} is not yours to change: ${edited ? 'the person edited its text' : 'another session proposed it'}, and it waits for the person. Nothing was changed. To say something else, propose your own record with remember (replaces: ${id} when it says the opposite); the person decides between them.` };
+            }
+        }
         const own = m.status === 'candidate' && m.source === 'agent';
         if (own) {
             if (archive) {
@@ -328,11 +365,19 @@ export function reviseMemory(db, args, { newScan, chat = false, now = Date.now()
                 return { revised: true, id, archived: true, next: `Your candidate #${id} was dropped.` };
             }
             const version = m.version + 1;
+            const before = db.query("select id, quote, quote_state from memory_evidence where memory = ? and kind = 'source' order by id limit 1").get(id);
             db.query('update memories set text = ?, text_key = ?, version = ?, updated_at = ? where id = ?').run(newText, textKey(newText), version, now, id);
             db.query('update memory_words set stems = ? where rowid = ?').run(indexText(`${newText} ${m.reason ?? ''}`), id);
-            db.query("insert into memory_events (memory, at, event, version, text, by, way, session, note, agent) values (?, ?, 'revised', ?, ?, 'agent', 'mcp', ?, ?, ?)").run(id, now, version, newText, session, reason || null, args.client ?? null);
+            // The old quote vouched for the old text, not this one: the person's words given for the new text take its
+            // place, checked again when the index next reads the session; without them the record has no quote (shown
+            // so to the person), and the old one is in the history.
+            if (quote && before) db.query("update memory_evidence set session = ?, quote = ?, quote_state = 'agent_said', turn = null, turn_indexed_at = null, at = ? where id = ?").run(session, quote, now, before.id);
+            else if (quote) db.query("insert into memory_evidence (memory, session, at, kind, quote, quote_state) values (?, ?, ?, 'source', ?, 'agent_said')").run(id, session, now, quote);
+            else if (before) db.query('delete from memory_evidence where id = ?').run(before.id);
+            const was = before?.quote ? `quote was: "${before.quote.slice(0, 300)}" (${before.quote_state})` : null;
+            db.query("insert into memory_events (memory, at, event, version, text, by, way, session, note, agent) values (?, ?, 'revised', ?, ?, 'agent', 'mcp', ?, ?, ?)").run(id, now, version, newText, session, [reason || null, was].filter(Boolean).join('; ') || null, args.client ?? null);
 
-            return { revised: true, id, version, text: newText, next: `Your candidate #${id} now reads as given; it is still a candidate until the person confirms it.` };
+            return { revised: true, id, version, text: newText, next: `Your candidate #${id} now reads as given; it is still a candidate until the person confirms it.${quote || !before?.quote ? '' : ' The words of the person that came with the old text no longer stand under it: pass quote with their words for the new one.'}` };
         }
         // In force: nothing changes. A new text is a replacement candidate; archive is a request in the inbox.
         if (archive) {
@@ -344,6 +389,7 @@ export function reviseMemory(db, args, { newScan, chat = false, now = Date.now()
             values (?, ?, ?, ?, ?, ?, 'candidate', 'agent', ?, ?, ?, ?, ?, ?) returning id`)
             .get(m.kind, m.scope, m.project, m.stack, newText, reason || m.reason, args.client ?? null, session, textKey(newText), id, now, now);
         db.query("insert into memory_evidence (memory, session, at, kind, dependent_basis) values (?, ?, ?, 'replaces', ?)").run(newId, session, now, `proposed to replace #${id}`);
+        if (quote) db.query("insert into memory_evidence (memory, session, at, kind, quote, quote_state) values (?, ?, ?, 'source', ?, 'agent_said')").run(newId, session, now, quote);
         db.query("insert into memory_events (memory, at, event, version, text, by, way, session, agent) values (?, ?, 'proposed', 1, ?, 'agent', 'mcp', ?, ?)").run(newId, now, newText, session, args.client ?? null);
         db.query("insert into memory_feeds (session, memory, version, event, at) values (?, ?, 1, 'shown', ?)").run(session, newId, now);
         db.query('insert into memory_words (rowid, stems) values (?, ?)').run(newId, indexText(`${newText} ${reason}`));
@@ -441,8 +487,10 @@ export function shown(db, id) {
     const m = db.query('select * from memories where id = ?').get(Number(id));
     if (!m) return null;
     const source = db.query("select quote, quote_state from memory_evidence where memory = ? and kind = 'source' order by id limit 1").get(m.id);
+    // When the person last rewrote the text (editRecord): from then on the text is theirs, the quote only its origin.
+    const edited = db.query("select max(at) as at from memory_events where memory = ? and event = 'edited' and by = 'person'").get(m.id).at ?? null;
 
-    return { ...m, quote: source?.quote ?? null, quote_state: source?.quote_state ?? null };
+    return { ...m, quote: source?.quote ?? null, quote_state: source?.quote_state ?? null, edited_at: edited };
 }
 
 /**
@@ -586,6 +634,66 @@ export function takeBack(db, id, { way, now = Date.now() }) {
         const restored = restoreReplaced(db, m, { way, now });
 
         return { ok: true, record: shown(db, m.id), ...(restored ? { restored } : {}) };
+    }).immediate();
+}
+
+/** The person's events on record $id after its last confirmation: what a confirmation can no longer be undone past. */
+const personSince = (db, id) => db.query(`select count(*) as n from memory_events where memory = ? and by = 'person'
+    and id > coalesce((select max(id) from memory_events where memory = ? and event = 'confirmed'), 0) and event != 'confirmed'`).get(id, id).n;
+
+/**
+ * A person undoes the confirmation they just made (the app's Undo after Accept: `memory.unaccept`, serve.mjs): the
+ * record waits for their decision again, as it was before it — a candidate at the same version and text, its source
+ * quote as it was, what the confirmation noted (the anchors' main branch) forgotten, and the record a replacement had
+ * superseded in force again ({restored}). Unlike takeBack, nothing goes to the archive. Only while the confirmation is
+ * the person's last word on the record: once they did anything else to it since (pinned, edited, archived, cleared a
+ * check), Undo is past and takeBack or archive are what is left ({why: 'not_last'}); a record never confirmed, or one
+ * the person added themself, has no confirmation to undo ({why: 'not_confirmed'}). {ok, record, restored?}.
+ */
+export function unaccept(db, id, { way, now = Date.now() }) {
+    return db.transaction(() => {
+        const m = shown(db, id);
+        if (!m) return { ok: false, why: 'missing' };
+        if (m.status !== 'active') return { ok: false, why: m.status, record: m };
+        if (!db.query("select 1 from memory_events where memory = ? and event = 'confirmed' limit 1").get(m.id)) return { ok: false, why: 'not_confirmed', record: m };
+        if (personSince(db, m.id)) return { ok: false, why: 'not_last', record: m };
+        db.query("update memories set status = 'candidate', confirmed_version = null, confirmed_by = null, confirmed_at = null, updated_at = ? where id = ? and status = 'active'").run(now, m.id);
+        db.query('update memory_anchors set in_main_branch = null where memory = ?').run(m.id);
+        db.query("insert into memory_events (memory, at, event, version, text, by, way) values (?, ?, 'unaccepted', ?, ?, 'person', ?)").run(m.id, now, m.version, m.text, way);
+        const restored = restoreReplaced(db, m, { way, now });
+
+        return { ok: true, record: shown(db, m.id), ...(restored ? { restored } : {}) };
+    }).immediate();
+}
+
+/**
+ * A person rewrites the text of record $id (the app: `memory.edit`, serve.mjs; plan, section 6: changing a record is
+ * the person's), at the $version they were shown. The text gets a new version; the history keeps who did it, when,
+ * and the text before ('edited', note "was: …"). What stays: the status (a candidate waits, a record in force stays in
+ * force, and the text it is in force with is the person's own: confirmed_version is the new one), the kind, the area,
+ * the triggers and anchors, and the source quote with its state — it says where the record came from, the person's
+ * words in a session, not who wrote the text now. That the text is the person's is the 'edited' event (edited_at);
+ * no agent may change it after that (reviseMemory). {ok, record} or {ok: false, why}: stale, unchanged, invalid with
+ * a sentence (the text's own checks, as for an agent's), or the record's status (superseded, archived).
+ */
+export function editRecord(db, id, { text, version, way, newScan, now = Date.now() }) {
+    const checked = checkField('text', text, newScan);
+    if (!checked.ok) return { ok: false, why: 'invalid', message: checked.why };
+
+    return db.transaction(() => {
+        const m = shown(db, id);
+        if (!m) return { ok: false, why: 'missing' };
+        if (!['candidate', 'active'].includes(m.status)) return { ok: false, why: m.status, record: m };
+        if (Number(version) !== m.version) return { ok: false, why: 'stale', record: m };
+        if (checked.value === m.text) return { ok: false, why: 'unchanged', record: m };
+        const next = m.version + 1;
+        const done = db.query(`update memories set text = ?, text_key = ?, version = ?, confirmed_version = case when status = 'active' then ? else confirmed_version end, updated_at = ?
+            where id = ? and version = ? and status in ('candidate', 'active')`).run(checked.value, textKey(checked.value), next, next, now, m.id, m.version);
+        if (!done.changes) return { ok: false, why: 'stale', record: shown(db, m.id) };
+        db.query('update memory_words set stems = ? where rowid = ?').run(indexText(`${checked.value} ${m.reason ?? ''}`), m.id);
+        db.query("insert into memory_events (memory, at, event, version, text, by, way, note) values (?, ?, 'edited', ?, ?, 'person', ?, ?)").run(m.id, now, next, checked.value, way, `was: ${m.text}`.slice(0, 2000));
+
+        return { ok: true, record: shown(db, m.id) };
     }).immediate();
 }
 
@@ -895,7 +1003,7 @@ const triggerPaths = (m) => { try { return JSON.parse(m.triggers)?.paths ?? []; 
 
 /** opened: the agent read a record or its source (get_memory). Keeps the record alive against forgetting (plan, 5). */
 export function noteOpened(db, id, { session = null, now = Date.now() } = {}) {
-    if (!session || !SESSION.test(session)) return;
+    if (!session || sessionProblem(session)) return;
     const m = db.query('select version from memories where id = ?').get(Number(id));
     if (m) db.query("insert into memory_feeds (session, memory, version, event, at) values (?, ?, ?, 'opened', ?)").run(session, Number(id), m.version, now);
 }

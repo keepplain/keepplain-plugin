@@ -1167,7 +1167,7 @@ test('--json: the desktop app signs in, waiting for Connect, and a failure is {"
     await cli(['logout']);
     const failed = await jsonCli(['send', id]);
     assert.equal(failed.ok, false);
-    assert.deepEqual(failed.events, [{ error: `This computer is not connected to ${env.KEEPPLAIN_URL} yet. Run keepplain login first: it signs you in through the browser.` }]);
+    assert.deepEqual(failed.events, [{ error: `This computer is not connected to ${env.KEEPPLAIN_URL} yet. Run keepplain login first: it signs you in through the browser.`, code: 'not_connected' }]);
 
     const r = await jsonCli(['login', '--client=desktop']);
     assert.equal(r.ok, true);
@@ -1179,6 +1179,33 @@ test('--json: the desktop app signs in, waiting for Connect, and a failure is {"
 
     assert.deepEqual((await jsonCli(['login'])).events, [{ event: 'connected', username: 'mara', already: true }]);
     assert.deepEqual((await jsonCli(['whoami'])).events, [{ site: env.KEEPPLAIN_URL, username: 'mara', token_name: 'laptop', teams: [{ slug: 'acme', name: 'Acme' }] }]);
+});
+
+test('--json: a failure says what it is in code, beside the sentence a person reads', async () => {
+    await cli(['logout']);
+    assert.equal((await jsonCli(['login'])).ok, true);
+    const failure = async (extra = {}) => {
+        const r = await jsonCli(['whoami'], extra);
+        assert.equal(r.ok, false, JSON.stringify(r.events));
+        assert.equal(r.events.length, 1);
+        assert.equal(typeof r.events[0].error, 'string');
+        return r.events[0];
+    };
+    // Nothing answers: no network to the site.
+    assert.equal((await failure({ HTTP_PROXY: 'http://127.0.0.1:9' })).code, 'offline');
+    // A proxy on the way refuses the site.
+    const proxy = createServer((req, res) => res.writeHead(403, { 'Content-Type': 'text/plain' }).end('host not allowed'));
+    await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+    try {
+        assert.equal((await failure({ HTTP_PROXY: `http://127.0.0.1:${proxy.address().port}` })).code, 'proxy_refused');
+    } finally {
+        proxy.close();
+    }
+    // The site answers, but not with the account: its status and its own code come too.
+    limitedOnce = { retryAfter: 5 };
+    const limited = await failure();
+    assert.deepEqual({ code: limited.code, status: limited.status, site_code: limited.site_code }, { code: 'rate_limited', status: 429, site_code: 'rate_limited' });
+    assert.match(limited.error, /Try again in 5 seconds/);
 });
 
 test('--json: preview gives what the confirmation shows, findings without values, and send says each step', async () => {

@@ -18,10 +18,9 @@
  * A newer version replaces only what this wrote (the skill's folder, the block between its markers); nothing updates
  * by itself.
  */
-import { spawnSync } from 'node:child_process';
-import { program } from './programs.mjs';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
+import { repositoryOnDisk } from './git.mjs';
 
 export const FORMATS = ['skill', 'rule', 'prompt'];
 
@@ -53,9 +52,9 @@ export function agentOf(value) {
 
 /** The repository the folder is in, or the folder itself outside one: where agents look for skills and rules. */
 export function projectRoot(cwd) {
-    const git = program('git');
-    const r = git ? spawnSync(git, ['rev-parse', '--show-toplevel'], { cwd, encoding: 'utf8', windowsHide: true }) : null;
-    const top = r?.status === 0 ? r.stdout.trim() : '';
+    // The working tree's top as the disk has it (its .git), no git started: a hook asks this at every start, and git,
+    // asked with no time limit, held one for as long as it hung (lib/git.mjs, repositoryOnDisk).
+    const top = repositoryOnDisk(cwd)?.tree ?? null;
 
     return top ? join(top) : cwd;
 }

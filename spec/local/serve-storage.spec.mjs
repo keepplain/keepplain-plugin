@@ -18,6 +18,7 @@ import { attach } from '../../scripts/local/memory.mjs';
 import { confirm, getMemory } from '../../scripts/local/memory-records.mjs';
 import { memoryPath, openMemory } from '../../scripts/local/memory-store.mjs';
 import { dbPath, openStore } from '../../scripts/local/store.mjs';
+import { PRICES } from '../../scripts/lib/prices.mjs';
 
 const KEEPPLAIN = fileURLToPath(new URL('../../scripts/keepplain.mjs', import.meta.url));
 const temp = mkdtempSync(join(tmpdir(), 'kp-serve-storage-'));
@@ -27,6 +28,8 @@ after(() => rmSync(temp, { recursive: true, force: true }));
 const APP_REMOVES = ['CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_SESSION_ID', 'CLAUDE_CODE_ENTRYPOINT', 'CODEX_THREAD_ID', 'PI_SESSION_ID', 'PI_SESSION_FILE', 'CURSOR_AGENT', 'CURSOR_TRACE_ID', 'CURSOR_TRANSCRIPT_PATH', 'ANTIGRAVITY_CONVERSATION_ID', 'ELECTRON_RUN_AS_NODE'];
 const DAY = 86_400_000;
 const NOW = Date.now();
+/** The site as the server finds it in the tests: an address nothing answers at (the server asks it for its price table). */
+const NO_SITE = 'http://127.0.0.1:9';
 
 function repository(dir, files = {}) {
     mkdirSync(dir, { recursive: true });
@@ -70,8 +73,8 @@ function claudeSession(w, id, { cwd, steps, mtime = null }) {
 }
 
 /** `keepplain serve --stdio` as the app starts it; with $agent, as an agent's shell would. */
-function start(w, { agent = null } = {}) {
-    const env = { ...process.env, KEEPPLAIN_HOME: w.home, CLAUDE_CONFIG_DIR: w.claude, CODEX_HOME: join(w.root, 'codex'), KEEPPLAIN_NO_UPDATE_CHECK: '1' };
+function start(w, { agent = null, site = NO_SITE } = {}) {
+    const env = { ...process.env, KEEPPLAIN_HOME: w.home, CLAUDE_CONFIG_DIR: w.claude, CODEX_HOME: join(w.root, 'codex'), KEEPPLAIN_NO_UPDATE_CHECK: '1', KEEPPLAIN_URL: site };
     for (const name of APP_REMOVES) delete env[name];
     Object.assign(env, agent ?? {});
     const child = spawn(process.execPath, [KEEPPLAIN, 'serve', '--stdio'], { cwd: temp, env, stdio: ['pipe', 'pipe', 'pipe'] });
@@ -201,6 +204,30 @@ test('Clear takes KeepPlain\'s copies only: never the agents\' files nor the mem
     }
 });
 
+test('the keeping time set while a run is starting is that run\'s: one storage.pruned, by_run, after it, with what it took out', { timeout: 120_000 }, async () => {
+    const w = world('keep-starting');
+    const shop = repository(join(w.root, 'shop'));
+    claudeSession(w, 'old', { cwd: shop, steps: [{ prompt: 'Rotate the keys', at: NOW - 120 * DAY }], mtime: NOW - 120 * DAY });
+    claudeSession(w, 'fresh', { cwd: shop, steps: [{ prompt: 'Add the health check', at: NOW - DAY }] });
+    const app = start(w);
+    try {
+        assert.equal((await indexRun(app)).indexed, 2);
+        const since = app.notes.length;
+        const started = await ok(app, 'index.run');
+        assert.equal(started.run.status, 'starting');
+        assert.equal((await ok(app, 'storage.keep', { days: 90 })).pruning, true);
+        const finished = await app.note('index.finished', (m) => m.params.run.pid === started.run.pid, since);
+        const pruned = await app.note('storage.pruned', () => true, since);
+        assert.deepEqual([pruned.params.by_run, pruned.params.removed, finished.params.run.removed], [true, 1, 1]);
+        assert.ok(app.notes.indexOf(pruned) > app.notes.indexOf(finished), 'after the run, not before it');
+        await new Promise((r) => setTimeout(r, 1500));
+        assert.equal(app.notes.slice(since).filter((m) => m.method === 'storage.pruned').length, 1, 'once, and no "removed 0" of a race');
+        assert.equal((await ok(app, 'index.status')).sessions, 1);
+    } finally {
+        await app.close();
+    }
+});
+
 test('the keeping time: an older session goes from the index and is not read back while it stays; the memory keeps its records and quotes', { timeout: 120_000 }, async () => {
     const w = world('keep');
     const shop = repository(join(w.root, 'shop'));
@@ -271,12 +298,17 @@ test('statistics: tokens by kind, day, model and agent as the site counts them; 
         assert.deepEqual([all.total.input, all.total.cache_write, all.total.cache_read, all.total.output], [2070, 400, 10000, 630]);
         assert.equal(all.total.tokens, 13100);
         assert.equal(all.total.unpriced, 100, 'the tokens of a model without a price');
-        // Opus 5.5 at [4, 0.2, 20] dollars a million, cache writes as input: 2 × (1200 × 4 + 5000 × 0.2 + 300 × 20) / 1e6.
-        assert.equal(all.total.usd, 0.0236);
+        // Opus 5.5 at the program's own table (input 4, cache read 0.2, output 20, five minutes of cache 5 dollars a
+        // million): a write Claude Code gave no lifetime is at five minutes, and the figure says so.
+        // 2 × (1000 × 4 + 200 × 5 + 5000 × 0.2 + 300 × 20) / 1e6.
+        assert.equal(all.total.usd, 0.024);
+        assert.deepEqual(all.total.notes, ['cache_ttl_unknown']);
+        assert.deepEqual([all.prices.from, all.prices.version], ['built_in', PRICES.version], 'which table, told');
         assert.deepEqual(all.days.map((d) => [d.date, d.tokens]), [['2026-11-20', 6500], ['2026-11-21', 6600]]);
         const mystery = all.models.find((m) => m.model === 'mystery-model-1');
         assert.deepEqual([mystery.usd, mystery.price, mystery.tokens], [null, null, 100], 'unknown, not guessed');
-        assert.deepEqual(all.models.find((m) => m.model === 'claude-opus-5-5').name, 'Opus 5.5');
+        const opus = all.models.find((m) => m.model === 'claude-opus-5-5');
+        assert.deepEqual([opus.name, opus.price], ['Opus 5.5', PRICES.models['claude-opus-5-5']], 'its prices whole');
         assert.deepEqual(all.agents.map((a) => [a.agent, a.tokens]), [['claude-code', 13100]]);
         assert.equal(all.projects[0].project.name, 'shop');
         // The period and its days in the person's time zone.
@@ -347,7 +379,7 @@ test('the hello names every method of the storage and statistics', { timeout: 30
     const app = start(w);
     try {
         const hello = await ok(app, 'serve.hello');
-        for (const m of ['storage.usage', 'storage.clear', 'storage.keep', 'stats.usage', 'memory.restore']) assert.ok(hello.methods.includes(m), m);
+        for (const m of ['storage.usage', 'storage.clear', 'storage.keep', 'stats.usage', 'stats.prices', 'memory.restore']) assert.ok(hello.methods.includes(m), m);
         assert.equal((await app.send('stats.usage')).error.code, -32005, 'no index yet');
         assert.equal((await ok(app, 'storage.usage')).parts.index.sessions, 0);
         assert.ok(!existsSync(dbPath(w.home)), 'reading the storage makes no index');

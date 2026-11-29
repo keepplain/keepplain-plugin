@@ -364,11 +364,12 @@ const RECORDS = [
     },
     {
         name: 'revise_memory', label: 'KeepPlain: revise a record',
-        description: 'Propose to replace or retire a record. Pass the record number and either a new text (a replacement) or archive: true, with a reason. On your own candidate still waiting for the person, this acts at once. On a record the person confirmed it changes nothing: a new text becomes a replacement candidate the person decides on, and archive: true is a request in their inbox; the record keeps being given to sessions until they act. Use it when the person contradicts a confirmed record.',
+        description: 'Propose to replace or retire a record. Pass the record number and either a new text with quote (the words of the person it comes from, verbatim) or archive: true, with a reason. On your own candidate still waiting for the person (one this session proposed, or the session it continues) this acts at once: the new text and quote replace the old ones. A candidate of another session, or one the person edited, is not yours to change: propose your own record with remember instead. On a record the person confirmed it changes nothing: a new text becomes a replacement candidate the person decides on, and archive: true is a request in their inbox; the record keeps being given to sessions until they act. Use it when the person contradicts a confirmed record.',
         snippet: 'revise_memory: propose to replace or retire a record of the memory', guidelines: [],
         parameters: () => ({
             id: Type.Integer({ minimum: 1, description: 'The record to revise.' }),
             text: Type.Optional(Type.String({ description: 'The new text (a replacement), in English.' })),
+            quote: Type.Optional(Type.String({ description: "With a new text: the person's words it comes from, verbatim." })),
             archive: Type.Optional(Type.Boolean({ description: 'Retire the record instead of replacing it.' })),
             reason: Type.Optional(Type.String({ description: 'Why.' })),
         }),

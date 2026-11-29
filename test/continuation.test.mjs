@@ -57,6 +57,26 @@ test('a continuation is found by the uuids it copied, with the new session ids, 
     }
 });
 
+test('a session that went on after it was forked does not continue its fork: the fork copied its lines with its id', async () => {
+    const { cwd, put, env } = setup();
+    // P: 1..10, forked into X at minute 10 (X keeps P's id on the lines it copied, then 30..35 of its own), and P went
+    // on later, 60..70: its own lines after the copy are later than X's, as a continuation's would be.
+    const p = put(P, [...lines(P, 1, 10, cwd), ...lines(P, 60, 70, cwd)]);
+    put(X, [...lines(P, 1, 10, cwd), ...lines(X, 30, 35, cwd)]);
+    const previous = process.env.KEEPPLAIN_HOME;
+    process.env.KEEPPLAIN_HOME = env.KEEPPLAIN_HOME;
+    try {
+        assert.equal(await findContinuation(P, p, cwd, { env }), null);
+        // What a send of P before this lookup remembered (v1) is looked up again.
+        const { writeFileSync: write, mkdirSync: mk } = await import('node:fs');
+        mk(join(env.KEEPPLAIN_HOME, 'uuids'), { recursive: true });
+        write(join(env.KEEPPLAIN_HOME, 'uuids', `${P}.continues.json`), JSON.stringify({ v: 1, session_id: X, at: at(10), inherited: [] }));
+        assert.equal(await continuationOf(P, p, cwd, { env }), null);
+    } finally {
+        process.env.KEEPPLAIN_HOME = previous;
+    }
+});
+
 test('of a chain of continuations sharing a start, the latest before it is the one continued', () => {
     // P → Y (copied 1..10, then its own 50..55) → X (copied Y whole, then its own 100..).
     const p = { list: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map(uuid), times: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map(at) };

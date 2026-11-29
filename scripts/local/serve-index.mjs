@@ -16,12 +16,15 @@ import { existsSync, statSync } from 'node:fs';
 import { basename } from 'node:path';
 import { AGENTS } from '../lib/agent.mjs';
 import { selfCommand } from '../lib/runtime.mjs';
-import { localOn, setLocal } from './cli.mjs';
+import { keepDays, localOn, setLocal } from './cli.mjs';
 import { RpcError, WAY } from './rpc.mjs';
 import { visible } from './safety.mjs';
-import { dbPath, openStore } from './store.mjs';
+import { dbPath, openStore, upgradeOf } from './store.mjs';
 import { chooseTask, groupTasks, taskChoices, withdrawChoice } from './tasks.mjs';
 import { isMessage, isPrompt, sameBlock, transcriptStats } from './viewer.mjs';
+import { priceTable, usageCost } from './pricing.mjs';
+import { sentSession } from '../lib/build-state.mjs';
+import { sentStateOf } from './serve-builds.mjs';
 
 /**
  * The engine, loaded on the first call: the indexer and the search need Bun (its zstd), and serve.mjs is loaded under Node
@@ -30,8 +33,8 @@ import { isMessage, isPrompt, sameBlock, transcriptStats } from './viewer.mjs';
 let engine = null;
 async function load() {
     if (!engine) {
-        const [{ alive, indexState }, { search, turnsOf }, { commitFacts }] = await Promise.all([import('./index.mjs'), import('./memory.mjs'), import('./mcp.mjs')]);
-        engine = { alive, indexState, search, turnsOf, commitFacts };
+        const [{ alive, indexState, upgradeGoing, upgradeStarted }, { search, subagentOf, turnsOf }, { commitFacts }] = await Promise.all([import('./index.mjs'), import('./memory.mjs'), import('./mcp.mjs')]);
+        engine = { alive, indexState, upgradeGoing, upgradeStarted, search, subagentOf, turnsOf, commitFacts };
     }
 
     return engine;
@@ -94,8 +97,39 @@ export async function heldIndex(s) {
     closeIndex(s);
     const { db } = await openStore(file);
     s.index = { db, ino: stat.ino, catalog: null };
+    // An index an update of the program emptied (this opening, or another process's): read again at once, in a run of
+    // its own (Run.upgrade), whatever the app asked.
+    await readAgainAfterUpdate(s, db);
 
     return db;
+}
+
+/**
+ * Starts the run that reads the index again after an update (store.mjs, upgradeOf), as index.run starts one, unless a
+ * run of everything goes or was started for it a moment ago (by an agent's hook: index.mjs, startUpgrade). Whether a
+ * note of the update is there.
+ */
+async function readAgainAfterUpdate(s, db) {
+    const note = await upgradeOf(db);
+    if (!note) return null;
+    const now = starting(s) ?? runView(s.home);
+    if (going(now) || now?.status === 'starting') watchRuns(s);
+    else if (engine.upgradeGoing(s.home)) watchRuns(s);
+    else engine.upgradeStarted(s.home, startRun(s, { upgrade: note }).pid);
+
+    return note;
+}
+
+/** An index run in a process of its own (index.run), watched: its child process. */
+function startRun(s, { rebuild = false, upgrade = null } = {}) {
+    // It waits a minute for a hook's run of one session to end, rather than give up on the person's run.
+    const child = program(s, ['index', '--json', '--wait=60', ...(rebuild ? ['--rebuild'] : [])], { detached: true });
+    child.startedAt = Date.now();
+    child.rebuild = rebuild;
+    child.upgrade = upgrade ? { from: upgrade.from, to: upgrade.to } : null;
+    watchRuns(s, child);
+
+    return child;
 }
 
 export function closeIndex(s) {
@@ -118,7 +152,11 @@ export async function index(s) {
  */
 export async function catalog(s, db) {
     const version = db.query('pragma data_version').get().data_version;
-    if (s.index.catalog?.version === version) return s.index.catalog;
+    if (s.index.catalog?.version === version) {
+        // What became of the sessions sent changes apart from the index: read again (when its files changed) each time.
+        s.index.catalog.sent = sentStateOf(s);
+        return s.index.catalog;
+    }
     const memory = await s.memory();
     const named = new Map();
     try {
@@ -133,12 +171,16 @@ export async function catalog(s, db) {
     }
     for (const p of projects.values()) p.here = Boolean(p.root && existsSync(p.root));
     const tasks = new Map(db.query('select id, title from tasks').all().map((t) => [t.id, t.title]));
-    s.index.catalog = { version, projects, tasks };
+    s.index.catalog = { version, projects, tasks, sent: sentStateOf(s) };
 
     return s.index.catalog;
 }
 
-const SESSION = 'id, agent, cwd, project, title, first_prompt, first_from, started_at, ended_at, source_mtime, turns, prompts, messages, task, task_link, maybe_task, task_score';
+// Who started a session and how many it started (children.mjs): read with every session a list gives, from "sessions"
+// itself (never aliased where SESSION is selected).
+const SESSION = `id, agent, cwd, project, title, first_prompt, first_from, started_at, ended_at, source_mtime, turns, prompts, messages, task, task_link, maybe_task, task_score,
+    parent, parent_kind, parent_cursor, subagents, (select count(*) from sessions c where c.parent = sessions.id) as children,
+    (select coalesce(p.title, '') || char(10) || coalesce(p.first_prompt, '') from sessions p where p.id = sessions.parent) as parent_named`;
 const AT = 'coalesce(ended_at, started_at, source_mtime)';
 
 /** A session as the lists give it (SessionItem in serve.mjs). */
@@ -151,7 +193,22 @@ function sessionItem(row, cat) {
         prompts: row.prompts ?? 0, messages: row.messages ?? 0,
         task: row.task ? { id: row.task, title: visible(cat.tasks.get(row.task) ?? null) } : null, task_link: row.task_link ?? null,
         doubt: row.maybe_task ? { task: row.maybe_task, title: visible(cat.tasks.get(row.maybe_task) ?? null), score: row.task_score } : null,
+        started_by: startedBy(row), children: row.children ?? 0, subagents: row.subagents ?? 0,
+        // Sent to the site from this computer: when, the draft's link, and its Build as the site last said (serve-builds.mjs).
+        sent: cat.sent ? sentSession(cat.sent, row.id) : null,
     };
+}
+
+/** StartedBy in serve.mjs: who started the session, from a row with parent, parent_kind, parent_cursor, parent_named. */
+function startedBy(row) {
+    if (!row.parent_kind) return null;
+    // The parent's title, a line break, its first prompt (the same title its own SessionItem has).
+    const named = String(row.parent_named ?? '');
+    const cut = named.indexOf('\n');
+    const title = cut < 0 ? named : named.slice(0, cut);
+    const prompt = cut < 0 ? '' : named.slice(cut + 1);
+
+    return { kind: row.parent_kind, id: row.parent ?? null, title: row.parent ? visible(title || firstLine(prompt)) || null : null, cursor: row.parent ? row.parent_cursor ?? null : null };
 }
 
 const TASK = `select t.id, t.project, t.title, t.created_at, t.updated_at, count(s.id) as sessions, group_concat(distinct s.agent) as agents,
@@ -220,17 +277,29 @@ export function runView(home) {
     return {
         status: going && !(st.pid && engine.alive(st.pid)) ? 'stopped' : st.status, pid: st.pid ?? null, scope: st.scope ?? (st.total === 1 ? 'sessions' : 'all'), rebuild: Boolean(st.rebuild),
         started_at: iso(st.started_at), finished_at: iso(st.finished_at), total: st.total ?? 0, done: st.done ?? 0, indexed: st.indexed ?? 0, failed: st.failed ?? 0,
-        error: st.error ?? st.last_error ?? null,
+        recounted: st.recounted ?? 0, removed: st.removed ?? 0, error: st.error ?? st.last_error ?? null, upgrade: st.upgrade ?? null,
     };
 }
 const going = (run) => run && (run.status === 'running' || run.status === 'listing');
+
+/**
+ * Whether a run of this server's is on its way: started and not yet writing its state (starting), or reading. Such a run
+ * applies a keeping time set meanwhile itself (index.mjs, indexAll: at its start when it reads the setting after it was
+ * set, else at its end), so storage.keep leaves it to it rather than race it for the index.
+ */
+export function runUnderway(s) {
+    const child = s.watch?.child;
+    if (!child || child.exitCode !== null || child.signalCode !== null) return false;
+
+    return Boolean(starting(s)) || going(runView(s.home));
+}
 
 /** The run this server started, while its process has not written its state yet (it waits for the lock, or loads). */
 function starting(s) {
     const child = s.watch?.child;
     if (!child || s.watch.own || child.exitCode !== null || child.signalCode !== null || engine.indexState(s.home)?.pid === child.pid) return null;
 
-    return { status: 'starting', pid: child.pid ?? null, scope: 'all', rebuild: child.rebuild, started_at: iso(child.startedAt), finished_at: null, total: 0, done: 0, indexed: 0, failed: 0, error: null };
+    return { status: 'starting', pid: child.pid ?? null, scope: 'all', rebuild: child.rebuild, started_at: iso(child.startedAt), finished_at: null, total: 0, done: 0, indexed: 0, failed: 0, recounted: 0, error: null, upgrade: child.upgrade ?? null };
 }
 
 /** `keepplain <args>` as a process of its own, as the agents' hooks start one: it outlives this server ($detached). */
@@ -247,7 +316,7 @@ export function program(s, args, { detached }) {
  * most every WATCH_MS), index.finished once it ended. $started: the process this server started, whose end is also
  * noticed when it never got to write the state (another run held the index for longer than it waited).
  */
-function watchRuns(s, started = null) {
+export function watchRuns(s, started = null) {
     const w = (s.watch ??= { timer: null, last: null, child: null, own: null });
     if (started) Object.assign(w, { child: started, own: null });
     if (w.timer) return;
@@ -263,6 +332,13 @@ function watchRuns(s, started = null) {
         s.notify('index.finished', { run });
         clearInterval(w.timer);
         s.watch = null;
+        // A keeping time set while it went (storage.keep left it to the run, or answered busy): a run that got to its end
+        // applied it there. One that did not (it waited in vain, or failed) did not: the time is applied now, on its own.
+        if (s.prunedLater) {
+            s.prunedLater = false;
+            if (run?.status === 'done') s.notify('storage.pruned', { removed: run?.removed ?? 0, keep_days: keepDays(s.home), by_run: true });
+            else s.pruneNow?.();
+        }
     };
     const tick = () => {
         const run = runView(s.home);
@@ -357,7 +433,7 @@ export const INDEX_METHODS = {
             if (!['project', 'all'].includes(scope)) throw new RpcError(-32602, 'scope is "project" (the project given) or "all".');
             if (scope === 'project' && !project) throw new RpcError(-32602, 'scope "project" needs project: the key of one of sessions.projects.');
             const paths = p.paths === undefined || p.paths === null ? [] : p.paths;
-            if (!Array.isArray(paths) || paths.length > 20 || paths.some((x) => typeof x !== 'string' || !x || x.length > 500)) throw new RpcError(-32602, 'paths is a list of up to 20 file paths, relative to the repository.');
+            if (!Array.isArray(paths) || paths.length > 20 || paths.some((x) => typeof x !== 'string' || !x || x.length > 500)) throw new RpcError(-32602, 'paths is a list of up to 20 file paths: from the repository, its last parts or a file name.');
             const commit = string(p, 'commit', { max: 40 });
             if (commit !== null && !/^[0-9a-f]{7,40}$/i.test(commit)) throw new RpcError(-32602, 'commit is a commit sha: 7 to 40 hex characters.');
             const task = string(p, 'task', { max: 200 });
@@ -375,20 +451,20 @@ export const INDEX_METHODS = {
                 ...(facts.agent_sessions?.length ? { agent_sessions: facts.agent_sessions } : {}), ...(facts.subject ? { subject: facts.subject } : {}),
             };
             const found = engine.search(db, args, { memory: await s.memory(), cwd: null, show: visible });
-            const at = db.query(`select agent, ${AT} as at from sessions where id = ?`);
+            const at = db.query(`select agent, ${AT} as at, parent, parent_kind, parent_cursor, (select coalesce(p.title, '') || char(10) || coalesce(p.first_prompt, '') from sessions p where p.id = sessions.parent) as parent_named from sessions where id = ?`);
             const tasks = found.tasks.map((t) => ({
                 id: t.id, title: t.title, project: t.project_id ? cat.projects.get(t.project_id) ?? null : null, updated_at: t.updated_at, agent: t.agent, agent_name: t.agent ? agentName(t.agent) : null,
                 matched_sessions: (t.matched_sessions ?? []).map(({ session_id: id, title, in: where, excerpt, change, rejected, superseded, note }) => {
                     const row = at.get(id);
                     return {
-                        session_id: id, title, agent: row?.agent ?? null, agent_name: row ? agentName(row.agent) : null, at: iso(row?.at), in: where,
+                        session_id: id, title, agent: row?.agent ?? null, agent_name: row ? agentName(row.agent) : null, at: iso(row?.at), in: where, started_by: row ? startedBy(row) : null,
                         ...(excerpt ? { excerpt } : {}), ...(change ? { change } : {}), ...(rejected ? { rejected } : {}), ...(superseded ? { superseded } : {}), ...(note ? { note } : {}),
                     };
                 }),
             }));
 
             return {
-                status: found.status, tasks, ...(found.words_matched ? { words_matched: found.words_matched } : {}),
+                status: found.status, tasks, ...(found.words_matched ? { words_matched: found.words_matched } : {}), ...(found.paths ? { paths: found.paths } : {}),
                 next_cursor: found.next_cursor === null ? null : Number(found.next_cursor), scope: found.scope, ms: Math.round(performance.now() - t0),
             };
         },
@@ -437,7 +513,9 @@ export const INDEX_METHODS = {
                 binds.push(task);
             }
             const { limit, offset } = page(p);
+            if (p.tree !== undefined && typeof p.tree !== 'boolean') throw new RpcError(-32602, 'tree is true (each session under the one that started it) or false.');
             const sql = where.length ? `where ${where.join(' and ')}` : '';
+            if (p.tree) return sessionTrees(db, cat, sql, binds, { limit, offset });
             const total = db.query(`select count(*) as n from sessions ${sql}`).get(...binds).n;
             const rows = db.query(`select ${SESSION} from sessions ${sql} order by ${AT} desc, id limit ? offset ?`).all(...binds, limit, offset);
 
@@ -450,12 +528,13 @@ export const INDEX_METHODS = {
             const id = string(p, 'id', { required: true });
             const db = await index(s);
             const cat = await catalog(s, db);
-            const row = db.query(`select ${SESSION}, continues, fork_of, redacted, home_paths from sessions where id = ?`).get(id);
+            const row = db.query(`select ${SESSION}, continues, fork_of, redacted, home_paths, sub_stats from sessions where id = ?`).get(id);
             if (!row) throw new RpcError(-32002, `There is no session ${id} in the index.`, { id });
             const turns = engine.turnsOf(db, id);
             // The viewer's head and list of prompts, over the whole session (viewer.mjs: the site's transcriptHtml.ts): the
             // person's prompts numbered, and where they came the messages other sessions sent, numbered apart, by whose.
-            const counted = transcriptStats(turns);
+            // With subagents, its calls and files are the whole session's (sub_stats, counted when it was read).
+            const counted = { ...transcriptStats(turns), ...(row.sub_stats ? JSON.parse(row.sub_stats) : {}) };
             const stats = { ...counted, started_at: iso(counted.started_at), ended_at: iso(counted.ended_at) };
             const prompts = [];
             let [n, m] = [0, 0];
@@ -464,49 +543,49 @@ export const INDEX_METHODS = {
                 else if (isMessage(t)) prompts.push({ kind: 'message', cursor, m: ++m, from: visible(t.origin.name ?? '') || null, text: gist(t.text, 90) });
             });
 
+            // Who started it and whom it started (children.mjs): the parent as the lists give it, the children in the order
+            // they were started, each with its turn here that did (cursor, null when no turn says).
+            const parent = row.parent ? db.query(`select ${SESSION} from sessions where id = ?`).get(row.parent) : null;
+            const children = db.query(`select ${SESSION} from sessions where parent = ? order by coalesce(started_at, source_mtime), id`).all(id)
+                .map((r) => ({ ...sessionItem(r, cat), cursor: r.parent_cursor ?? null }));
+            // The sessions that go on from this one: those that continue it (resume) and those forked from it.
+            const continuedBy = db.query(`select ${SESSION}, continues, fork_of from sessions where continues = ? or fork_of = ? order by coalesce(started_at, source_mtime), id`).all(id, id)
+                .map((r) => ({ ...sessionItem(r, cat), how: r.continues === id ? 'continues' : 'fork' }));
+
             return {
                 session: { ...sessionItem(row, cat), continues: row.continues ?? null, fork_of: row.fork_of ?? null },
                 stats, redacted: { values: row.redacted ?? 0, home_paths: row.home_paths ?? 0 }, prompts, total: turns.length,
+                parent: parent ? sessionItem(parent, cat) : null, children, continued_by: continuedBy,
+                // Its tokens as stats.usage counts them, and the part its subagents spent (no price: stats.usage has it).
+                tokens: db.query('select coalesce(sum(input + output + cache_read + cache_write), 0) as t, coalesce(sum(case when subagent = 1 then input + output + cache_read + cache_write else 0 end), 0) as sub from usage where session = ?').all(id).map((r) => ({ total: r.t, subagents: r.sub }))[0],
+                // Its subagents and workflow runs, heads only (their turns: sessions.subagent), for the viewer's Subagents.
+                ...subagentHeads(s, db, id),
             };
+        },
+    },
+
+    'sessions.subagent': {
+        run: async (s, p) => {
+            const id = string(p, 'id', { required: true });
+            const agent = string(p, 'agent', { required: true, max: 64 });
+            const db = await index(s);
+            if (!db.query('select 1 from sessions where id = ?').get(id)) throw new RpcError(-32002, `There is no session ${id} in the index.`, { id });
+            const sub = engine.subagentOf(db, id, agent);
+            if (!sub || sub.kind !== 'subagent') throw new RpcError(-32002, `Session ${id} has no subagent ${agent} in the index.`, { id, agent });
+            const part = pageTurns(sub.turns, p, { numbered: false });
+
+            // Its whole task and report: the head in sessions.get has their first lines only (subagentHeads).
+            return { session_id: id, agent, cursor: sub.cursor, task: sub.head.task ?? null, report: sub.head.report ?? null, ...part };
         },
     },
 
     'sessions.turns': {
         run: async (s, p) => {
             const id = string(p, 'id', { required: true });
-            const limit = integer(p, 'limit', { min: 1, max: TURNS_MAX, fallback: TURNS_LIMIT });
             const db = await index(s);
             if (!db.query('select 1 from sessions where id = ?').get(id)) throw new RpcError(-32002, `There is no session ${id} in the index.`, { id });
-            const turns = engine.turnsOf(db, id);
-            const total = turns.length;
-            if (p.cursor !== undefined && p.before !== undefined) throw new RpcError(-32602, 'Give cursor (turns from it on) or before (turns before it), not both.');
-            // A run of tool turns is drawn as one block (calls with their results; transcriptBlocks): an answer never
-            // starts inside one.
-            const joined = (i) => sameBlock(turns[i - 1], turns[i]);
-            const back = (i) => {
-                let at = i;
-                for (let n = 0; at > 0 && joined(at) && n < TOOL_RUN_EXTRA; n++) at--;
-                return at;
-            };
-            let start;
-            if (p.before !== undefined) {
-                const end = Math.min(integer(p, 'before', { fallback: total }), total);
-                start = back(Math.max(0, end - limit));
-                return answerTurns(id, turns, start, end, total);
-            }
-            start = back(Math.min(integer(p, 'cursor', { fallback: 0 }), total));
-            let end = start;
-            let chars = 0;
-            while (end < total) {
-                const boundary = end === start || !joined(end);
-                if (boundary && end - start >= limit) break;
-                if (end - start >= limit + TOOL_RUN_EXTRA) break;
-                if (chars >= TURNS_CHARS) break;
-                chars += String(turns[end].text ?? '').length;
-                end++;
-            }
 
-            return answerTurns(id, turns, start, end, total);
+            return { session_id: id, ...pageTurns(engine.turnsOf(db, id), p, { numbered: true }) };
         },
     },
 
@@ -604,10 +683,13 @@ export const INDEX_METHODS = {
                 : { sessions: 0, tasks: 0, doubts: 0 };
             const agents = db ? db.query('select agent, count(*) as n from sessions group by agent order by n desc').all().map((r) => ({ agent: r.agent, agent_name: agentName(r.agent), sessions: r.n })) : [];
             const bytes = ['', '-wal', '-shm'].reduce((n, suffix) => n + (statSync(`${file}${suffix}`, { throwIfNoEntry: false })?.size ?? 0), 0);
+            // After an update emptied the index: the run that reads it again, started now if none goes (a run stopped half
+            // way is started again: it goes on where it stopped).
+            const upgrade = db ? await readAgainAfterUpdate(s, db) : null;
             const run = starting(s) ?? runView(s.home);
             if (going(run)) watchRuns(s);
 
-            return { enabled: localOn(s.home), built: Boolean(db), ...counts, agents, bytes, run, waiting: s.lastCount ?? null, counting: Boolean(s.counting) };
+            return { enabled: localOn(s.home), built: Boolean(db), ...counts, agents, bytes, run, waiting: s.lastCount ?? null, counting: Boolean(s.counting), upgrade };
         },
     },
 
@@ -632,11 +714,7 @@ export const INDEX_METHODS = {
                 watchRuns(s);
                 return { started: false, run: now };
             }
-            // It waits a minute for a hook's run of one session to end, rather than give up on the person's run.
-            const child = program(s, ['index', '--json', '--wait=60', ...(p.rebuild ? ['--rebuild'] : [])], { detached: true });
-            child.startedAt = Date.now();
-            child.rebuild = Boolean(p.rebuild);
-            watchRuns(s, child);
+            startRun(s, { rebuild: Boolean(p.rebuild) });
 
             return { started: true, run: starting(s) };
         },
@@ -648,18 +726,135 @@ export const INDEX_METHODS = {
 };
 
 /**
+ * sessions.list {tree: true}: the sessions the filters take ($sql, $binds), each under the one that started it (Tree in
+ * serve.mjs). A page is of trees, never cutting one: those the filters take in a tree come with it, and the sessions
+ * above them up to its top (matched false), whatever the filters say of those. The trees by their latest session the
+ * filters take, newest first; within a tree, the children in the order they were started.
+ */
+function sessionTrees(db, cat, sql, binds, { limit, offset }) {
+    const trees = new Map();
+    for (const m of db.query(`select id, coalesce(root, id) as root, ${AT} as at from sessions ${sql}`).all(...binds)) {
+        const t = trees.get(m.root) ?? { root: m.root, at: -Infinity, ids: new Set() };
+        t.at = Math.max(t.at, m.at ?? 0);
+        t.ids.add(m.id);
+        trees.set(m.root, t);
+    }
+    const order = [...trees.values()].sort((a, b) => b.at - a.at || (a.root < b.root ? -1 : 1));
+    const part = order.slice(offset, offset + limit);
+    const found = [...trees.values()].reduce((n, t) => n + t.ids.size, 0);
+    if (!part.length) return { sessions: [], total: order.length, found };
+    const roots = part.map((t) => t.root);
+    const marks = roots.map(() => '?').join(',');
+    const rows = db.query(`select ${SESSION} from sessions where root in (${marks}) or (root is null and id in (${marks})) order by coalesce(started_at, source_mtime), id`).all(...roots, ...roots);
+    const byId = new Map(rows.map((r) => [r.id, r]));
+    const shown = new Map();
+    for (const t of part) {
+        for (const id of t.ids) {
+            for (let at = id, n = 0; at && byId.has(at) && !shown.has(at) && n < 1000; at = byId.get(at).parent, n++) shown.set(at, t);
+        }
+    }
+    const items = new Map();
+    for (const r of rows) if (shown.has(r.id)) items.set(r.id, { ...sessionItem(r, cat), matched: shown.get(r.id).ids.has(r.id), nested: [] });
+    const tops = new Map();
+    for (const r of rows) {
+        const item = items.get(r.id);
+        if (!item) continue;
+        const above = r.parent && shown.get(r.parent) === shown.get(r.id) ? items.get(r.parent) : null;
+        if (above) above.nested.push(item);
+        else tops.set(shown.get(r.id).root, item);
+    }
+
+    return { sessions: part.map((t) => tops.get(t.root)).filter(Boolean), total: order.length, found };
+}
+
+/**
  * A part of a session's turns: each as the index keeps it (TranscriptTurn, origin and pasted with it), with its place,
  * its prompt's number and its number among the messages other sessions sent.
  */
-function answerTurns(id, turns, start, end, total) {
+function answerTurns(turns, start, end, total, numbered) {
     let [n, m] = [0, 0];
-    for (let i = 0; i < start; i++) {
+    for (let i = 0; numbered && i < start; i++) {
         if (isPrompt(turns[i])) n++;
         else if (isMessage(turns[i])) m++;
     }
-    const part = turns.slice(start, end).map((t, k) => ({ cursor: start + k, ...t, ...(isPrompt(t) ? { prompt: ++n } : isMessage(t) ? { message: ++m } : {}) }));
+    const part = turns.slice(start, end).map((t, k) => ({ cursor: start + k, ...t, ...(!numbered ? {} : isPrompt(t) ? { prompt: ++n } : isMessage(t) ? { message: ++m } : {}) }));
 
-    return { session_id: id, from: start, to: end, total, turns: part, next_cursor: end < total ? end : null, before: start > 0 ? start : null };
+    return { from: start, to: end, total, turns: part, next_cursor: end < total ? end : null, before: start > 0 ? start : null };
+}
+
+/**
+ * A part of $turns as sessions.turns gives it ($p: cursor, before, limit): about limit turns, a run of tool turns never
+ * cut (an answer never starts inside one), at most TURNS_CHARS of text. $numbered: the session's own, its prompts and
+ * messages numbered; a subagent's turns are not (its task and its lead's messages are no prompts of the person's), and
+ * they are cut at the limit inside a run too (but never between a call and its result): a subagent's conversation is
+ * mostly one run of calls, and the app draws it whole from all its parts put together.
+ */
+function pageTurns(turns, p, { numbered }) {
+    const limit = integer(p, 'limit', { min: 1, max: TURNS_MAX, fallback: TURNS_LIMIT });
+    const total = turns.length;
+    if (p.cursor !== undefined && p.before !== undefined) throw new RpcError(-32602, 'Give cursor (turns from it on) or before (turns before it), not both.');
+    // The session's parts never cut a run of tool turns (the viewer draws it as one block); a subagent's, drawn whole from
+    // all its parts put together, are cut at the limit, but never between a call and its result.
+    const joined = numbered ? (i) => sameBlock(turns[i - 1], turns[i]) : (i) => turns[i]?.reply === true && turns[i - 1]?.role === 'tool';
+    const back = (i) => {
+        let at = i;
+        for (let n = 0; at > 0 && joined(at) && n < TOOL_RUN_EXTRA; n++) at--;
+        return at;
+    };
+    if (p.before !== undefined) {
+        const end = Math.min(integer(p, 'before', { fallback: total }), total);
+        return answerTurns(turns, back(Math.max(0, end - limit)), end, total, numbered);
+    }
+    const start = back(Math.min(integer(p, 'cursor', { fallback: 0 }), total));
+    let end = start;
+    let chars = 0;
+    while (end < total) {
+        const boundary = end === start || !joined(end);
+        if (boundary && end - start >= limit) break;
+        if (end - start >= limit + TOOL_RUN_EXTRA) break;
+        if (chars >= TURNS_CHARS) break;
+        chars += String(turns[end].text ?? '').length;
+        end++;
+    }
+
+    return answerTurns(turns, start, end, total, numbered);
+}
+
+/**
+ * A session's subagents and workflow runs as sessions.get gives them ({subagents, workflows}, empty without): the
+ * heads sessionSubagents reads (lib/turns.mjs, SubagentView without its turns, WorkflowView), each with cursor (the
+ * session's turn that started it: store.mjs, subagents), turns (how many: sessions.subagent gives them) and usd (its
+ * tokens priced by the table stats.usage prices with; null: a model it has no price for).
+ */
+/**
+ * What a folded subagent block shows of its task and report (transcriptHtml.ts: gist, the first line that is not
+ * empty, cut at 220): that line, up to 300 characters; null for none.
+ */
+function headLine(value) {
+    if (typeof value !== 'string') return null;
+    const line = value.split('\n').map((l) => l.trim()).find(Boolean) ?? null;
+
+    return line === null ? null : line.slice(0, 300);
+}
+
+function subagentHeads(s, db, id) {
+    const rows = db.query('select id, kind, cursor, head, turns from subagents where session = ? order by position').all(id);
+    if (!rows.length) return { subagents: { subagents: [], workflows: [] } };
+    const table = priceTable(s.home, { site: s.site }).models;
+    const price = (usage) => {
+        if (!usage) return null;
+        const cost = usageCost(usage, table);
+        return cost.unpriced.length ? null : cost.usd ?? 0;
+    };
+    const subagents = [];
+    const workflows = [];
+    for (const r of rows) {
+        const head = JSON.parse(r.head);
+        if (r.kind === 'workflow') workflows.push({ ...head, cursor: r.cursor });
+        else subagents.push({ ...head, task: headLine(head.task), report: headLine(head.report), cut: { task: headLine(head.task) !== (head.task ?? null), report: headLine(head.report) !== (head.report ?? null) }, cursor: r.cursor, turns: r.turns, usd: price(head.usage) });
+    }
+
+    return { subagents: { subagents, workflows } };
 }
 
 /** A prompt's first line, as the viewer's list of prompts has it (transcriptHtml.ts, gist). */

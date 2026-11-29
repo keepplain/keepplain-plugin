@@ -36,6 +36,8 @@
  *                                                 that have no MCP of their own (Pi's extension registers the tools and runs this)
  *   keepplain serve --stdio                   the one process the KeepPlain app reads its data through: JSON-RPC on stdin
  *                                                 and stdout, the methods in local/serve.mjs (the installed program only)
+ *   keepplain usage on|off|show|forget|send   the daily usage report, only with the person's consent (local/usage-cli.mjs;
+ *                                                 on asks at the keyboard; send is what hooks start in the background)
  *   node keepplain.mjs mcp-headers            what Claude Code runs for the plugin's MCP server (.mcp.json, headersHelper; a fixed https://keepplain.com/mcp):
  *                                                 prints {"Authorization": "Bearer …"} for the saved sign-in, or {}
  *   node keepplain.mjs nudge [on|off]         the Stop hook's suggestion to share a session that used the library
@@ -91,7 +93,9 @@
  *   --agent=codex                               a Codex session: the id defaults to CODEX_THREAD_ID
  *
  * Two steps to send on purpose: the person sees the summary and says yes before anything leaves the machine,
- * and what is sent is exactly what they saw, going where they saw. The secrets the check recognises are redacted here,
+ * and what is sent is exactly what they saw, going where they saw. A Claude Code session goes with its subagents'
+ * conversations (lib/slim.mjs, SUBAGENTS; lib/subagents.mjs): the preview says how many, and how many the 20 MB limit
+ * left out ("subagents" {count, workflows, calls, running, left_out} with --json, and in send's last event). The secrets the check recognises are redacted here,
  * before anything is sent (lib/privacy.mjs, the rules the site uses): those values never reach the site, not even for a
  * check. What it does not recognise goes as it is, so the output says so. Nothing is published: that happens on the site,
  * and a draft is visible only to its sender, or to the team whose repository the session ran in.
@@ -131,7 +135,7 @@ import { PRIVACY_LABELS } from './lib/privacy.mjs';
 import { decodeText, keep, privacyScan, privacySummary, sha256, terms } from './lib/privacy-settings.mjs';
 import { discardPrepared, PREPARED_TTL_MS, prepared, sweepPrepared, writePrepared } from './lib/prepared.mjs';
 import { agentTimes, gitChangeLines, pruneSnapshots, withGitLines } from './lib/snapshots.mjs';
-import { addedFolders, slimLine } from './lib/slim.mjs';
+import { addedFolders, joinSubagents, largestSubagents, RUNNING_MS, SubagentLinks, slimLine } from './lib/slim.mjs';
 import { BINARY_VERSION, selfCommand, selfProgram, version } from './lib/runtime.mjs';
 import { readerCurrent, readerSessions, reads } from './lib/readers/index.mjs';
 import { agentOfSession, allSessions, describeSession, folderSessions, lastSent, markSent, sentAt, sentUrl, sessionCwd, sessionPath } from './lib/sessions.mjs';
@@ -140,6 +144,7 @@ import { changesSince, checkRules, saveRulesState } from './lib/team-rules.mjs';
 import { fetchRules, repositoryFacts, rulesEntry, rulesOn, setRulesOn, summary as rulesSummary } from './lib/rules.mjs';
 import { addNotice, editPullRequest, findPullRequest, ghProblem, markShareChecked, readmeFile, readText, rememberAuto, withPrBlock, withReadmeBlock } from './lib/share.mjs';
 import { UsageCounter } from './lib/usage.mjs';
+import { agentOf as agentOfFile, chainSubagents, countSubagents, readSubagentLines, slimmedSubagents, subagentBytes, subagentIds, subagentMessages } from './lib/subagents.mjs';
 
 const VERSION = version();
 const MAX_UPLOAD = 20 * 1024 * 1024;
@@ -198,6 +203,12 @@ try {
     }
     // Swallows its own errors: a hook never fails the session.
     // The same for a commit or a push: git waits for these, and nothing here may stop it.
+    // A hook that stopped a git which ran out of its time hands this run what that git had started (lib/programs.mjs).
+    if (command === 'stop-started-by') {
+        const { ranOutOfTime } = await import('./lib/programs.mjs');
+        if (/^\d+$/.test(argId ?? '') && /^\d+$/.test(positional[2] ?? '')) ranOutOfTime({ code: 'ETIMEDOUT', pid: Number(argId) }, Number(positional[2]));
+        process.exit(0);
+    }
     if (command === 'git-hook') {
         const input = argId === 'pre-push' ? await readAll(process.stdin) : '';
         (await import('./lib/githooks.mjs')).runGitHook(argId, positional.slice(2), { site, input });
@@ -233,8 +244,12 @@ try {
     else if (command === 'blame') await blame();
     else if (command === 'index') await (await import('./local/cli.mjs')).main(args.slice(args.indexOf('index') + 1), { json: JSON_OUT, Failure, site, version: VERSION });
     else if (command === 'memory') await (await import('./local/memory-cli.mjs')).main(args.slice(args.indexOf('memory') + 1), { json: JSON_OUT, Failure, interactive: TERMINAL });
+    else if (command === 'usage') {
+        if (!globalThis.Bun) throw new Failure('Usage reports are kept by the installed KeepPlain program (keepplain usage): this runs under Node.');
+        await (await import('./local/usage-cli.mjs')).main(args.slice(args.indexOf('usage') + 1), { json: JSON_OUT, Failure, interactive: TERMINAL, site, version: VERSION, token, account: savedUsername(site) });
+    }
     else if (command === 'mcp') await localMcp();
-    else if (command === 'serve') await (await import('./local/serve.mjs')).main(args.slice(args.indexOf('serve') + 1), { home: credentialsHome(), version: VERSION, Failure });
+    else if (command === 'serve') await (await import('./local/serve.mjs')).main(args.slice(args.indexOf('serve') + 1), { home: credentialsHome(), version: VERSION, Failure, site });
     else if (command === 'limits') await (await import('./limits/cli.mjs')).main(args.slice(args.indexOf('limits') + 1), limitsHooks());
     else if (command === 'build') await build(argId);
     else if (command === 'use') await use(argId);
@@ -258,7 +273,8 @@ try {
     if (TERMINAL && command !== 'update') (await import('./lib/update.mjs')).updateNotice(VERSION);
 } catch (e) {
     const message = e instanceof Failure ? e.message : `Unexpected error: ${e?.message ?? e}`;
-    if (JSON_OUT) emit({ error: message, ...(e?.details ? { details: e.details } : {}) });
+    // With --json, beside the sentence: what it is, for a program to tell without reading it (failureCode).
+    if (JSON_OUT) emit({ error: message, ...failureCode(e), ...(e?.details ? { details: e.details } : {}) });
     else console.error(message);
     process.exit(1);
 }
@@ -294,6 +310,7 @@ function help() {
         ['memory review', 'the records the agents proposed, one at a time: keep, drop or skip, asked at the keyboard'],
         ['memory chat [on|off]', 'have an agent name each record as it proposes it, for your "keep N" in its chat (off by default: agents propose silently, and what waits is listed at the start of a session and in memory review)'],
         ['index [status|pending|on|off] [--rebuild]', "the local index of this computer's sessions: build it, see it, or let the agents keep it up to date"],
+        ['usage [show|on|off|forget]', 'a short daily report of how KeepPlain is used, only if you turn it on (asked at the keyboard): show says exactly what goes, forget also asks the site to delete what was sent'],
         ['handoff [agent] [--open]', "a brief of this session for another agent here: in the clipboard and a file, with the command to start it"],
         ['handoff on|off|<percent>', 'the offer to continue elsewhere when a limit passes the percent (90 by default)'],
         ['privacy', 'the words hidden in every session'],
@@ -356,7 +373,34 @@ function sessionId(given = argId) {
 }
 
 function notConnected() {
-    return new Failure(`This computer is not connected to ${site} yet. Run ${run('login')} first: it signs you in through the browser.`);
+    return Object.assign(new Failure(`This computer is not connected to ${site} yet. Run ${run('login')} first: it signs you in through the browser.`), { kind: 'not_connected' });
+}
+
+/**
+ * What a failure is, for `--json`'s {"error": sentence, "code", "status"?, "site_code"?} (the app tells them apart by code;
+ * a client that reads error only reads it as before). code: offline (the site could not be reached), network_denied
+ * (the agent's sandbox refused the network), proxy_refused (a proxy on the way refused the site), not_connected (no
+ * sign-in on this computer), unauthorized (401: the saved token was not accepted), forbidden (403), not_found (404),
+ * too_large (413), rate_limited (429, try again later), limit_reached (429, a limit of the plan), unavailable (5xx),
+ * site_error (another answer of the site), failed (anything else the program says in a sentence), unexpected (a fault
+ * of the program). status: the site's HTTP status, when it answered; site_code: the site's own error.code.
+ */
+function failureCode(e) {
+    const status = Number.isInteger(e?.status) ? e.status : null;
+    const code = e?.kind ?? (status !== null ? httpKind(status, e?.code) : e instanceof Failure ? 'failed' : 'unexpected');
+
+    return { code, ...(status !== null ? { status } : {}), ...(typeof e?.code === 'string' && status !== null ? { site_code: e.code } : {}) };
+}
+
+/** The code of an answer of the site's by its status (failureCode). */
+function httpKind(status, siteCode = null) {
+    if (status === 401) return 'unauthorized';
+    if (status === 403) return 'forbidden';
+    if (status === 404) return 'not_found';
+    if (status === 413) return 'too_large';
+    if (status === 429) return siteCode === 'limit_reached' ? 'limit_reached' : 'rate_limited';
+    if (status >= 500) return 'unavailable';
+    return 'site_error';
 }
 
 /** The person said no to the preview: what it prepared goes now rather than in 30 minutes. */
@@ -384,7 +428,7 @@ function pruneOwnSnapshots() {
  * cuts itself off the end ($cut). A session that ended by itself has no run in progress, and cutting at an earlier
  * /keepplain:build would lose the rest.
  */
-async function prepare(id, cut = true, past = false) {
+async function prepare(id, cut = true, past = false, { live = false } = {}) {
     // What Cursor's or Antigravity's hooks noted; a past conversation (the import, lib/past.mjs) has none, only the folder it found for it.
     let cursorNotes = ['cursor', 'antigravity'].includes(AGENT.id) ? (hookNotes(id) ?? (option('cwd') ? { cwd: option('cwd') } : null)) : null;
     const path = sessionPath(AGENT.id, id, env, cursorNotes?.transcript_path ?? null);
@@ -407,7 +451,7 @@ async function prepare(id, cut = true, past = false) {
     const continued = chain?.continuation ?? null;
     // A Codex thread kept in pages (Codex 0.160): the files before the newest, each up to where the next one goes on.
     const pages = CODEX ? rolloutFiles(path).slice(0, -1) : [];
-    const session = await readSession(path, id, continued?.inherited, cursorNotes, earlier.map((s) => s.path), pages);
+    const session = await readSession(path, id, continued?.inherited, cursorNotes, earlier.map((s) => s.path), pages, continued?.session_id ?? null, { live });
     if (session === null) throw new Failure(`This session file is not in the format ${AGENT.name} writes, so it cannot be sent.`);
     // A fork is a fork: its copied lines say so themselves.
     session.continuation = session.fork ? null : continued ? { session_id: continued.session_id, at: continued.at } : session.continuation;
@@ -415,15 +459,36 @@ async function prepare(id, cut = true, past = false) {
     // What the git snapshots saw at each turn (Claude Code hooks, lib/snapshots.mjs), put into the session by time.
     const times = agentTimes(session.lines);
     const gitLines = CODEX ? [] : [...earlier, { id }].flatMap((s) => gitChangeLines(s.id, times));
-    // The privacy check, on this computer: what leaves is the checked text, and the values found never do.
-    const privacy = privacyScan();
-    const slim = privacy.jsonl(withGitLines(kept.split('\n'), gitLines).join('\n'));
+    // The privacy check, on this computer: what leaves is the checked text, and the values found never do. The subagents'
+    // heads and conversations come after the session's own lines and go through the same check: one report for all of it.
+    // Over the limit packed, the biggest conversations are left out (their heads stay, with omitted), as many as the
+    // packing says it takes, and the whole is checked and packed again.
+    const own = withGitLines(kept.split('\n'), gitLines).join('\n');
+    const parts = session.subagents;
+    const omit = new Set();
+    let privacy;
+    let slim;
+    let gz;
+    for (;;) {
+        privacy = privacyScan();
+        slim = privacy.jsonl(parts?.heads.length ? `${own}\n${joinSubagents(parts, omit)}` : own);
+        gz = gzipSync(Buffer.from(slim, 'utf8'));
+        const next = parts ? largestSubagents(parts).filter((sub) => !omit.has(sub)) : [];
+        if (gz.length <= MAX_UPLOAD || !next.length) break;
+        let over = ((gz.length - MAX_UPLOAD) / gz.length) * Buffer.byteLength(slim) * 1.05;
+        for (const sub of next) {
+            if (over <= 0) break;
+            omit.add(sub);
+            over -= parts.lines[sub].reduce((n, l) => n + l.length + 1, 0);
+        }
+    }
     if (gitLines.length) session.code = gitCode(gitLines);
     const stats = summarize(kept, session.cwd);
     if (slim.trim() === '' || stats.prompts === 0) throw new Failure(`There is nothing to send yet: the session has no prompts${cut ? ' before this command' : ''}.`);
     if (stats.answers === 0) throw new Failure('There is nothing to send yet: the agent never answered in this session.');
+    const heads = parts?.heads.filter((h) => h.type === 'subagent') ?? [];
+    const subagents = heads.length ? { count: heads.length, workflows: parts.heads.length - heads.length, left_out: omit.size, calls: heads.reduce((n, h) => n + h.stats.calls, 0), running: heads.filter((h) => h.status === 'running').length } : null;
 
-    const gz = gzipSync(Buffer.from(slim, 'utf8'));
     if (gz.length > MAX_UPLOAD) {
         throw new Failure(`Even trimmed and compressed this session is ${formatBytes(gz.length)}, over the 20 MB limit. Split the work into shorter sessions, or upload it at ${site}/new.`);
     }
@@ -451,7 +516,7 @@ async function prepare(id, cut = true, past = false) {
     // Commit titles only when HEAD at the start is known: an estimated start takes in every commit since, other work's too.
     const taskKeys = extractTaskKeys([...session.prompts, ...(git?.head_start_estimated ? [] : git?.commits?.subjects ?? [])]);
 
-    return { session, slim, stats, gz, git, gitFolders, usage: session.usage, privacy, fork: session.fork, library: session.library, project, continuation: session.continuation, title, taskKeys, earlier: earlier.map((e) => e.id) };
+    return { session, slim, stats, gz, git, gitFolders, usage: session.usage, privacy, fork: session.fork, library: session.library, project, continuation: session.continuation, title, taskKeys, earlier: earlier.map((e) => e.id), subagents };
 }
 
 async function preview(id) {
@@ -461,14 +526,17 @@ async function preview(id) {
     // Only the agent's /keepplain:build is a run of the command inside the session. From a terminal, SSH or a script
     // (--whole: `build` in a terminal) the session holds no run to cut off, only earlier ones.
     const inAgent = Boolean(env.CLAUDECODE || env.CODEX_THREAD_ID || env.CURSOR_AGENT || env.CURSOR_TRACE_ID);
-    const { session, slim, stats, gz, git, gitFolders, usage, privacy, fork, library, project, continuation, title, taskKeys, earlier } = await prepare(id, inAgent && !args.includes('--whole'));
+    // A subagent that has not reported goes as running while the session is: run from inside it, or its file written lately.
+    const path = AGENT.id === 'claude-code' ? sessionPath(AGENT.id, id, env) : null;
+    const live = inAgent || (path ? Date.now() - (transcriptStat(path)?.mtimeMs ?? 0) < RUNNING_MS : false);
+    const { session, slim, stats, gz, git, gitFolders, usage, privacy, fork, library, project, continuation, title, taskKeys, earlier, subagents } = await prepare(id, inAgent && !args.includes('--whole'), false, { live });
 
     const goesTo = await destination(git);
 
     writePrepared(out.file, gz);
     // Findings by number and hash, for --keep; the values stay in memory only.
     const findings = privacy.findings().map((f) => ({ n: f.n, type: f.type, hash: sha256(f.value) }));
-    writePrepared(out.meta, JSON.stringify({ session_id: id, created_at: Date.now(), git, git_folders: gitFolders, space: SPACE, usage, privacy: privacySummary(privacy), findings, fork, library, project, continuation, title, task_keys: taskKeys, chain: earlier }));
+    writePrepared(out.meta, JSON.stringify({ session_id: id, created_at: Date.now(), git, git_folders: gitFolders, space: SPACE, usage, privacy: privacySummary(privacy), findings, fork, library, project, continuation, title, task_keys: taskKeys, chain: earlier, subagents }));
     // Sent before, by hand or by auto mode: the site updates that draft rather than make a second one.
     const draft = sentUrl(site, id) ?? autoSession(site, id)?.sent?.url;
 
@@ -488,6 +556,9 @@ async function preview(id) {
             git: [git ? describeGit(git) : null, ...gitFolders.map((g) => `${g.folder}: ${describeGit(g)}`)].filter(Boolean),
             code: session.code.files.size ? describeCode(session.code) : null,
             tokens: usage ? describeUsage(usage) : null,
+            // Its subagents that go with it: how many, their workflow runs and tool calls, those still running, and the
+            // conversations the 20 MB limit left out (their heads go: task, report, counts).
+            subagents,
             library: library ? describeLibrary(library) : null,
             title,
             fork: fork?.session_id ?? null,
@@ -519,6 +590,7 @@ async function preview(id) {
     for (const g of gitFolders) console.log(`  Git (${g.folder}): ${describeGit(g)}`);
     if (session.code.files.size) console.log(`  Code:       ${describeCode(session.code)}`);
     if (usage) console.log(`  Tokens:     ${describeUsage(usage)}`);
+    if (subagents) console.log(`  Subagents:  ${describeSubagents(subagents)}`);
     if (library) console.log(`  Library:    ${describeLibrary(library)}`);
     if (title) console.log(`  Title:      ${title}`);
     if (taskKeys.length) console.log(`  Task:       ${taskKeys.join(', ')}: to group it with the sessions of the same task, on the site only`);
@@ -541,9 +613,12 @@ async function preview(id) {
  * turns and the tokens (lib/cursor.mjs); an Antigravity conversation's give the folder and the model (lib/antigravity.mjs). $before: the files of the sessions this one continued, oldest first (lib/continuation.mjs):
  * read first, as one session with this file's, and a line any of them copied from another is taken once.
  */
-async function readSession(path, id, inherited = null, cursorNotes = null, before = [], pages = []) {
+async function readSession(path, id, inherited = null, cursorNotes = null, before = [], pages = [], continuedId = null, { live = false } = {}) {
     const lines = [];
-    const usage = new UsageCounter();
+    // The price table on this computer, as the local index counts with it (local/pricing.mjs: the site's as last got, else
+    // the program's own; never asked for here): with it the counts tell the calls past a model's long-context threshold
+    // apart, and the site prices them so instead of noting long_context_unknown.
+    const usage = new UsageCounter((await import('./local/pricing.mjs')).priceTable(credentialsHome()).models);
     const fork = new ForkWatch(id);
     const library = new LibraryWatch();
     const title = new TitleWatch();
@@ -553,6 +628,15 @@ async function readSession(path, id, inherited = null, cursorNotes = null, befor
     // site finds the session by the file in that project too (lib/git.mjs fileRepository).
     const ctx = { repositoryOf: fileRepository };
     if (cursorNotes?.cwd) slimLine({ type: 'session', cwd: cursorNotes.cwd }, ctx);
+    // A Claude Code session's subagents go with it (lib/slim.mjs, SUBAGENTS: the contract): what its lines say of them,
+    // and each Agent call keeps whose it is, from the .meta.json beside its transcript, read before the lines are slimmed.
+    // From the folders of every file of the chain, but the copies of those the session beyond it ran (lib/subagents.mjs).
+    const links = AGENT.id === 'claude-code' ? new SubagentLinks() : null;
+    const subs = links ? chainSubagents([...before, path], { leaveOut: continuedId ? subagentIds([sessionPath('claude-code', continuedId, env)].filter(Boolean)) : new Set() }) : null;
+    if (links) {
+        for (const f of subs.files) links.meta(agentOfFile(f.path), f.meta);
+        ctx.subagents = links.calls;
+    }
     const code = { files: new Set(), additions: 0, deletions: 0, withheld: new Set() };
     let cwd = null;
     let headStart = null;
@@ -620,6 +704,7 @@ async function readSession(path, id, inherited = null, cursorNotes = null, befor
                 }
             }
             title.add(d);
+            links?.add(d);
             const slim = slimLine(d, ctx);
             if (slim) {
                 lines.push(JSON.stringify(slim));
@@ -630,6 +715,30 @@ async function readSession(path, id, inherited = null, cursorNotes = null, befor
 
     // folders: the ones added to the session, with their paths; only their names leave the machine.
     if (total < 2 || parsed < total * 0.8) return null;
+    // A Claude Code session's subagents spent tokens too, in their own files (lib/subagents.mjs): counted with it, every
+    // file of the chain's, a message once (the counter keeps one line a message id); not those it copied from the session
+    // it continues beyond the chain ($continuedId) or forked, which were counted there.
+    // Their conversations go too, each slimmed like the session's lines, with its head (heads, lines: joinSubagents).
+    let subagents = null;
+    if (links) {
+        const forked = fork.result()?.session_id;
+        const forkedPath = forked ? sessionPath('claude-code', forked, env) : null;
+        const origins = [continuedId ? sessionPath('claude-code', continuedId, env) : null, forkedPath].filter(Boolean);
+        const skip = origins.length ? await subagentMessages(origins) : new Set();
+        const theirs = forkedPath ? subagentIds([forkedPath]) : new Set();
+        const given = subs.files.filter((f) => !theirs.has(agentOfFile(f.path)));
+        await readSubagentLines(given, links, { counter: usage, skip });
+        // The copies left out still go through the counting: a message the session's own transcripts hold is counted once.
+        for (const f of [...subs.left, ...subs.files.filter((f) => !given.includes(f))]) await countSubagents(usage, f.path, { skip, files: [f] });
+        const prices = usage.table ?? null;
+        const own = (raw) => {
+            const counter = new UsageCounter(prices);
+            for (const d of raw) if (d.type === 'assistant' && !(typeof d.message?.id === 'string' && skip.has(d.message.id))) counter.add(d);
+            return counter.result();
+        };
+        subagents = slimmedSubagents(given, links, { journals: subs.journals, live, ctx, usage: own });
+        for (const list of Object.values(subagents.lines)) for (const line of list) countChanges(JSON.parse(line), code);
+    }
     // What the hooks noted of a Cursor conversation: the times of its turns, and its tokens (input net of the cache).
     const noted = cursorNotes?.usage && Object.keys(cursorNotes.usage).length ? { models: cursorNotes.usage } : null;
 
@@ -649,6 +758,7 @@ async function readSession(path, id, inherited = null, cursorNotes = null, befor
         // Other git repositories the agent edited files in (slim.mjs repository): only their names leave the machine.
         repositories: ctx.repositories ?? [],
         library: library.result(),
+        subagents,
     };
 }
 
@@ -696,6 +806,18 @@ function gitCode(gitLines) {
     }
 
     return code;
+}
+
+/**
+ * "6 with their conversations, 1 workflow run, 42 tool calls of theirs; 1 still running: it goes as running and the next
+ * send replaces it; 2 conversations left out by the 20 MB limit: their task, report and counts go"
+ */
+function describeSubagents(s) {
+    const runs = s.workflows ? `, ${s.workflows} workflow run${s.workflows === 1 ? '' : 's'}` : '';
+    const running = s.running ? `; ${s.running} still running: ${s.running === 1 ? 'it goes' : 'they go'} as running and the next send replaces ${s.running === 1 ? 'it' : 'them'}` : '';
+    const left = s.left_out ? `; ${s.left_out} conversation${s.left_out === 1 ? '' : 's'} left out by the 20 MB limit: their task, report and counts go` : '';
+
+    return `${s.count} with their conversations${runs}, ${s.calls} tool call${s.calls === 1 ? '' : 's'} of theirs${running}${left}`;
 }
 
 /** "3 files (+40 −12), as diffs from git snapshots, 1 changed by hand; .env by name only" */
@@ -778,9 +900,10 @@ async function send(id) {
     const r = state.result ?? {};
     const secrets = (r.secrets ?? 0) + (r.warnings ?? 0);
     if (JSON_OUT) {
-        return emit({ event: 'done', edit_url: started.edit_url, team: team?.name ?? null, turns: r.turns ?? 0, moments: Boolean(r.moments_created), kept_timeline: Boolean(r.label_skipped), label_error: r.label_error ?? null, site_redacted: secrets });
+        return emit({ event: 'done', edit_url: started.edit_url, team: team?.name ?? null, turns: r.turns ?? 0, moments: Boolean(r.moments_created), kept_timeline: Boolean(r.label_skipped), label_error: r.label_error ?? null, site_redacted: secrets, subagents: meta.subagents ?? null });
     }
     console.log(`Imported ${r.turns ?? 0} turns${r.moments_created ? ', with suggested moments' : ''}.`);
+    if (meta.subagents) console.log(`Subagents: ${describeSubagents(meta.subagents)}.`);
     if (r.label_skipped) console.log('The draft already had a timeline, so it was kept as it is; the new turns are waiting in its side rail.');
     if (r.label_error) console.log(`No suggestions this time (${r.label_error}); the timeline can be built by hand.`);
     // The site checks again with the same rules; what it finds is what the check here let through.
@@ -1018,6 +1141,10 @@ async function sessions() {
     const list = await folderList(Number(option('limit')) || 10);
     if (JSON_OUT) {
         const project = all ? null : projectOf(process.cwd());
+        // What became of the sessions sent, as the site last said (lib/build-state.mjs: keepplain serve asks it; here
+        // nothing is asked).
+        const { buildState, sentSession } = await import('./lib/build-state.mjs');
+        const builds = buildState(credentialsHome(), site, savedUsername(site));
         return emit({
             folder: all ? null : process.cwd(),
             project: project?.name ?? null,
@@ -1032,6 +1159,7 @@ async function sessions() {
                 first_prompt: s.firstPrompt?.slice(0, 300) ?? '',
                 sent_at: s.sent ? new Date(s.sent).toISOString() : null,
                 draft_url: sentUrl(site, s.id) ?? autoSession(site, s.id)?.sent?.url ?? null,
+                ...((sent) => (sent ? { sent_at: sent.sent_at, draft_url: sent.draft_url, build: sent.build, deleted_on_site: sent.deleted_on_site } : { build: null, deleted_on_site: false }))(sentSession(builds, s.id)),
             })),
         });
     }
@@ -1067,6 +1195,9 @@ async function localAsk() {
 }
 
 async function blame() {
+    // The daily usage report's actions.blame, with the person's yes (lib/usage-metrics.mjs): the app's Blame screen runs
+    // this command too, so the app leaves this action to it.
+    (await import('./lib/usage-metrics.mjs')).usageCount(credentialsHome(), 'actions', 'blame');
     const rest = args.slice(args.indexOf('blame') + 1);
     let file = null;
     let lines = option('lines') ?? null;
@@ -1223,7 +1354,7 @@ async function use(what) {
     if (response.status === 404) {
         throw new Failure(`${site}/b/${slug} has no playbook to use: the Build is not public${token ? ' or a Build of your team' : ` (a team's own Build needs you signed in: ${run('login')})`}, its author keeps it for reading, or it has not passed the agent-safety check. The page says which.`);
     }
-    if (!response.ok) throw Object.assign(new Failure(`The site answered ${response.status}.`), { unavailable: response.status >= 500 });
+    if (!response.ok) throw Object.assign(new Failure(`The site answered ${response.status}.`), { unavailable: response.status >= 500, status: response.status });
     const text = (await response.text()).replace(/\r\n/g, '\n');
     const hash = (response.headers.get('etag') ?? '').replace(/^W\//, '').replace(/"/g, '') || sha256(text).slice(0, 12);
     const source = `${site}/b/${slug}`;
@@ -1292,7 +1423,7 @@ async function useTeamRules(team, stack) {
     if (response.status === 404) {
         throw new Failure(`${team} has no rules on ${stack} that you can see: you are not in the team, or none of its playbooks on that stack is ready yet. The team's page lists the stacks: ${site}/t/${team}`);
     }
-    if (!response.ok) throw Object.assign(new Failure(`The site answered ${response.status}.`), { unavailable: response.status >= 500 });
+    if (!response.ok) throw Object.assign(new Failure(`The site answered ${response.status}.`), { unavailable: response.status >= 500, status: response.status });
     const text = (await response.text()).replace(/\r\n/g, '\n');
     const marker = /<!-- keepplain:(team-[a-z0-9-]+)@([A-Za-z0-9]+) -->/.exec(text);
     if (!marker) throw new Failure('The site sent something other than a block of rules. Update the plugin, then try again.');
@@ -1657,8 +1788,8 @@ async function siteGet(path, { signed = false } = {}) {
         return await request(site + path, { headers });
     } catch (e) {
         const denied = (error) => error && (['EACCES', 'EPERM'].includes(error.code) || denied(error.cause) || error.errors?.some(denied));
-        if (CODEX && denied(e)) throw new Failure(`Network access to ${site} was denied. Run the same command again with network access (approve the request when Codex asks).`);
-        throw unavailable(`Could not reach ${site}: ${e.cause?.message ?? e.message}`);
+        if (CODEX && denied(e)) throw Object.assign(new Failure(`Network access to ${site} was denied. Run the same command again with network access (approve the request when Codex asks).`), { kind: 'network_denied' });
+        throw Object.assign(unavailable(`Could not reach ${site}: ${e.cause?.message ?? e.message}`), { kind: 'offline' });
     }
 }
 
@@ -1869,9 +2000,12 @@ async function autoSend(id, { final = true, caughtUp = false, push = false, past
     // Turned off for itself since the import was set up: it stays here.
     if (past && autoSession(site, id)?.own === 'off') return hold(currentSize(autoSession(site, id)) ?? 0, 'turned off for this session', 'skipped: auto mode is off for this session');
 
+    // How much its subagents had written when it was read: what a later sync compares (lib/auto.mjs, syncDue).
+    const tracked = AGENT.id === 'claude-code' ? (autoSession(site, id)?.path ?? sessionPath('claude-code', id, env)) : null;
+    const subBytes = tracked ? subagentBytes(tracked) : null;
     let session;
     try {
-        session = await prepare(id, false, past);
+        session = await prepare(id, false, past, { live: !final });
     } catch (e) {
         const size = e instanceof Failure ? currentSize(autoSession(site, id)) : null;
         return size === null ? giveUp(`skipped: ${e instanceof Failure ? e.message : e}`) : hold(size, e.message, `skipped: ${e.message}`);
@@ -1911,7 +2045,7 @@ async function autoSend(id, { final = true, caughtUp = false, push = false, past
                 remember({ skip: r.reason });
                 return log(`skipped: ${skipReason(r.reason)}`);
             }
-            const sent = { at: Date.now(), size: session.session.bytes, final };
+            const sent = { at: Date.now(), size: session.session.bytes, final, ...(subBytes !== null ? { subagents: subBytes } : {}) };
             const went = r.space ? { type: r.space.type === 'team' ? 'team' : 'personal', name: r.space.type === 'team' ? r.space.name : null } : undefined;
             remember({ sent: { ...sent, url: r.edit_url ?? undefined, space: went }, held: null, skip: null });
             const where = r.space?.type === 'team' ? r.space.name : 'your private Builds';
@@ -2452,7 +2586,7 @@ async function mcpCall(tool) {
         throw new Failure(`The library answered ${response.status} with something that is not JSON.`);
     }
     if (answer.error) {
-        throw new Failure(response.status === 401 ? `${answer.error.message} Run ${run('login')} to connect this computer.` : String(answer.error.message ?? `The library answered ${response.status}.`));
+        throw Object.assign(new Failure(response.status === 401 ? `${answer.error.message} Run ${run('login')} to connect this computer.` : String(answer.error.message ?? `The library answered ${response.status}.`)), response.ok ? { kind: 'site_error' } : { status: response.status });
     }
     const text = (answer.result?.content ?? []).filter((c) => c?.type === 'text' && typeof c.text === 'string').map((c) => c.text).join('\n');
     if (answer.result?.isError) throw new Failure(text || 'The library reported an error.');
@@ -2692,10 +2826,10 @@ async function api(method, path, body, authorized = true, timeoutMs = null) {
     } catch (e) {
         const denied = (error) => error && (['EACCES', 'EPERM'].includes(error.code) || denied(error.cause) || error.errors?.some(denied));
         if (CODEX && denied(e)) {
-            throw new Failure(`Network access to ${site} was denied. Run the same command again with network access (approve the request when Codex asks).`);
+            throw Object.assign(new Failure(`Network access to ${site} was denied. Run the same command again with network access (approve the request when Codex asks).`), { kind: 'network_denied' });
         }
         if (e.code === 'EPROXYREFUSED') throw proxyRefused(e.status);
-        throw unavailable(`Could not reach ${site}: ${e.cause?.message ?? e.message}`);
+        throw Object.assign(unavailable(`Could not reach ${site}: ${e.cause?.message ?? e.message}`), { kind: 'offline' });
     }
 
     // The site always answers in JSON: a 403 or 407 in anything else came from the proxy on the way.
@@ -2737,7 +2871,7 @@ function proxyRefused(status, target = site) {
         ? `In Claude Code on the web, set the environment's network access to Custom with ${host} among the allowed domains, then run this again (in a new session if it still says this).`
         : `Ask whoever runs that proxy to let ${host} through, or add ${host} to NO_PROXY if it can be reached directly.`;
 
-    return unavailable(`The network here does not let ${new URL(target).origin} through: its proxy answered ${status}. ${fix}`);
+    return Object.assign(unavailable(`The network here does not let ${new URL(target).origin} through: its proxy answered ${status}. ${fix}`), { kind: 'proxy_refused' });
 }
 
 /** The request did not go through for reasons on the way or on the server's side, not because of what was sent. */

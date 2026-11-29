@@ -11,7 +11,7 @@ import { PrivacyScan } from '../../scripts/lib/privacy.mjs';
 import { projectOf } from '../../scripts/lib/git.mjs';
 import { main as indexMain } from '../../scripts/local/cli.mjs';
 import { agentMarks, behaviouralMarks, diskObservations, gitObservations, observe, responsesOf, verdict } from '../../scripts/local/memory-marks.mjs';
-import { markTurn, remember, confirm } from '../../scripts/local/memory-records.mjs';
+import { markTurn, noteOpened, remember, confirm } from '../../scripts/local/memory-records.mjs';
 import { memoryPath, openMemory, projectKeys } from '../../scripts/local/memory-store.mjs';
 import { context, search } from '../../scripts/local/memory.mjs';
 import { dbPath, openStore } from '../../scripts/local/store.mjs';
@@ -160,6 +160,8 @@ test('mark_turn writes agent_marked and, with a record, the corrected event; it 
         const keys = projectKeys(db, project);
         const made = remember(db, { session_id: 'markS1', kind: 'procedure', text: 'Do not add Redis; the queue is enough.', quote: 'не добавляй Redis' }, { project, keys, newScan });
         confirm(db, made.id, { way: 'cli' });
+        // The session was given the record (it opened it): what the person then repeats is what the memory gave.
+        noteOpened(db, made.id, { session: 'markS1' });
 
         const bad = markTurn(db, { session_id: 'markS1', text: 'Added Redis though it was recorded not to', memory: made.id });
         assert.equal(bad.marked, true);

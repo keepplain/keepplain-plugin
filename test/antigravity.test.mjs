@@ -201,7 +201,7 @@ test('hook antigravity: every event answers one JSON object Antigravity knows, t
     assert.equal(start.ok, true, start.out);
     const said = JSON.parse(start.out);
     assert.deepEqual(Object.keys(said), allowed['session-start']);
-    assert.match(said.injectSteps[0].systemMessage.systemMessage, new RegExp(`client=antigravity_plugin session_id=${ID}`));
+    assert.match(said.injectSteps[0].systemMessage.systemMessage, new RegExp(`client=antigravity_plugin\\nsession_id=${ID}\\n`));
     assert.equal(JSON.parse(readFileSync(join(kp.KEEPPLAIN_HOME, 'sessions', `${ID}.json`), 'utf8')).cwd, work);
     assert.equal(readAntigravityNotes(ID, { ...env, ...kp }).model, 'gemini-3.8-flash-high');
 

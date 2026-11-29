@@ -88,6 +88,22 @@ export function changesOf(turns) {
     });
 }
 
+/**
+ * What a subagent changed (its own turns, changesOf), as the session's: at the session's turn that started it ($cursor),
+ * with the session's last request before that turn, by $agent.
+ */
+export function subagentChanges(turns, sessionTurns, cursor, agent) {
+    let request = [null, null];
+    for (let i = 0; cursor !== null && i <= cursor && i < sessionTurns.length; i++) {
+        const turn = sessionTurns[i];
+        if (turn.rewound || turn.role !== 'user') continue;
+        const asked = isRequest(turn) ? requestOf(String(turn.text ?? '')) : null;
+        if (asked !== null) request = [i, asked.slice(0, REQUEST_CHARS)];
+    }
+
+    return changesOf(turns).map((c) => ({ ...c, cursor, request_cursor: request[0], request: request[1], agent }));
+}
+
 /** WorkMemory::changeOf: the file a turn changed, or the commit a snapshot saw at it. */
 function changeOf(turn, committing, printed) {
     const change = turn.change;
@@ -95,7 +111,12 @@ function changeOf(turn, committing, printed) {
         const path = gitPath(change.path);
         // Outside the session's folders, above them, or in another repository whose key this reading does not have.
         if (change.outside || path.startsWith('…') || `/${path}`.includes('/../') || change.root) return null;
-        return { kind: 'file', value: path, op: typeof change.op === 'string' ? change.op.slice(0, 16) : null, own: change.source !== 'git' };
+        // Its marks as the site's FileChange has them: taken from the call's input (a subagent's), the old content not
+        // known (a file written over), not confirmed by the tool's answer.
+        return {
+            kind: 'file', value: path, op: typeof change.op === 'string' ? change.op.slice(0, 16) : null, own: change.source !== 'git',
+            ...(change.basis === 'call' ? { basis: 'call' } : {}), ...(change.before === 'unknown' ? { before: 'unknown' } : {}), ...(change.unconfirmed === true ? { unconfirmed: true } : {}),
+        };
     }
     const sha = turn.commit?.sha;
     if (typeof sha !== 'string' || !/^[0-9a-f]{7,40}$/i.test(sha)) return null;

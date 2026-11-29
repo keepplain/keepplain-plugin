@@ -17,8 +17,9 @@ import { createInterface } from 'node:readline';
 import { context, excerpt, NOTICE, search, attach } from './memory.mjs';
 import { getMemory, KINDS, markTurn, noteOpened, remember, reviseMemory, SCOPES } from './memory-records.mjs';
 import { chatFor } from './memory-settings.mjs';
-import { memoryPath, openMemory, projectKeys } from './memory-store.mjs';
-import { dbPath, openStore } from './store.mjs';
+import { memoryPath, openMemory, projectArea } from './memory-store.mjs';
+import { dbPath, openStore, upgradeOf } from './store.mjs';
+import { taskChoices } from './tasks.mjs';
 import { detectStacks } from '../lib/stacks.mjs';
 import { currentHead, projectOf } from '../lib/git.mjs';
 import { privacyScan } from '../lib/privacy-settings.mjs';
@@ -36,7 +37,7 @@ export const MEMORY = [
         description: 'Find your own tasks on this computer, and where in their sessions the words are. Query: two to four key words of the work; Russian and English word forms match, translations do not, so add the English terms to the user\'s words. Pass project_key from the local plugin context to search that project first (scope all only for an explicitly broader search). Tasks come best match first; matched_sessions names the sessions the words were found in, and an excerpt\'s cursor and text_offset go straight to get_session_excerpt. words_matched all_but_one: the best tasks miss one word. Why was this changed: pass paths (repository-relative), or a commit sha with agent_sessions (its Agent-Session trailer values) and subject (its first line); each matched session\'s change then gives the turn (cursor) where it changed the file or made the commit, request (the person\'s last real request before it) and own (the session made it itself). No model generation.',
         inputSchema: { type: 'object', properties: {
             query: string(), project_key: string(), task_id: string(), scope: { type: 'string', enum: ['project', 'all'], description: 'Default project. Use all only for an explicitly broader search.' },
-            paths: strings('Files to find the sessions that changed them, relative to the repository root.'), commit: string('A commit sha, 7 to 40 hex characters.'),
+            paths: strings('Files to find the sessions that changed them: relative to the repository root (a file name or the last parts of its path find it too, and the answer\'s paths says which files they named).'), commit: string('A commit sha, 7 to 40 hex characters.'),
             agent_sessions: strings('The Agent-Session trailer values of that commit.'), subject: string("The first line of that commit's message."),
             cursor: string(), limit: integer(1, 10),
         }, required: ['query'] },
@@ -62,7 +63,8 @@ export const MEMORY = [
         description: 'After the user chooses a task to continue, attach the actual current session to it. Use the client and session id from the local plugin context, never guess them; continues: the session_id (from get_task_context) of the session you pick the work up from. This records a link on this computer; it uploads nothing.',
         inputSchema: { type: 'object', properties: { task_id: string(), client: string(), session_id: string(), continues: string() }, required: ['task_id', 'client', 'session_id'] },
         annotations: { readOnlyHint: false, destructiveHint: false },
-        run: (db, a) => attach(db, a),
+        // The person's answers on doubtful tasks (memory.db): a "no" to this task wins over the agent's link.
+        run: (db, a, { memory }) => attach(db, a, { choices: memory ? taskChoices(memory) : new Map() }),
         writes: true,
     },
 ];
@@ -109,25 +111,29 @@ export const RECORDS = [
         annotations: { readOnlyHint: false, destructiveHint: false },
         writes: true,
         run: (db, a, { cwd, chat }) => {
-            const project = projectOf(cwd);
+            // Git names the project first (the key of today, noted); when it does not answer, the key the memory noted
+            // for the repository's folder. Neither: nothing is written under a key that may be another project's.
+            const area = projectArea(db, cwd, { git: 'first' });
+            if (area.unavailable) return { error: 'git did not answer in time, so the project of this folder is not known now: nothing was recorded. Try the same call again in a moment.' };
 
-            return remember(db, a, { project, keys: project ? projectKeys(db, project) : [], stacks: detectStacks(cwd), newScan: privacyScan, origin: { sha: currentHead(cwd), branch: branchOf(cwd) }, chat });
+            return remember(db, a, { project: area.project, keys: area.keys, stacks: detectStacks(cwd), newScan: privacyScan, origin: { sha: currentHead(cwd), branch: branchOf(cwd) }, chat });
         },
     },
     {
         name: 'revise_memory',
-        description: 'Propose to replace or retire a record. Pass the record number and either a new text (a replacement) or archive: true, with a reason. On your own candidate still waiting for the person, this acts at once. On a record the person confirmed it changes nothing: a new text becomes a replacement candidate the person decides on, and archive: true is a request in their inbox — the record keeps being given to sessions until they act. Use it when the person contradicts a confirmed record. session_id: the current session id.',
+        description: 'Propose to replace or retire a record. Pass the record number and either a new text with quote (the words of the person it comes from, verbatim) or archive: true, with a reason. On your own candidate still waiting for the person — one this session proposed, or the session it continues — this acts at once: the new text and quote replace the old ones. A candidate of another session, or one the person edited, is not yours to change: propose your own record with remember instead. On a record the person confirmed it changes nothing: a new text becomes a replacement candidate the person decides on, and archive: true is a request in their inbox — the record keeps being given to sessions until they act. Use it when the person contradicts a confirmed record. session_id: the current session id.',
         inputSchema: { type: 'object', properties: {
             session_id: string('The current session id.'), id: integer(1, null, 'The record to revise.'), text: string('The new text (a replacement), in English.'),
+            quote: string("With a new text: the person's words it comes from, verbatim."),
             archive: { type: 'boolean', description: 'Retire the record instead of replacing it.' }, reason: string('Why.'), client: string('The agent, as in the local plugin context.'),
         }, required: ['session_id', 'id'] },
         annotations: { readOnlyHint: false, destructiveHint: false },
         writes: true,
-        run: (db, a, { chat }) => reviseMemory(db, a, { newScan: privacyScan, chat }),
+        run: (db, a, { chat, earlier }) => reviseMemory(db, a, { newScan: privacyScan, chat, earlier }),
     },
     {
         name: 'mark_turn',
-        description: 'Mark your own last turn wrong, when the person corrected you: text says what was off (one line). memory: the number of a record your turn broke, when the person was repeating something already recorded — leave it out otherwise. This records that the turn was a mistake, so a future session that recalls this work sees it lowered, and (with memory) that the person had to repeat a confirmed record. session_id: the current session id, from the KeepPlain line at the start of the session; never guess it. Use it only for your own turn the person rejected, not for anything else.',
+        description: 'Mark your own last turn wrong, when the person corrected you: text says what was off (one line). memory: the number of a record your turn broke, when the person was repeating something already recorded — leave it out otherwise. This records that the turn was a mistake, so a future session that recalls this work sees it lowered, and (with memory) that the person had to repeat a confirmed record — counted only for a record this session was given (at its start, with a prompt, or by get_memory). session_id: the current session id, from the KeepPlain line at the start of the session; never guess it. Use it only for your own turn the person rejected, not for anything else.',
         inputSchema: { type: 'object', properties: {
             session_id: string('The current session id.'), text: string('What was wrong with the turn, one line.'),
             memory: integer(1, null, 'The number of a record this turn broke, when the person was repeating it.'), client: string('The agent, as in the local plugin context.'),
@@ -182,13 +188,35 @@ export async function callRecord(home, name, args, { cwd = process.cwd(), agent 
     try {
         // $agent: the agent that calls, when the caller knows it (Pi's tools, Antigravity's server): what the answer
         // tells it to do next turns on whether its chat can take the person's `keep N` (memory-settings.mjs, chatFor).
-        const data = tool.run(db, forCursorSession(args ?? {}, cwd), { cwd, chat: chatFor(agent, home) });
+        const given = forCursorSession(args ?? {}, cwd);
+        // Whose candidate revise_memory may change: this session's, or of the sessions it continues (the index links them).
+        const earlier = name === 'revise_memory' ? await continued(home, given.session_id) : [];
+        const data = tool.run(db, given, { cwd, chat: chatFor(agent, home), earlier });
         if (data?.error) return error(data.error);
 
         return { content: [{ type: 'text', text: JSON.stringify(data) }], structuredContent: data, isError: false };
     } finally {
         db.close();
     }
+}
+
+/** The sessions $session continues, nearest first, as the index links them (sessions.continues); none without an index. */
+async function continued(home, session) {
+    const out = [];
+    if (!session) return out;
+    try {
+        const db = await held(home);
+        for (let at = String(session); db && out.length < 20;) {
+            const next = db.query('select continues from sessions where id = ?').get(at)?.continues;
+            if (!next || next === session || out.includes(next)) break;
+            out.push(next);
+            at = next;
+        }
+    } catch {
+        // No index to say: the session's own candidates only.
+    }
+
+    return out;
 }
 
 export const LIBRARY = ['search_coding_agent_sessions', 'get_coding_agent_session', 'find_coding_agent_failures'];
@@ -254,6 +282,11 @@ async function held(home) {
     kept?.db.close();
     const opened = await openStore(file);
     open.set(file, { db: opened.db, ino: stat.ino });
+    // An index an update of the program emptied: the run that reads it again is started (index.mjs, startUpgrade).
+    if (await upgradeOf(opened.db)) {
+        const { startUpgrade } = await import('./index.mjs');
+        await startUpgrade(home).catch(() => false);
+    }
 
     return opened.db;
 }

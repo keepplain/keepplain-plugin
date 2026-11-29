@@ -133,7 +133,8 @@ test('Antigravity: the records and the instruction are injected as its hooks tak
     assert.deepEqual(Object.keys(out), ['injectSteps']);
     const text = injected(out);
     assert.match(text, /- #\d+ \(fact\) Mail of the shop goes out through Postmark\./);
-    assert.match(text, new RegExp(`this session is session_id=${session}`));
+    // The id alone on its line: no dot after it for the model to take as part of it.
+    assert.match(text, new RegExp(`this session is\\nsession_id=${session}\\n`));
     assert.match(text, /call the remember tool of the keepplain server/);
     assert.ok(!text.includes('staging database'), 'a candidate is given to no session');
     // Nothing is listed to the person there (they do not see a hook's message), and the instruction is the quiet one

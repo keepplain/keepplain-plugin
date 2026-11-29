@@ -63,7 +63,8 @@ function claudeSession(config, id, { cwd, at, title = null, steps }) {
 
 /** `keepplain serve --stdio` as the app starts it, over $world's folders; with $agent, as an agent's shell would. */
 function start(world, { agent = null } = {}) {
-    const env = { ...process.env, KEEPPLAIN_HOME: world.home, CLAUDE_CONFIG_DIR: world.claude, CODEX_HOME: join(world.root, 'codex'), KEEPPLAIN_NO_UPDATE_CHECK: '1' };
+    // KEEPPLAIN_URL: nothing answers there; the server asks the site for its price table, and a test asks nothing of it.
+    const env = { ...process.env, KEEPPLAIN_HOME: world.home, CLAUDE_CONFIG_DIR: world.claude, CODEX_HOME: join(world.root, 'codex'), KEEPPLAIN_NO_UPDATE_CHECK: '1', KEEPPLAIN_URL: 'http://127.0.0.1:9' };
     for (const name of APP_REMOVES) delete env[name];
     Object.assign(env, agent ?? {});
     const child = spawn(process.execPath, [KEEPPLAIN, 'serve', '--stdio'], { cwd: temp, env, stdio: ['pipe', 'pipe', 'pipe'] });

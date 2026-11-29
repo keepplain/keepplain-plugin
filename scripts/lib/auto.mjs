@@ -33,6 +33,7 @@ import { AGENT_IDS } from './agent.mjs';
 import { appendPrivate, home, writePrivate } from './credentials.mjs';
 import { selfCommand } from './runtime.mjs';
 import { transcriptStat } from './session.mjs';
+import { subagentBytes, subagentFiles } from './subagents.mjs';
 
 export const AUTO_MODES = ['all', 'team', 'push'];
 /** The modes in which the agents' own hooks send sessions while they run and when they end. */
@@ -171,7 +172,8 @@ export function autoSession(site, id, dir = home()) {
  *   agent     claude-code, codex, cursor or pi
  *   seen      when auto mode first saw it
  *   tried     when a send last started
- *   sent      {at, size, final} of the last send the site took
+ *   sent      {at, size, final, subagents} of the last send the site took; subagents: the size of a Claude Code
+ *             session's subagent transcripts when it went (syncDue)
  *   held      {at, size, why} when it was last not sent for what it held then: no prompts yet, not a repository of a
  *             team that asks for it. Looked at again once the file grows: a prompt comes, a team turns it on
  *   skip      why it is never sent again (published, a draft that is not the person's)
@@ -227,14 +229,24 @@ const doneWith = (session) => Math.max(session.sent?.size ?? 0, session.held?.si
  * Whether the Stop hook sends this session now: it grew since the last send, and the last send (or the start) is
  * SYNC_EVERY_MS ago. A short session is never synced: its end sends it. $first: the agent says no end (Antigravity), so
  * the end of the first turn of a session never sent or tried sends it, and the rest go every SYNC_EVERY_MS.
+ *
+ * A Claude Code session sent before whose own file did not grow has grown too when its subagents' transcripts did (a
+ * background subagent at work while the session waits; Claude Code runs PostToolUse for their tool calls too): it goes
+ * again, so a subagent sent as running is replaced once it reported. Listed only once SYNC_EVERY_MS has passed, so
+ * the hook after every tool call does not walk a folder of hundreds of transcripts each time.
  */
 export function syncDue(session, now = Date.now(), { first = false } = {}) {
     if (!session?.path || settled(session)) return false;
     const file = fileStat(session.path);
-    if (!file || file.size <= doneWith(session)) return false;
+    if (!file) return false;
+    const waited = now - Math.max(session.seen ?? 0, session.tried ?? 0) >= SYNC_EVERY_MS;
+    if (file.size <= doneWith(session)) {
+        if (!waited || !session.sent || session.held || (session.agent ?? 'claude-code') !== 'claude-code') return false;
+        return subagentBytes(session.path) > (session.sent.subagents ?? 0);
+    }
     if (first && !session.tried && !session.sent) return true;
 
-    return now - Math.max(session.seen ?? 0, session.tried ?? 0) >= SYNC_EVERY_MS;
+    return waited;
 }
 
 /**
@@ -260,7 +272,7 @@ export function syncIfDue(site, id, { path, agent = 'claude-code', args = [], fi
 
 /**
  * The sessions to send at a start, other than the one starting: those that grew since their last send and are not
- * being written to. One quiet for IDLE_MS goes as ended; a fresher one as still going, and the site finishes it when
+ * being written to (a Claude Code session: also its subagents' transcripts, withSubagents). One quiet for IDLE_MS goes as ended; a fresher one as still going, and the site finishes it when
  * nothing more comes. Oldest first, at most CATCH_UP. $running: the computer's mode sends sessions while they run;
  * when it does not, only the sessions turned on for themselves are caught up.
  *
@@ -272,11 +284,24 @@ export function catchUp(site, current, agent = 'claude-code', dir = home(), now 
     return Object.entries(sessions)
         .filter(([id, s]) => id !== current && s.path && !settled(s) && !s.past && (s.agent ?? 'claude-code') === agent)
         .filter(([, s]) => (running ? s.own !== 'off' : s.own === 'on'))
-        .map(([id, s]) => ({ id, file: fileStat(s.path), done: doneWith(s) }))
-        .filter(({ file, done }) => file && file.size > done && now - file.mtimeMs >= BUSY_MS)
+        .map(([id, s]) => ({ id, file: withSubagents(s, fileStat(s.path), doneWith(s)), done: doneWith(s) }))
+        .filter(({ file, done }) => file && (file.size > done || file.subagentsGrew) && now - file.mtimeMs >= BUSY_MS)
         .sort((a, b) => a.file.mtimeMs - b.file.mtimeMs)
         .slice(0, CATCH_UP)
         .map(({ id, file }) => ({ id, final: now - file.mtimeMs >= IDLE_MS }));
+}
+
+/**
+ * A Claude Code session sent before whose own file did not grow, with its subagents (as syncDue): subagentsGrew when
+ * their transcripts wrote since it went, and mtimeMs the latest of its file's and theirs (a subagent at work is the
+ * session being written to). Other sessions as they are.
+ */
+function withSubagents(session, file, done) {
+    if (!file || file.size > done || !session.sent || session.held || (session.agent ?? 'claude-code') !== 'claude-code') return file;
+    const subs = subagentFiles(session.path);
+    const bytes = subs.reduce((n, f) => n + f.size, 0);
+
+    return { ...file, subagentsGrew: bytes > (session.sent.subagents ?? 0), mtimeMs: Math.max(file.mtimeMs, ...subs.map((f) => f.mtimeMs)) };
 }
 
 /** Runs `keepplain <args>` after the hook has returned: the agent never waits for an upload. */

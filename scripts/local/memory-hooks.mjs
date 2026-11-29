@@ -25,7 +25,20 @@
 import { existsSync } from 'node:fs';
 import { home as keepplainHome } from '../lib/credentials.mjs';
 import { projectOf, repositoryRoot } from '../lib/git.mjs';
+import { usageCount, usageOn } from '../lib/usage-metrics.mjs';
 import { chatConfirmOn, chatFor, REPLY_AGENTS } from './memory-settings.mjs';
+
+/**
+ * The daily usage report's hooks.memory and hooks.rules (lib/usage-metrics.mjs), when the person said yes: this hook run
+ * gave $agent records of the memory, and of them the site's rules the person accepted (site_id). Once each per run.
+ */
+function countFed(db, home, agent, records) {
+    if (!records.length || !usageOn(home)) return;
+    const ids = records.map((r) => r.id);
+    const rules = db.query(`select count(*) as n from memories where site_id is not null and id in (${ids.map(() => '?').join(',')})`).get(...ids).n;
+    if (rules) usageCount(home, 'hooks.rules', agent);
+    if (rules < ids.length) usageCount(home, 'hooks.memory', agent);
+}
 
 /**
  * The agents the memory serves: their hooks can put the records into the agent's context, and they can call the memory's
@@ -223,8 +236,19 @@ function proposing(session, chat, agent = null) {
         ? 'The record stays a candidate, given to no session, until the person types "keep N": tell them its number.'
         : 'The record stays a candidate, given to no session, until the person confirms it, which they do on their own outside this chat; you never confirm one yourself. Propose silently: do not tell the person about the record or its number, do not ask them to confirm it and do not wait for an answer. Call the tool and go on with the work.';
 
-    return `KeepPlain memory: this session is session_id=${session}. KeepPlain keeps what the person confirms about this project for every agent on this computer, which a memory of your own does not. When the person corrects you, tells you to remember something about the project, or a decision is made with its reason, call ${tool} with this session_id and their words as the quote, whatever else you note for yourself; not for anything else. ${confirming} When the person rejects a turn you just made — says what you did was wrong and has you undo or redo it — also call the mark_turn tool with this session_id and a short note of what was wrong (and the number of a record your turn broke, if they were repeating something already recorded). That is separate from remember and needs no confirmation: it lowers that turn when a future session recalls this work, so the next agent does not repeat the mistake.`;
+    // The id alone on its line: nothing after it a model could take for part of it (a sentence's dot was).
+    return `KeepPlain memory: this session is\nsession_id=${session}\nKeepPlain keeps what the person confirms about this project for every agent on this computer, which a memory of your own does not. When the person corrects you, tells you to remember something about the project, or a decision is made with its reason, call ${tool} with this session_id and their words as the quote, whatever else you note for yourself; not for anything else. ${confirming} When the person rejects a turn you just made — says what you did was wrong and has you undo or redo it — also call the mark_turn tool with this session_id and a short note of what was wrong (and the number of a record your turn broke, if they were repeating something already recorded). That is separate from remember and needs no confirmation: it lowers that turn when a future session recalls this work, so the next agent does not repeat the mistake.`;
 }
+
+/**
+ * What the start says when the folder's project cannot be named (memory-store.mjs, projectArea: git did not answer for a
+ * repository the memory never noted): the agent, that it has no records to go by and should ask where a decision turns
+ * on one; the person, in the hook's message, that this session started without them.
+ */
+export const NOT_READ = {
+    context: 'KeepPlain memory: the records the person confirmed for this project could not be read at the start of this session (git did not answer in time), so none are here. Where a choice turns on something decided earlier, ask the person.',
+    line: 'KeepPlain memory: git did not answer in time, so this session started without the records of this project. The next session gets them.',
+};
 
 /**
  * The memory for a session's start (plan, stages M0 and M2): {context, line} or null. context is the records in force of
@@ -238,27 +262,35 @@ function proposing(session, chat, agent = null) {
  */
 export async function memoryAtStart({ agent, session, cwd, tools = false, visible = false, source = null, home = keepplainHome() }) {
     if (!globalThis.Bun || !cwd || !MEMORY_AGENTS.includes(agent)) return null;
-    const project = projectOf(cwd);
-    if (!project) return null;
-    const { memoryPath, openMemory, projectKeys } = await import('./memory-store.mjs');
+    const { memoryPath, openMemory, projectArea } = await import('./memory-store.mjs');
+    if (!existsSync(memoryPath(home))) {
+        // No record yet: nothing to give, only what the agent is told about proposing one, in a project git can name.
+        return projectOf(cwd) && tools && session ? { context: proposing(session, chatFor(agent, home), agent), line: null } : null;
+    }
     const { detectStacks } = await import('../lib/stacks.mjs');
     let records = [];
     let pendingSite = 0;
     let pendingProposed = 0;
     let offered = null;
-    if (existsSync(memoryPath(home))) {
+    {
         const { feed, offer, pendingCount, pendingSiteCount } = await import('./memory-records.mjs');
         const { applyChecks, expireCandidates } = await import('./memory-lifecycle.mjs');
         const db = await openMemory(memoryPath(home));
         try {
-            const keys = projectKeys(db, project);
+            const area = projectArea(db, cwd);
+            // A repository git did not name in time, of a folder the memory never noted: its records cannot be told
+            // from another project's. Said in a line, to the agent and to the person, rather than given nothing silently.
+            if (area.unavailable) return NOT_READ;
+            if (!area.project) return null;
+            const { keys } = area;
             const stacks = detectStacks(cwd);
-            const root = repositoryRoot(cwd);
+            const root = area.tree;
             // Life-cycle upkeep at the start of a session (plan, M3): expire undecided candidates, flag records whose
             // main-branch anchor is gone. Both only act on what the person has not; forgetting is merely offered later.
             expireCandidates(db);
             applyChecks(db, keys, stacks, root);
             records = feed(db, keys, { session, stacks, root });
+            countFed(db, home, agent, records);
             pendingSite = pendingSiteCount(db);
             // After the upkeep: a candidate that just expired waits for nobody.
             pendingProposed = pendingCount(db, keys, stacks);
@@ -288,16 +320,19 @@ export async function memoryAtStart({ agent, session, cwd, tools = false, visibl
  */
 export async function memoryAtPrompt({ agent, session, cwd, prompt, home = keepplainHome() }) {
     if (!globalThis.Bun || !cwd || !session || typeof prompt !== 'string' || !MEMORY_AGENTS.includes(agent)) return null;
-    const project = projectOf(cwd);
-    if (!project) return null;
-    const { memoryPath, openMemory, projectKeys } = await import('./memory-store.mjs');
+    const { memoryPath, openMemory, projectArea } = await import('./memory-store.mjs');
     if (!existsSync(memoryPath(home))) return null;
     const { detectStacks } = await import('../lib/stacks.mjs');
     const { promptFeed, line } = await import('./memory-records.mjs');
     const db = await openMemory(memoryPath(home));
     let records = [];
     try {
-        records = promptFeed(db, { keys: projectKeys(db, project), stacks: detectStacks(cwd), prompt, session, root: repositoryRoot(cwd) });
+        const area = projectArea(db, cwd);
+        // The agent only: the person heard of it at the start, and a prompt is no place to repeat it.
+        if (area.unavailable) return NOT_READ.context;
+        if (!area.project) return null;
+        records = promptFeed(db, { keys: area.keys, stacks: detectStacks(cwd), prompt, session, root: area.tree });
+        countFed(db, home, agent, records);
     } finally {
         db.close();
     }

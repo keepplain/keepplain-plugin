@@ -125,7 +125,7 @@ test('the rules are fetched in the background; since M2 the rule text is fed onl
     assert.ok(!JSON.stringify(codex).includes('horizon'));
     const cursor = JSON.parse(await startHook(signedIn, coders(['hook', 'cursor', 'session-start'])));
     assert.ok(!cursor.additional_context.includes('horizon') && !cursor.additional_context.includes('Runs artisan'), 'Cursor gets no rule text');
-    assert.match(cursor.additional_context, /client=cursor_plugin session_id=0b5e2c1a-7d4f-4e2b-9a3c-6f1d8e2b4a70/, 'the attach line still goes');
+    assert.match(cursor.additional_context, /client=cursor_plugin\nsession_id=0b5e2c1a-7d4f-4e2b-9a3c-6f1d8e2b4a70\n/, 'the attach line still goes, the id alone on its line');
     assert.equal(requests.length, 1, 'fetched a moment ago: no new ask');
 });
 

@@ -11,13 +11,50 @@
  *     app began starts with the version that edit went back on, marked rewound: shown, not searched nor counted. A user
  *     turn another session, a subagent, the app or a scheduled task wrote has origin, and the lines the person pasted
  *     into theirs are in pasted: kept as the site reads them;
+ *   - subagents: a Claude Code session's subagents and workflow runs (lib/slim.mjs, SUBAGENTS: the contract), one row
+ *     each in the order the plugin sends them (position): kind subagent | workflow, head (its head as sessionSubagents
+ *     reads it, without its turns: description, type, status, times, task, report, stats, usage), cursor (the session's
+ *     turn that started it: its Agent call; a nested one's, its top subagent's call; a workflow agent's, its run's
+ *     Workflow call; null when no turn names it), its turns (data, packed like the session's, and their number). Not
+ *     the copies of those the session it continues or forked ran (that one's). They are the session's: kept, pruned and
+ *     cleared with it. sessions.sub_stats: the viewer's numbers with them (transcriptStats with subagents: calls and
+ *     files of the whole session, how many of them the subagents');
  *   - passages: where each passage of about 3000 characters lies in the turns, not its text (it is rebuilt from the
- *     turns); passage_words: its stems for search (words.mjs), contentless;
+ *     turns); agent: a subagent's passage, in its turns (null: the session's own); passage_words: its stems for search
+ *     (words.mjs), contentless;
  *   - title_words: the stems of the name the agent gave it and its first prompt, by the session's rowid;
- *   - changes: the files it changed and the commits it made, at their turn (changes.mjs);
+ *   - changes: the files it changed and the commits it made, at their turn (changes.mjs); agent: a subagent made it, at
+ *     the session's turn that started that subagent (subagents.cursor); basis, before, unconfirmed: the change's own
+ *     marks (lib/slim.mjs FileChange: basis "call", taken from the call's input, as a subagent's edits are; before
+ *     "unknown", a file written over whose old content is not known; unconfirmed 1, the tool's answer did not say it
+ *     applied);
  *   - tasks: the pieces of work sessions are grouped into (tasks.mjs);
  *   - usage: the tokens its model calls spent (lib/usage.mjs, as the site counts them), per hour and model: the app's
- *     statistics (serve-storage.mjs);
+ *     statistics (serve-storage.mjs). cache_write_5m and cache_write_1h are the part of cache_write the agent gave a
+ *     lifetime; above is the model's long-context threshold in the price table the counting had (null: none), split
+ *     whether the calls past it were told apart (1: the long_* counts are those calls', a part of the others; 0: the
+ *     agent's file gives no calls, Hermes's totals, or there was no threshold). A session counted at another threshold
+ *     than the table's now is counted again from its file at the next run of everything (index.mjs, recountUsage).
+ *     subagent 1: the calls of its Claude Code subagents (lib/subagents.mjs), rows of their own beside the session's;
+ *     sessions.sub_bytes, the size of their transcripts when read (with subagents, their number): a session whose file
+ *     changed within a day is read again when they grew, its subagents still at work;
+
+ *   - which session started which (children.mjs). What a session's own file says, kept on it as read: launcher (the
+ *     session its file names as the one that ran it: a Codex subagent's parent thread, the Claude Code session in whose
+ *     scratchpad a program ran it) and launcher_kind; spawned (1: its first message says another session started it,
+ *     without saying which); subagents (how many subagent transcripts Claude Code keeps beside it: their work is in its
+ *     turns, they are no sessions of the index); session_starts (the Claude app's ids, local_… and task_…, the results
+ *     of its start_session and hand_off_to_session calls name, with the turn of each). app_sessions: the Claude app's
+ *     records of its conversations (a conversation is local_…, its Claude Code sessions are its cli sessions; parent:
+ *     the conversation that started it, task: the id the start was proposed under), ids and times only. From these,
+ *     after every run that read something, the link (linkSessions): parent (the index's session that started this one,
+ *     null when none did or it is not in the index), parent_kind (session | subagent | program; set with parent null
+ *     when one started it but the index does not have it), parent_cursor (its turn that did), root (the top of its
+ *     tree: itself when nothing in the index started it). app_sessions is a copy of the app's records, not of the
+ *     sessions' files: kept through a rebuild in place and "Clear" (a record the app removed since keeps its link), not
+ *     through a change of schema;
+ *   - index_meta: the note that an update of the program changed the schema and emptied the index (upgradeOf), until a
+ *     run of everything read it all again; the processes that open the index start that run (index.mjs, startUpgrade);
  *   - session_links: the sessions an agent attached to a task (attach_session_to_task). Nothing in the agents' files says
  *     so, so they are kept through everything that empties the index: a rebuild in place (clearIndex), the app's
  *     "Clear", and a change of schema (openStore carries them over).
@@ -38,8 +75,49 @@ import { dirname, join } from 'node:path';
  * the version an edit in the Claude app went back on is kept at the start of the session the edit began, marked rewound.
  * 6: who wrote a user turn (origin) and the lines the person pasted (pasted) are kept in its turns; a session's prompts
  * and messages from other sessions are counted, and its first_prompt is the viewer's title (first_from: what it is).
+ * 7: the tokens in the site's counts of 28.11.2026 (lib/usage.mjs): the cache written for five minutes and for an hour,
+ * and the calls past the model's long-context threshold, with the threshold they were told apart by.
+ * 8: a Claude Code session read before the one it continues is read again once that one is read, though it was read with
+ * another predecessor (before, only one read with none was): what it copied, its turns and its tokens, is that one's.
+ * 9: which session started which (children.mjs): what each session's file says of it (launcher, spawned, session_starts,
+ * subagents), the Claude app's records of its conversations (app_sessions), and the link made of them (parent, root).
+ * 10: lib/turns.mjs of 28.11.2026: a stop ("[Request interrupted by user]") is a turn of its own, never merged with the
+ * prompt beside it, and a session of one turn (a prompt never answered) keeps it (transcriptTurns {fewest: 1}). The
+ * words' index keeps "_" inside a word (tokenchars): tool_use_id is one word, as words.mjs makes it, its parts beside it;
+ * before, the tokenizer cut it, and the search for it found "tool-use-id" and {"type":"tool_use","id":…} too. The
+ * note of an update (index_meta), read again by a run of everything. A Claude Code session's subagents' tokens are its
+ * own (usage.subagent), and their transcripts' size tells whether it changed (sub_bytes).
+ * 11: a Claude Code session's subagents' conversations (subagents), read as the plugin sends them (lib/slim.mjs,
+ * SUBAGENTS), searched (passages.agent) and their edits among its changes (changes.agent); an Agent call's turn names
+ * the subagent it started (sub), a Workflow call's result its run (run).
+ * 12: a Claude Code session the Claude app went on with after compacting the conversation is read as the continuation
+ * of the one the app ran before it (app_sessions): its copies of that one's last lines start nowhere near that one's
+ * first line, so the family by first line missed it, and their tokens, prompts and passages were counted twice (on the
+ * owner's machine 30 conversations, 1.69 billion tokens).
+ * 13: lib/slim.mjs of 29.11.2026: a subagent's edits are taken from its calls' input (its transcripts never hold the
+ * tool's result object), marked basis "call", with before "unknown" for a file written over and unconfirmed when the
+ * answer did not say it applied; kept on its turns and among the session's changes (changes.basis, before,
+ * unconfirmed). Before, a subagent's edit was no change at all.
+ * 14: lib/turns.mjs of 29.11.2026: only an Agent or Task call (or its result) carries sub, and only the Workflow call
+ * that began a run carries run (before, a result naming a subagent was paired with another call, and the later calls
+ * about a run named it too): where a subagent stands (subagents.cursor) follows; and a head says when its report came
+ * (report_at, beside report_cursor).
+ * 15: lib/slim.mjs and lib/turns.mjs of 29.11.2026: a fork (agentType fork) is kept without the copy of its parent's
+ * conversation it began with (fork {call, copied} on its head; its turns, passages and tokens its own); a head says
+ * how many turns the renderer counts (turn_count) and whether no call starts it (unplaced, by unplacedSubagents: then
+ * its cursor is null, not its top subagent's call).
+ * 16: lib/slim.mjs of 29.11.2026: the agents of an older workflow run, whose files name none of them, are labelled
+ * "<the first line of the task> · #k" where their names would be alike (nameRunAgents), and a run's id is on the first
+ * answer of the session that gives it only (the call that began it, or resumed it where it did not begin): its block
+ * stands there (unplacedSubagents, subagents.cursor), and the later calls about it name nothing.
+ * 17: lib/turns.mjs of 29.11.2026: where a block stands (spawnedIn) is found by the kind of call an answer names, not
+ * by the order of the answers: a call left without an answer no longer shifts the pairs (on the owner's machine a run
+ * fell among those no call starts so): subagents.cursor and unplaced follow.
+ * 18: lib/slim.mjs of 29.11.2026: a stopped subagent's head says when (stopped: the TaskStop call's time, or the
+ * notification's), and the index adds in which of the person's prompts (stopped.prompt); a fork's model is its own
+ * (from its answers, not "inherit") and its task is without the <fork-boilerplate> wrapping.
  */
-export const SCHEMA = 6;
+export const SCHEMA = 18;
 
 /** contentless_delete, which the passages' index needs, came in SQLite 3.43 (macOS 14's own). */
 const OLDEST_SQLITE = [3, 43, 0];
@@ -72,11 +150,38 @@ create table if not exists sessions (
     maybe_task text,
     task_score real,
     redacted integer not null default 0,
-    home_paths integer not null default 0
+    home_paths integer not null default 0,
+    launcher text,
+    launcher_kind text,
+    spawned integer not null default 0,
+    subagents integer not null default 0,
+    sub_bytes integer not null default 0,
+    sub_stats text,
+    parent text,
+    parent_kind text,
+    parent_cursor integer,
+    root text
 );
 create index if not exists sessions_project on sessions(project, started_at);
 create index if not exists sessions_task on sessions(task);
 create index if not exists sessions_first_uuid on sessions(first_uuid);
+create index if not exists sessions_parent on sessions(parent);
+create index if not exists sessions_root on sessions(root);
+create table if not exists session_starts (
+    session text not null references sessions(id) on delete cascade,
+    ref text not null,
+    cursor integer
+);
+create index if not exists session_starts_ref on session_starts(ref);
+create index if not exists session_starts_session on session_starts(session);
+create table if not exists app_sessions (
+    id text primary key,
+    sessions text not null,
+    parent text,
+    task text,
+    created_at integer,
+    read_at integer not null
+);
 create table if not exists session_uuids (
     session text primary key references sessions(id) on delete cascade,
     data blob not null
@@ -85,15 +190,27 @@ create table if not exists turns (
     session text primary key references sessions(id) on delete cascade,
     data blob not null
 );
+create table if not exists subagents (
+    session text not null references sessions(id) on delete cascade,
+    id text not null,
+    kind text not null,
+    position integer not null,
+    cursor integer,
+    head text not null,
+    turns integer not null default 0,
+    data blob,
+    primary key (session, kind, id)
+);
 create table if not exists passages (
     id integer primary key,
     session text not null references sessions(id) on delete cascade,
     position integer not null,
-    offsets text not null
+    offsets text not null,
+    agent text
 );
 create index if not exists passages_session on passages(session, position);
-create virtual table if not exists passage_words using fts5(stems, content = '', contentless_delete = 1, tokenize = 'unicode61 remove_diacritics 2');
-create virtual table if not exists title_words using fts5(stems, content = '', contentless_delete = 1, tokenize = 'unicode61 remove_diacritics 2');
+create virtual table if not exists passage_words using fts5(stems, content = '', contentless_delete = 1, tokenize = "unicode61 remove_diacritics 2 tokenchars '_'");
+create virtual table if not exists title_words using fts5(stems, content = '', contentless_delete = 1, tokenize = "unicode61 remove_diacritics 2 tokenchars '_'");
 create table if not exists changes (
     id integer primary key,
     session text not null references sessions(id) on delete cascade,
@@ -104,7 +221,11 @@ create table if not exists changes (
     cursor integer,
     request_cursor integer,
     request text,
-    turn_at integer
+    turn_at integer,
+    agent text,
+    basis text,
+    before text,
+    unconfirmed integer not null default 0
 );
 create index if not exists changes_value on changes(kind, value);
 create index if not exists changes_session on changes(session);
@@ -115,8 +236,20 @@ create table if not exists usage (
     input integer not null default 0,
     output integer not null default 0,
     cache_read integer not null default 0,
-    cache_write integer not null default 0
+    cache_write integer not null default 0,
+    cache_write_5m integer not null default 0,
+    cache_write_1h integer not null default 0,
+    above integer,
+    split integer not null default 0,
+    long_input integer not null default 0,
+    long_output integer not null default 0,
+    long_cache_read integer not null default 0,
+    long_cache_write integer not null default 0,
+    long_cache_write_5m integer not null default 0,
+    long_cache_write_1h integer not null default 0,
+    subagent integer not null default 0
 );
+create index if not exists usage_model on usage(model, above, split);
 create index if not exists usage_hour on usage(hour);
 create index if not exists usage_session on usage(session);
 create table if not exists session_links (
@@ -125,6 +258,10 @@ create table if not exists session_links (
     task text not null,
     continues text,
     at integer not null
+);
+create table if not exists index_meta (
+    key text primary key,
+    value text
 );
 create table if not exists tasks (
     id text primary key,
@@ -171,7 +308,9 @@ export async function openStore(file, { readonly = false } = {}) {
     }
     mkdirSync(dirname(file), { recursive: true });
     const db = new Database(file, { create: true });
-    db.exec('pragma journal_mode = wal; pragma synchronous = normal; pragma busy_timeout = 5000; pragma foreign_keys = on;');
+    // The wait first: setting the journal takes a lock, and another process opening or writing the index at that moment
+    // (a hook, `serve`, a run that is closing) made it fail at once (SQLITE_BUSY) instead of waiting.
+    db.exec('pragma busy_timeout = 5000; pragma journal_mode = wal; pragma synchronous = normal; pragma foreign_keys = on;');
     const version = db.query('pragma user_version').get().user_version;
     let rebuilt = false;
     if (version !== SCHEMA) {
@@ -179,10 +318,18 @@ export async function openStore(file, { readonly = false } = {}) {
         // are in no file of theirs: carried over.
         db.transaction(() => {
             const links = keptLinks(db);
-            drop(db, [...BUILT, 'session_links']);
+            const before = version !== 0 ? sessionCount(db) : 0;
+            drop(db, [...BUILT, 'session_links', 'app_sessions', 'index_meta']);
             db.exec(TABLES);
             const insert = db.query('insert or ignore into session_links (session, client, task, continues, at) values (?, ?, ?, ?, ?)');
             for (const l of links) insert.run(l.session, l.client ?? null, l.task, l.continues ?? null, l.at ?? 0);
+            // An index of another schema (an update of the program): what it held is to be read again, all of it. Noted
+            // until a run of everything ends (upgradeOf): the process that opened it starts that run (index.mjs,
+            // startUpgrade), and the app is told the index is rebuilt after an update meanwhile.
+            if (version !== 0) {
+                const note = db.query('insert into index_meta (key, value) values (?, ?)');
+                note.run('upgrade', JSON.stringify({ from: version, to: SCHEMA, at: Date.now(), sessions_before: before }));
+            }
             db.exec(`pragma user_version = ${SCHEMA}`);
         })();
         rebuilt = version !== 0;
@@ -193,8 +340,51 @@ export async function openStore(file, { readonly = false } = {}) {
     return { db, rebuilt };
 }
 
+/** How many sessions an index of any schema holds (0 when it has no such table). */
+function sessionCount(db) {
+    try {
+        return db.query('select count(*) as n from sessions').get().n;
+    } catch {
+        return 0;
+    }
+}
+
+/**
+ * Whether the index waits to be read again after an update changed its schema: {from, to, at, sessions_before} (the
+ * schema it had, this one, when it was emptied, how many sessions it held then), or null. With a file's path: also an
+ * index no process of this program opened yet (its schema is another; from is that one, at null), read without opening
+ * it for writing.
+ */
+export async function upgradeOf(dbOrFile) {
+    if (typeof dbOrFile !== 'string') return upgradeNote(dbOrFile);
+    const { Database } = await import('bun:sqlite');
+    let db;
+    try {
+        db = new Database(dbOrFile, { readonly: true });
+        const version = db.query('pragma user_version').get().user_version;
+        if (version !== SCHEMA) return version === 0 ? null : { from: version, to: SCHEMA, at: null, sessions_before: sessionCount(db) };
+        return upgradeNote(db);
+    } catch {
+        return null;
+    } finally {
+        db?.close();
+    }
+}
+
+function upgradeNote(db) {
+    try {
+        const row = db.query("select value from index_meta where key = 'upgrade'").get();
+        return row ? JSON.parse(row.value) : null;
+    } catch {
+        return null;
+    }
+}
+
+/** The index read again after its update: the note goes (a run of everything that ended, index.mjs). */
+export const upgraded = (db) => db.query("delete from index_meta where key = 'upgrade'").run();
+
 /** What the index builds from the sessions' files: everything but the agents' links. */
-const BUILT = ['usage', 'turns', 'session_uuids', 'passages', 'changes', 'sessions', 'tasks', 'passage_words', 'title_words'];
+const BUILT = ['usage', 'turns', 'subagents', 'session_uuids', 'session_starts', 'passages', 'changes', 'sessions', 'tasks', 'passage_words', 'title_words'];
 
 /**
  * The agents' links of an index of any schema, by the columns every schema had (session, task) and those it has of the

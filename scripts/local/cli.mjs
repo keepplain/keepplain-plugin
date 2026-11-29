@@ -4,7 +4,9 @@
  *   keepplain index [--rebuild] [--wait=<s>]   reads the sessions changed since the last run (all of them again with
  *                                           --rebuild, which empties the index in place: other processes hold the file
  *                                           open); --wait: for another run's lock, up to that many seconds
- *   keepplain index --session=<id> --agent=<agent>   one session: what the agents' hooks start in the background
+ *   keepplain index --session=<id> --agent=<agent>   one session: what the agents' hooks start in the background; while
+ *                                           another run holds the index, it is left to that run ({busy, queued}), and
+ *                                           after an update emptied the index, it starts the run that reads it again
  *   keepplain index status                  sessions, tasks, size on disk, and what the last or running run did
  *   keepplain index pending                 how many sessions on this computer the index has not read yet, or read
  *                                           before they changed (it lists every agent's folders: seconds)
@@ -123,7 +125,7 @@ export async function main(args, { json = false, home = keepplainHome(), Failure
         return out({ enabled: localOn(home) }, 'The agents\' KeepPlain server follows the local index setting.');
     }
 
-    const { available, dbPath, openStore } = await import('./store.mjs');
+    const { available, dbPath, openStore, upgradeOf } = await import('./store.mjs');
     const ready = await available();
     if (!ready.ok) throw new Failure(ready.why);
 
@@ -135,9 +137,15 @@ export async function main(args, { json = false, home = keepplainHome(), Failure
         const agents = opened ? opened.db.query('select agent, count(*) as n from sessions group by agent order by n desc').all() : [];
         opened?.db.close();
         const bytes = ['', '-wal', '-shm'].reduce((n, suffix) => n + (statSync(`${file}${suffix}`, { throwIfNoEntry: false })?.size ?? 0), 0);
-        const data = { enabled: localOn(home), file, bytes, ...counts, agents, run: indexState(home), sqlite: ready.version };
+        // An index an update of the program emptied, or one of another schema nothing of this version opened yet: it is
+        // (or will be, at the next hook, `serve` or `keepplain index`) read again from the sessions' files.
+        const upgrade = existsSync(file) ? await upgradeOf(file) : null;
+        const data = { enabled: localOn(home), file, bytes, ...counts, agents, run: indexState(home), upgrade, sqlite: ready.version };
         return out(data, [
             `Local index: ${file} (${(bytes / 1e6).toFixed(1)} MB), ${data.enabled ? 'kept up to date by the agents' : 'not updated by the agents (keepplain index on)'}.`,
+            ...(upgrade ? [upgrade.at === null
+                ? `The index was made by another version of KeepPlain (schema ${upgrade.from}, this one reads ${upgrade.to}): it is read again from the sessions' files at the next run (keepplain index).`
+                : `The index is being read again after an update of KeepPlain (schema ${upgrade.from} to ${upgrade.to}; it held ${upgrade.sessions_before} sessions).`] : []),
             `${counts.sessions} sessions in ${counts.tasks} tasks${agents.length ? ` (${agents.map((a) => `${a.agent} ${a.n}`).join(', ')})` : ''}.`,
             data.run ? `Last run: ${data.run.status}, ${data.run.done ?? 0}/${data.run.total ?? 0} looked at, ${data.run.indexed ?? 0} read${data.run.failed ? `, ${data.run.failed} failed (${data.run.last_error})` : ''}.` : 'Not built yet: keepplain index',
         ].join('\n'));
@@ -149,7 +157,7 @@ export async function main(args, { json = false, home = keepplainHome(), Failure
     }
     if (what !== undefined && what !== 'run' && what !== 'prune') throw new Failure(`index takes on, off, status, pending, refresh, prune, or nothing: not "${what}".`);
 
-    const { indexAll, pruneOld } = await import('./index.mjs');
+    const { indexAll, pruneOld, startUpgrade } = await import('./index.mjs');
     const wait = Number(option('wait') ?? 0);
     if (!Number.isFinite(wait) || wait < 0) throw new Failure('--wait is a number of seconds.');
     if (what === 'prune') {
@@ -166,7 +174,9 @@ export async function main(args, { json = false, home = keepplainHome(), Failure
         sessions = [{ agent, id, path }];
     }
     const result = await indexAll({ home, sessions, rebuild: args.includes('--rebuild'), wait: wait * 1000, onSession: json ? (s, state) => state.done % 50 === 0 && console.log(JSON.stringify({ event: 'progress', done: state.done, total: state.total })) : null });
-    if (result.busy) return out({ busy: true }, 'Another index run is going on; this one stops here.');
+    // An agent's hook that met an index an update emptied (store.mjs, upgradeOf) starts the run that reads it all again.
+    if (sessions) await startUpgrade(home);
+    if (result.busy) return out({ busy: true, ...(result.queued ? { queued: true } : {}) }, result.queued ? 'Another index run is going on; it reads this session when it ends.' : 'Another index run is going on; this one stops here.');
 
     return out(result, `${result.indexed} sessions read, ${result.unchanged} unchanged${result.failed ? `, ${result.failed} failed` : ''}, in ${Math.round(result.ms / 1000)} s.`);
 }

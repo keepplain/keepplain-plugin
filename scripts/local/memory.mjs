@@ -17,7 +17,8 @@ import { detectStacks } from '../lib/stacks.mjs';
 import { requestOf } from './changes.mjs';
 import { passageText, sessionOfPassage } from './index.mjs';
 import { markAt, observe, verdict } from './memory-marks.mjs';
-import { knowledge as activeKnowledge } from './memory-records.mjs';
+import { knowledge as activeKnowledge, sessionProblem } from './memory-records.mjs';
+import { sessionPath } from '../lib/sessions.mjs';
 import { projectKeys } from './memory-store.mjs';
 import { readable, WITHHELD } from './safety.mjs';
 import { unpackTurns } from './store.mjs';
@@ -76,6 +77,24 @@ export function turnsOf(db, id) {
 }
 
 /**
+ * A subagent of session $id (store.mjs, subagents): {id, kind, cursor, head, turns} with its turns unpacked, or null.
+ * Kept like a session's turns (turnsOf), under "<session> <agent>".
+ */
+export function subagentOf(db, id, agent) {
+    const version = db.query('pragma data_version').get().data_version;
+    let kept = turnsCaches.get(db);
+    if (!kept || kept.version !== version) turnsCaches.set(db, (kept = { version, turns: new Map() }));
+    const key = `${id} ${agent}`;
+    if (!kept.turns.has(key)) {
+        const row = db.query("select id, kind, cursor, head, data from subagents where session = ? and id = ? and kind = 'subagent'").get(id, agent);
+        if (kept.turns.size > 64) kept.turns.delete(kept.turns.keys().next().value);
+        kept.turns.set(key, row ? { id: row.id, kind: row.kind, cursor: row.cursor, head: JSON.parse(row.head), turns: row.data ? unpackTurns(row.data) : [] } : null);
+    }
+
+    return kept.turns.get(key);
+}
+
+/**
  * search_my_work: {status, tasks, words_matched, choice_required, next_cursor, scope, personal_history_enabled}. Args as
  * the site's: query, project_key, task_id, scope (project|all), paths, commit, agent_sessions, subject, cursor, limit.
  * $show is what the texts shown go through: for an agent, readable (safety.mjs); the app shows its person their own
@@ -94,7 +113,9 @@ export function search(db, args = {}, { memory = null, cwd = null, show = readab
     const offset = Math.max(0, Math.min(10000, Number(args.cursor ?? 0)));
 
     // "Why was this changed": only the sessions behind the file or commit, the words (if any) among them.
-    const changes = byCommit || args.paths?.length ? changesBehind(db, args, byId, show) : null;
+    // The files the paths name, as kept or by their end (resolvePaths), within the project when the search is.
+    const resolved = args.paths?.length ? resolvePaths(db, args.paths, { project: inProject ? key : null }) : null;
+    const changes = byCommit || args.paths?.length ? changesBehind(db, { ...args, resolved: resolved ?? [] }, byId, show) : null;
     const behind = changes ? new Set(Object.keys(changes)) : null;
     const eligible = (s) => allowed(s) && (!behind || behind.has(s.id));
 
@@ -186,7 +207,9 @@ export function search(db, args = {}, { memory = null, cwd = null, show = readab
         return seen.get(s.id);
     };
     const coveredTurns = (passageIdValue) => {
-        const row = db.query('select offsets from passages where id = ?').get(passageIdValue);
+        const row = db.query('select session, offsets, agent from passages where id = ?').get(passageIdValue);
+        // A subagent's passage: the session's turn that started it is where it stands in the session.
+        if (row?.agent) return [subagentOf(db, row.session, row.agent)?.cursor ?? null];
 
         return [...new Set(JSON.parse(row?.offsets ?? '[]').map((o) => o[1]))];
     };
@@ -244,6 +267,8 @@ export function search(db, args = {}, { memory = null, cwd = null, show = readab
         tasks: cards,
         ...(words.length ? { words_matched: partial ? 'all_but_one' : 'all' } : String(args.query ?? '').trim() ? { words_matched: 'none' } : {}),
         choice_required: cards.length > 1 || more, next_cursor: more ? String(offset + limit) : null, scope: inProject ? 'project' : 'all', personal_history_enabled: true,
+        // Each path given and the files it named: more than one when a name or the end of a path fits files elsewhere.
+        ...(resolved ? { paths: resolved.map((r) => ({ given: r.given, found: r.paths, files: r.paths.map((path) => fileSessions(db, path, byId, allowed)) })) } : {}),
     };
 }
 
@@ -268,13 +293,44 @@ function knowledgeSection(memory, cwd) {
  * sessions its Agent-Session trailer names, with its title as subject), or paths alone. Per session: {path, commit, op,
  * cursor, times, request, found_by, own}.
  */
+/**
+ * The files of the index a path the person or an agent gave names ($paths, as typed): [{given, paths: [as kept]}]. The
+ * index keeps a file by its path from its repository's root ("topics/13/frames/scenes_a.py"). Exact first: the path as
+ * kept. Else, with $tail, by whole parts at its end: the name alone ("scenes_a.py"), its last parts
+ * ("frames/scenes_a.py"), or a longer path that ends with the kept one (an absolute path, the repository's folder
+ * before it); backslashes as slashes. Never a piece of a part: "a.py" is no "scenes_a.py". Several files may fit a
+ * name, in other folders or other repositories: all of them, for the screen to tell apart. $project: only the changes
+ * of its sessions.
+ */
+export function resolvePaths(db, paths, { tail = true, project = null } = {}) {
+    const inProject = project ? ' and session in (select id from sessions where project = ?)' : '';
+    const binds = project ? [project] : [];
+    const exact = db.query(`select distinct value from changes where kind = 'file' and value = ?${inProject}`);
+    const ends = db.query(`select distinct value from changes where kind = 'file' and (substr(value, -length(?1) - 1) = '/' || ?1 or substr(?2, -length(value) - 1) = '/' || value)${project ? ' and session in (select id from sessions where project = ?3)' : ''} order by value`);
+
+    return paths.map((given) => {
+        const typed = String(given).trim().replace(/\\/g, '/').replace(/\/+/g, '/');
+        const kept = typed.replace(/^(\.\/)+/, '').replace(/^\/+/, '');
+        if (!kept) return { given, paths: [] };
+        const same = exact.all(kept, ...binds).map((r) => r.value);
+        if (same.length || !tail) return { given, paths: same };
+        // An absolute path, or one from above the repository: the kept path is the end of it.
+        return { given, paths: ends.all(kept, typed, ...binds).map((r) => r.value) };
+    });
+}
+
 export function changesBehind(db, args, byId, show = readable) {
     const found = {};
     const describe = (row, extra) => ({
         path: row?.kind === 'file' ? row.value : null, commit: row?.kind === 'commit' ? row.value : args.commit?.toLowerCase() ?? null, op: row?.op ?? null, cursor: row?.cursor ?? null,
-        times: null, request: row && row.request_cursor !== null ? { cursor: row.request_cursor, text: show(row.request ?? '') } : null, ...extra,
+        times: null, request: row && row.request_cursor !== null ? { cursor: row.request_cursor, text: show(row.request ?? '') } : null,
+        // A subagent made it (at the session's turn that started it), and the change's own marks (changes.mjs).
+        ...(row?.agent ? { subagent: row.agent } : {}), ...(row?.basis ? { basis: row.basis } : {}), ...(row?.before ? { before: row.before } : {}), ...(row?.unconfirmed ? { unconfirmed: true } : {}),
+        ...extra,
     });
-    const paths = (args.paths ?? []).map((p) => String(p).replace(/\\/g, '/').replace(/^(\.\/)+/, '').replace(/^\/+/, ''));
+    // The files the paths name (resolvePaths): as kept, or by their end; blame gives git's paths and takes them as kept.
+    const resolved = args.resolved ?? resolvePaths(db, args.paths ?? [], { tail: args.match !== 'exact', project: args.project ?? null });
+    const paths = [...new Set(resolved.flatMap((r) => r.paths))];
     const lastEdit = (session) => (paths.length ? db.query(`select * from changes where session = ? and kind = 'file' and value in (${paths.map(() => '?').join(',')}) order by cursor desc limit 1`).get(session, ...paths) : null);
     if (args.commit) {
         const sha = String(args.commit).toLowerCase();
@@ -291,9 +347,15 @@ export function changesBehind(db, args, byId, show = readable) {
         found[id] = describe(row, { found_by: 'agent_session', own: Boolean(call || row?.own) });
     }
     if (!args.commit && !args.agent_sessions?.length && paths.length) {
+        // Its change is its last edit of them; files, its last edit of each (two files of one name both, by path).
+        const files = {};
         for (const row of db.query(`select * from changes where kind = 'file' and value in (${paths.map(() => '?').join(',')}) order by cursor`).all(...paths)) {
             const own = Boolean(row.own) || Boolean(found[row.session]?.own);
+            (files[row.session] ??= {})[row.value] = describe(row, { own: Boolean(row.own) });
             found[row.session] = describe(row, { found_by: 'path', own });
+        }
+        for (const [session, byPath] of Object.entries(files)) {
+            found[session].files = Object.values(byPath).map(({ path, op, cursor, own, subagent, basis, before, unconfirmed }) => ({ path, op, cursor, own, ...(subagent ? { subagent } : {}), ...(basis ? { basis } : {}), ...(before ? { before } : {}), ...(unconfirmed ? { unconfirmed } : {}) }));
         }
     }
 
@@ -309,23 +371,60 @@ function sameSubject(a, key) {
     return short === long || (short.length >= 12 && long.startsWith(short));
 }
 
+/**
+ * A subagent's name as the site's renderer gives it (transcriptHtml.ts subagentName, which the plugin does not sync: the
+ * same rule, kept here): its description, else its label (a workflow agent's, or the sender's "<task> · #k"), else the
+ * first line of its task up to 80 characters, else "Subagent".
+ */
+export function subagentName(head) {
+    if (head?.description) return head.description;
+    if (head?.label) return head.label;
+    const line = (String(head?.task ?? '').split('\n').find((l) => l.trim() !== '') ?? '').trim().replace(/`/g, '').replace(/\s+/g, ' ');
+    if (line) return line.length > 80 ? `${line.slice(0, 80).trimEnd()}…` : line;
+
+    return 'Subagent';
+}
+
+/** How many sessions a file found by a path brings with it (fileSessions); more says how many it has beyond. */
+const FILE_SESSIONS = 50;
+
+/**
+ * The sessions that changed file $path (as kept), those the search may show ($allowed), the newest first: [{session_id,
+ * task, cursor, op, own, subagent?}] up to FILE_SESSIONS, each at its last edit of the file. {path, sessions, more}.
+ */
+function fileSessions(db, path, byId, allowed) {
+    const last = new Map();
+    for (const row of db.query("select session, cursor, op, own, agent from changes where kind = 'file' and value = ? order by cursor").all(path)) last.set(row.session, row);
+    const all = [...last].map(([id, row]) => ({ s: byId.get(id), row })).filter(({ s }) => allowed(s)).sort((a, b) => b.s.at - a.s.at);
+
+    return {
+        path,
+        sessions: all.slice(0, FILE_SESSIONS).map(({ s, row }) => ({ session_id: s.id, task: s.task, cursor: row.cursor, op: row.op, own: Boolean(row.own), ...(row.agent ? { subagent: row.agent } : {}) })),
+        more: Math.max(0, all.length - FILE_SESSIONS),
+    };
+}
+
 /** SessionSearch::locate: where in a passage the words are, as the turn and the offset in it, and the text there. */
 function locate(db, sessionId, passageIdValue, words, show = readable) {
-    const row = db.query('select offsets from passages where id = ?').get(passageIdValue);
-    const turns = turnsOf(db, sessionId);
+    const row = db.query('select offsets, agent from passages where id = ?').get(passageIdValue);
+    const sub = row?.agent ? subagentOf(db, sessionId, row.agent) : null;
+    const turns = sub ? sub.turns : turnsOf(db, sessionId);
     const offsets = JSON.parse(row?.offsets ?? '[]');
     const text = passageText(turns, offsets);
     const lower = text.toLowerCase();
     const found = [];
     words.forEach((word, i) => {
         const terms = [word.word, ...word.stems, ...(word.word.length > 5 ? [word.word.slice(0, Math.max(4, word.word.length - 3))] : [])].filter((t) => t.length >= 2);
-        for (const term of new Set(terms)) for (let from = 0, n = 0, at; n < 20 && (at = lower.indexOf(term, from)) >= 0; n++, from = at + 1) found.push([at, i]);
+        for (const term of new Set(terms)) for (let from = 0, n = 0, at; n < 20 && (at = lower.indexOf(term, from)) >= 0; n++, from = at + 1) found.push([at, i, term === word.word]);
     });
     found.sort((a, b) => a[0] - b[0]);
+    // The place with the most of the words; of two, the one where more of them are as typed: a file's name whole
+    // ("transcriptTurns.ts"), not its parts apart ("…sessionUsage.ts…").
     let [anchor, most] = [0, 0];
     for (const [at] of found) {
-        const count = new Set(found.filter(([f]) => f >= at && f < at + SNIPPET - LEAD).map(([, i]) => i)).size;
-        if (count > most) [anchor, most] = [at, count];
+        const near = found.filter(([f]) => f >= at && f < at + SNIPPET - LEAD);
+        const score = new Set(near.map(([, i]) => i)).size * 2 + new Set(near.filter(([, , whole]) => whole).map(([, i]) => i)).size;
+        if (score > most) [anchor, most] = [at, score];
     }
     let [start, cursor, inTurn, , role] = offsets[0] ?? [0, 0, 0, 0, 'unknown'];
     let end = text.length;
@@ -339,8 +438,19 @@ function locate(db, sessionId, passageIdValue, words, show = readable) {
     const from = Math.max(start, anchor - LEAD);
     const length = Math.min(SNIPPET, end - from);
 
+    const shown = show(`${from > start ? '…' : ''}${text.slice(from, from + length).trim()}${from + length < end ? '…' : ''}`);
+    // In a subagent's conversation: the excerpt stands at the session's turn that started it (cursor, from its start),
+    // and says whose it is and where in its turns (subagent); a user turn there is its task or its lead's message.
+    if (sub) {
+        const label = subagentName(sub.head);
+        // One no call starts (unplaced: subagentRows) is drawn after the session's last turn, with the others no call
+        // names: that turn, and unplaced, rather than another turn of the session.
+        const lost = sub.cursor === null;
+        const at = lost ? Math.max(0, turnsOf(db, sessionId).length - 1) : sub.cursor;
+        return { cursor: at, text_offset: 0, role, subagent: { id: sub.id, description: show(label), cursor, text_offset: inTurn + from - start, ...(lost ? { unplaced: true } : {}) }, text: shown };
+    }
     // A user turn someone else wrote says whose it is, as an excerpt of the session does (whose).
-    return { cursor, text_offset: inTurn + from - start, role, ...whose(turns[cursor]), text: show(`${from > start ? '…' : ''}${text.slice(from, from + length).trim()}${from + length < end ? '…' : ''}`) };
+    return { cursor, text_offset: inTurn + from - start, role, ...whose(turns[cursor]), text: shown };
 }
 
 /**
@@ -481,10 +591,47 @@ export function excerpt(db, sessionId, { cursor = 0, limit = 5, textOffset = 0 }
  * attach_session_to_task: the current session goes into the task, now and whenever the index groups again (tasks.mjs
  * keeps an agent's link like a certain one); $continues, the task's session it picks the work up from.
  */
-export function attach(db, { task_id: taskId, client, session_id: sessionId, continues = null }) {
+/** A session whose file changed within this long is one going on now (attach). */
+export const LIVE_MS = 12 * 3_600_000;
+
+/** The agent of a client as the KeepPlain line names it (claude_plugin, codex_plugin, …), or null. */
+const agentOfClient = (client) => {
+    const name = String(client ?? '').toLowerCase().replace(/_plugin$/, '');
+    if (name === 'claude' || name === 'claude-code') return 'claude-code';
+
+    return ['codex', 'cursor', 'pi', 'antigravity'].includes(name) ? name : null;
+};
+
+/**
+ * attach_session_to_task: the agent links the session it runs in to the task the person chose to continue. What it
+ * may not do (the person's decisions win, plan section 6):
+ *   - attach a session to a task the person said it is not part of ($choices, taskChoices: their "no" in the app);
+ *   - attach an id no session has: one the index does not hold yet is taken only when its agent's file is on this
+ *     computer under that id (a session going on now, not read yet; $onDisk), not any string of the right shape;
+ *   - attach a session that is not going on now (its file unchanged for LIVE_MS), or one of another
+ *     project: only the current session is attached, and the grouping of the others is left as it is.
+ */
+export function attach(db, { task_id: taskId, client, session_id: sessionId, continues = null }, { choices = new Map(), onDisk = (agent, id) => Boolean(agent && sessionPath(agent, id)), now = Date.now() } = {}) {
     const task = db.query('select * from tasks where id = ?').get(taskId);
     if (!task) return { error: 'This work is unavailable or you do not have access.' };
-    if (!/^[A-Za-z0-9_.:-]{1,100}$/.test(String(sessionId ?? '')) || !client) return { error: 'Provide the actual current client and session id.' };
+    const id = String(sessionId ?? '');
+    if (!client) return { error: 'Provide the actual current client and session id.' };
+    if (sessionProblem(id)) return { error: sessionProblem(id) };
+    const said = choices.get(id);
+    if (said && !said.same && said.task === taskId) {
+        return { error: 'The person said in the KeepPlain app that this session is not part of this task, so it was not attached. Ask the person which task it belongs to, or go on without attaching it.', person_said_no: true };
+    }
+    const linked = db.query('select task from session_links where session = ?').get(id);
+    if (linked && linked.task !== taskId) return { error: 'This session is already attached to another task.' };
+    const row = db.query('select id, project, task, source_mtime from sessions where id = ?').get(id);
+    if (!row) {
+        const agent = agentOfClient(client);
+        if (!onDisk(agent, id)) return { error: `There is no session ${id} on this computer: none in the index, and no session file of ${agent ?? client} by that id. Attach the actual current session, by its id from the KeepPlain line at the start of the session.` };
+    } else {
+        if (task.project && row.project && task.project !== row.project) return { error: `Session ${id} is of another project than this task: it was not attached.` };
+        const live = now - (row.source_mtime ?? 0) < LIVE_MS;
+        if (!live && row.task !== taskId) return { error: `Session ${id} is not going on now (its file has not changed for ${LIVE_MS / 3_600_000} hours): only the current session is attached, and the others stay as they are grouped.` };
+    }
     if (continues && !db.query('select 1 from sessions where id = ? and task = ?').get(continues, taskId)) return { error: 'Name a session of this task, a session_id from get_task_context.' };
     const earlier = db.query('select task from session_links where session = ?').get(sessionId);
     if (earlier && earlier.task !== taskId) return { error: 'This session is already attached to another task.' };
@@ -507,12 +654,14 @@ export function blameAnswer(db, body) {
     for (const c of body.commits ?? []) {
         const sha = String(c.sha ?? '').toLowerCase();
         if (!/^[0-9a-f]{7,40}$/.test(sha)) continue;
-        const found = changesBehind(db, { commit: sha, paths: [c.path ?? body.path].filter(Boolean), subject: c.subject ?? null, agent_sessions: c.agent_sessions ?? [] }, byId);
+        const found = changesBehind(db, { commit: sha, paths: [c.path ?? body.path].filter(Boolean), match: 'exact', subject: c.subject ?? null, agent_sessions: c.agent_sessions ?? [] }, byId);
         const sessions = Object.entries(found).filter(([id]) => byId.has(id))
             .sort(([a, x], [b, y]) => (x.own ? 0 : 1) - (y.own ? 0 : 1) || (order[x.found_by] ?? 9) - (order[y.found_by] ?? 9) || byId.get(b).at - byId.get(a).at)
             .map(([id, change]) => {
                 const s = byId.get(id);
-                return { id, agent: s.agent, agents: [s.agent], title: readable(s.title || firstLine(s.first_prompt)), url: null, own: Boolean(change.own), found_by: change.found_by, at: new Date(s.at).toISOString(), cursor: change.cursor };
+                // Beyond the site's answer: a subagent made the change (its id), and the change's marks (changesBehind).
+                const marks = Object.fromEntries(['subagent', 'basis', 'before', 'unconfirmed'].filter((k) => change[k]).map((k) => [k, change[k]]));
+                return { id, agent: s.agent, agents: [s.agent], title: readable(s.title || firstLine(s.first_prompt)), url: null, own: Boolean(change.own), found_by: change.found_by, at: new Date(s.at).toISOString(), cursor: change.cursor, ...marks };
             });
         commits[sha] = { sessions, closed: [], none: sessions.length ? null : c.agent_sessions?.length ? 'not_sent' : 'not_found' };
     }

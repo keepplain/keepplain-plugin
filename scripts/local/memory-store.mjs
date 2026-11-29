@@ -26,8 +26,9 @@
  *                    part of that task. Not a record of the memory, but a person's decision the index cannot read back
  *                    from the agents' files, so it lives here and outlives a rebuild of the index.
  */
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, realpathSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { projectOf, repositoryOnDisk } from '../lib/git.mjs';
 
 /** Added to only. Each runs once, in order, in a transaction of its own. */
 const MIGRATIONS = [
@@ -292,4 +293,44 @@ export function projectKeys(db, project, { note = true, now = Date.now() } = {})
     const earlier = db.query('select key from project_keys where root = ? and key != ? order by seen_at desc').all(root, project.key).map((r) => r.key);
 
     return [project.key, ...earlier];
+}
+
+/** The keys the memory noted for a repository's root folder, the last seen first, with the name: [{key, name}]. */
+function notedKeys(db, root) {
+    const spellings = [rootKey(root)];
+    try {
+        spellings.push(rootKey(realpathSync.native(root)));
+    } catch {
+        // gone from the disk: its spelling as given is all there is
+    }
+    for (const spelling of new Set(spellings)) {
+        const rows = db.query('select key, name from project_keys where root = ? order by seen_at desc, first_at desc').all(spelling);
+        if (rows.length) return rows;
+    }
+
+    return [];
+}
+
+/**
+ * The project of the folder $cwd for the memory: {project, keys, tree, unavailable}. project is {key, name, root} (the
+ * key the records are written under), keys every key of it (projectKeys), tree the working tree's top on the disk (what
+ * a record's file anchors are looked for in), null outside a repository.
+ *
+ * A repository's root is found on the disk (lib/git.mjs, repositoryOnDisk). A root the memory has noted is known by its
+ * noted keys, git not asked ($git 'last'): what a session's start and a prompt need, in a hook's three seconds, whatever
+ * git is doing. Otherwise, or first with $git 'first' (remember, which notes the key of today), git names it (projectOf)
+ * and the key is noted with $note. unavailable: a repository is on the disk, git said nothing of it, and the memory
+ * knows no key of its folder: the project is not known now, and nothing may be written or given as another one's.
+ */
+export function projectArea(db, cwd, { git = 'last', note = true, now = Date.now() } = {}) {
+    const disk = repositoryOnDisk(cwd);
+    const tree = disk?.tree ?? null;
+    const noted = disk ? notedKeys(db, disk.root) : [];
+    const stored = () => ({ project: { key: noted[0].key, name: noted[0].name ?? null, root: disk.root }, keys: noted.map((r) => r.key), tree, unavailable: false });
+    if (noted.length && git === 'last') return stored();
+    const project = projectOf(cwd);
+    if (project) return { project, keys: projectKeys(db, project, { note, now }), tree, unavailable: false };
+    if (noted.length) return stored();
+
+    return { project: null, keys: [], tree, unavailable: Boolean(disk) };
 }
