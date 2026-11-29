@@ -1,6 +1,6 @@
 // Generated from the site's resources/js/lib/transcriptTurns.ts by `npm run plugin:sync`. Do not edit here: change the site's
 // file and sync again. test/generated.test.mjs checks this hash of everything below, so an edit here fails the tests.
-// sha256:6ab059d54bfabdbf8c4fbafa5ebc5142b712bdc9f1169a92cd0a6bccd4cffe4c
+// sha256:48f369b7d7d3e31fb61d182ad501a95b264a43e9d7304ef87309b44c4200f2d1
 
 /**
  * The turns of a session, read in the browser for /transcript (docs/transcript-tool-brief.md): the page shows a session
@@ -145,13 +145,30 @@ function isSubagentLine(object) {
 }
 function turnsOf(objects) {
     let turns = [];
+    // The calls waiting for their answers as the views pair them (toolItems, SessionTools::runs): in order, within a run
+    // of tool turns (transcriptBlocks: it ends at a turn that is not a tool's, or where rewound changes).
+    let waiting = [];
+    let runRewound = false;
     for (const object of objects) {
         const rewound = Number.isInteger(object.rewound) && object.rewound > 0;
         for (const turn of turnsFrom(object)) {
             // A diff may start with a context line's space.
             turn.text = (turn.change ? turn.text.trimEnd() : turn.text.trim()).replaceAll('\u0000', '');
-            if (turn.text === '')
+            if (turn.text === '') {
+                // An answer with nothing to read is no turn; its call says so (no_output), or every answer after it
+                // would be drawn under the call before its own.
+                const call = turn.reply ? waiting.shift() : undefined;
+                if (call && !call.flags.includes('no_output'))
+                    call.flags.push('no_output');
                 continue;
+            }
+            if (turn.role !== 'tool' || rewound !== runRewound)
+                waiting = [];
+            runRewound = rewound;
+            if (turn.call)
+                waiting.push(turn);
+            else if (turn.reply)
+                waiting.shift();
             if (rewound)
                 turn.rewound = true;
             turns.push(turn);
