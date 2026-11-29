@@ -1,0 +1,7 @@
+{"type":"user","timestamp":"2026-11-28T11:00:00.000Z","message":{"role":"user","content":"Carry on with the review run from yesterday."}}
+{"type":"assistant","timestamp":"2026-11-28T11:00:05.000Z","message":{"role":"assistant","content":[{"type":"tool_use","name":"Workflow","input":"{\"scriptPath\":\".claude/workflows/review.js\",\"resumeFromRunId\":\"wf_7a7a7a7a-001\"}"}]}}
+{"type":"user","timestamp":"2026-11-28T11:00:06.000Z","message":{"role":"user","content":[{"type":"tool_result","content":"Workflow resumed in the background.","run":"wf_7a7a7a7a-001"}]}}
+{"type":"assistant","timestamp":"2026-11-28T11:01:00.000Z","message":{"role":"assistant","content":[{"type":"tool_use","name":"Workflow","input":"{\"runId\":\"wf_7a7a7a7a-001\",\"action\":\"status\"}"}]}}
+{"type":"user","timestamp":"2026-11-28T11:01:01.000Z","message":{"role":"user","content":[{"type":"tool_result","content":"Still running: 12 of 34 agents done."}]}}
+{"type":"assistant","timestamp":"2026-11-28T11:15:00.000Z","message":{"role":"assistant","content":[{"type":"tool_use","name":"Workflow","input":"{\"scriptPath\":\".claude/workflows/review.js\",\"resumeFromRunId\":\"wf_7a7a7a7a-001\"}"}]}}
+{"type":"user","timestamp":"2026-11-28T11:15:01.000Z","message":{"role":"user","content":[{"type":"tool_result","content":"Workflow resumed in the background."}]}}

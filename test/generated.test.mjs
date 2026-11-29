@@ -11,7 +11,9 @@ import { test } from 'node:test';
 const digest = (text) => createHash('sha256').update(text.replace(/\r\n/g, '\n')).digest('hex');
 const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 
-for (const file of ['slim.mjs', 'usage.mjs', 'privacy.mjs', 'grouping.mjs', 'turns.mjs']) {
+// prices.mjs: the site's price table (config/model-prices.snapshot.json), the program's own when the site was never reached.
+// usage-report.mjs: the site's usageReport.ts, the metrics of a usage report (usage-report/: the cases both sides agree on).
+for (const file of ['slim.mjs', 'usage.mjs', 'privacy.mjs', 'grouping.mjs', 'turns.mjs', 'prices.mjs', 'usage-report.mjs']) {
     test(`scripts/lib/${file} is the site's, as synced`, () => {
         const text = read(`../scripts/lib/${file}`);
         const header = text.match(/^(?:\/\/.*\n)*?\/\/ sha256:([0-9a-f]{64})\n\n/);
@@ -22,7 +24,8 @@ for (const file of ['slim.mjs', 'usage.mjs', 'privacy.mjs', 'grouping.mjs', 'tur
 
 test('the shared fixtures are the site\'s, as synced', () => {
     const hashes = JSON.parse(read('./fixtures/generated.json'));
-    const present = ['slim', 'privacy', 'grouping'].flatMap((kind) => readdirSync(new URL(`./fixtures/${kind}/`, import.meta.url)).map((name) => `${kind}/${name}`));
+    // usage: what counts cost at the table's prices, which the site's TypeScript and PHP must both give (usage/cost.json).
+    const present = ['slim', 'privacy', 'grouping', 'usage', 'usage-report'].flatMap((kind) => readdirSync(new URL(`./fixtures/${kind}/`, import.meta.url)).map((name) => `${kind}/${name}`));
 
     assert.deepEqual(present.sort(), Object.keys(hashes).sort(), 'fixtures were added or removed here: add them on the site and sync');
     for (const [name, hash] of Object.entries(hashes)) {

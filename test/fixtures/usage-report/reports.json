@@ -1,0 +1,171 @@
+{
+    "_": "Usage reports and what the check says about them, by the contract in resources/js/lib/usageReport.ts's header. Read by tests/js/usageReport.test.ts and tests/Feature/UsageReportTest.php: both must give these problems (in this order) and these normalized reports (in this key order). Each case starts from `base`, then `unset` removes keys and `set` puts values (paths join keys with '.'), or `report` replaces it whole. `values` are the contract's lists: both sides must have exactly these. Checked against `today`.",
+    "today": "2026-11-28",
+    "values": {
+        "os": ["windows", "macos", "linux"],
+        "arch": ["x64", "arm64"],
+        "keep_days": [30, 90, 365, null],
+        "sizes": ["0", "1-9", "10-99", "100-999", "1000-9999", "10000+"],
+        "agents": ["claude-code", "codex", "cursor", "copilot", "gemini-cli", "windsurf", "aider", "pi", "antigravity", "opencode", "junie", "cline", "kilo", "qwen-code", "vibe", "droid", "goose", "crush", "grok", "hermes"],
+        "screens": ["welcome", "home", "memory", "memory-record", "sessions", "session", "tasks", "task", "search", "stats", "blame", "limits", "storage", "settings"],
+        "actions": ["app_start", "search", "search_empty", "session_open", "memory_accept", "memory_reject", "task_answer", "blame", "session_send", "link_copy", "site_open", "memory_add", "memory_edit", "memory_archive", "memory_restore", "memory_unaccept", "task_withdraw", "index_run", "index_rebuild", "storage_clear", "storage_keep"]
+    },
+    "base": {
+        "v": 1,
+        "day": "2026-11-27",
+        "install": "3f6c2a9e-8b1d-4c7e-9a2f-5d0b6e1c4a7f",
+        "app": "0.5.0",
+        "program": "0.21.0",
+        "os": "windows",
+        "os_version": "11",
+        "arch": "x64",
+        "language": "ru",
+        "state": { "index": true, "cloud": false, "keep_days": 90, "agents": ["claude-code", "codex"] },
+        "size": { "sessions": "100-999", "memory_active": "10-99", "memory_pending": "1-9", "tasks": "10-99" },
+        "used": {
+            "screens": { "session": 4, "home": 3, "search": 2, "memory": 1 },
+            "actions": { "session_open": 4, "app_start": 2, "search": 5, "search_empty": 1, "memory_accept": 2 }
+        },
+        "hooks": { "memory": { "codex": 2, "claude-code": 6 }, "rules": { "claude-code": 6, "codex": 2 } },
+        "faults": { "serve_restarts": 0, "index_failures": 0, "hook_failures": {}, "program_outdated": false }
+    },
+    "valid": [
+        {
+            "name": "the example: map keys come out in the order of their lists",
+            "normalized": {
+                "v": 1,
+                "day": "2026-11-27",
+                "install": "3f6c2a9e-8b1d-4c7e-9a2f-5d0b6e1c4a7f",
+                "app": "0.5.0",
+                "program": "0.21.0",
+                "os": "windows",
+                "os_version": "11",
+                "arch": "x64",
+                "language": "ru",
+                "state": { "index": true, "cloud": false, "keep_days": 90, "agents": ["claude-code", "codex"] },
+                "size": { "sessions": "100-999", "memory_active": "10-99", "memory_pending": "1-9", "tasks": "10-99" },
+                "used": {
+                    "screens": { "home": 3, "memory": 1, "session": 4, "search": 2 },
+                    "actions": { "app_start": 2, "search": 5, "search_empty": 1, "session_open": 4, "memory_accept": 2 }
+                },
+                "hooks": { "memory": { "claude-code": 6, "codex": 2 }, "rules": { "claude-code": 6, "codex": 2 } },
+                "faults": { "serve_restarts": 0, "index_failures": 0, "hook_failures": {}, "program_outdated": false }
+            }
+        },
+        {
+            "name": "zeros are left out, agents come in the list's order, 3.0 is the integer 3",
+            "set": { "state.agents": ["codex", "claude-code"], "used.actions": { "search": 3.0, "blame": 0 }, "used.screens": { "home": 1, "stats": 0 }, "hooks.rules": {}, "faults.hook_failures": { "codex": 1, "cursor": 0 } },
+            "normalized": {
+                "v": 1,
+                "day": "2026-11-27",
+                "install": "3f6c2a9e-8b1d-4c7e-9a2f-5d0b6e1c4a7f",
+                "app": "0.5.0",
+                "program": "0.21.0",
+                "os": "windows",
+                "os_version": "11",
+                "arch": "x64",
+                "language": "ru",
+                "state": { "index": true, "cloud": false, "keep_days": 90, "agents": ["claude-code", "codex"] },
+                "size": { "sessions": "100-999", "memory_active": "10-99", "memory_pending": "1-9", "tasks": "10-99" },
+                "used": { "screens": { "home": 1 }, "actions": { "search": 3 } },
+                "hooks": { "memory": { "claude-code": 6, "codex": 2 }, "rules": {} },
+                "faults": { "serve_restarts": 0, "index_failures": 0, "hook_failures": { "codex": 1 }, "program_outdated": false }
+            }
+        },
+        {
+            "name": "the program alone on Linux: no app, no system version or language, everything kept, only hooks counted",
+            "set": { "app": null, "os": "linux", "os_version": null, "arch": "arm64", "language": null, "state.keep_days": null, "state.agents": ["pi"], "size.memory_pending": "0", "size.sessions": "10000+", "used.screens": {}, "used.actions": {}, "hooks.memory": { "pi": 12 }, "hooks.rules": { "pi": 12 } },
+            "normalized": {
+                "v": 1,
+                "day": "2026-11-27",
+                "install": "3f6c2a9e-8b1d-4c7e-9a2f-5d0b6e1c4a7f",
+                "app": null,
+                "program": "0.21.0",
+                "os": "linux",
+                "os_version": null,
+                "arch": "arm64",
+                "language": null,
+                "state": { "index": true, "cloud": false, "keep_days": null, "agents": ["pi"] },
+                "size": { "sessions": "10000+", "memory_active": "10-99", "memory_pending": "0", "tasks": "10-99" },
+                "used": { "screens": {}, "actions": {} },
+                "hooks": { "memory": { "pi": 12 }, "rules": { "pi": 12 } },
+                "faults": { "serve_restarts": 0, "index_failures": 0, "hook_failures": {}, "program_outdated": false }
+            }
+        },
+        {
+            "name": "a day on which the app only found the program outdated is a day to send; the oldest day taken; beta versions",
+            "set": { "day": "2026-11-20", "app": "0.6.0-beta.2", "program": "0.22.0-rc", "os": "macos", "os_version": "26", "state.agents": [], "used.screens": {}, "used.actions": {}, "hooks.memory": {}, "hooks.rules": {}, "faults.program_outdated": true },
+            "normalized": {
+                "v": 1,
+                "day": "2026-11-20",
+                "install": "3f6c2a9e-8b1d-4c7e-9a2f-5d0b6e1c4a7f",
+                "app": "0.6.0-beta.2",
+                "program": "0.22.0-rc",
+                "os": "macos",
+                "os_version": "26",
+                "arch": "x64",
+                "language": "ru",
+                "state": { "index": true, "cloud": false, "keep_days": 90, "agents": [] },
+                "size": { "sessions": "100-999", "memory_active": "10-99", "memory_pending": "1-9", "tasks": "10-99" },
+                "used": { "screens": {}, "actions": {} },
+                "hooks": { "memory": {}, "rules": {} },
+                "faults": { "serve_restarts": 0, "index_failures": 0, "hook_failures": {}, "program_outdated": true }
+            }
+        },
+        {
+            "name": "the actions added on 29.11 (still version 1), in the list's order; an empty map stays a map",
+            "set": {
+                "used.actions": { "storage_keep": 1, "link_copy": 2, "session_send": 1, "memory_unaccept": 1, "index_rebuild": 1, "site_open": 3, "memory_add": 2, "memory_edit": 1, "memory_archive": 1, "memory_restore": 1, "task_withdraw": 1, "index_run": 2, "storage_clear": 1, "app_start": 1 },
+                "hooks.rules": {}
+            },
+            "normalized": {
+                "v": 1,
+                "day": "2026-11-27",
+                "install": "3f6c2a9e-8b1d-4c7e-9a2f-5d0b6e1c4a7f",
+                "app": "0.5.0",
+                "program": "0.21.0",
+                "os": "windows",
+                "os_version": "11",
+                "arch": "x64",
+                "language": "ru",
+                "state": { "index": true, "cloud": false, "keep_days": 90, "agents": ["claude-code", "codex"] },
+                "size": { "sessions": "100-999", "memory_active": "10-99", "memory_pending": "1-9", "tasks": "10-99" },
+                "used": {
+                    "screens": { "home": 3, "memory": 1, "session": 4, "search": 2 },
+                    "actions": { "app_start": 1, "session_send": 1, "link_copy": 2, "site_open": 3, "memory_add": 2, "memory_edit": 1, "memory_archive": 1, "memory_restore": 1, "memory_unaccept": 1, "task_withdraw": 1, "index_run": 2, "index_rebuild": 1, "storage_clear": 1, "storage_keep": 1 }
+                },
+                "hooks": { "memory": { "claude-code": 6, "codex": 2 }, "rules": {} },
+                "faults": { "serve_restarts": 0, "index_failures": 0, "hook_failures": {}, "program_outdated": false }
+            }
+        }
+    ],
+    "invalid": [
+        { "name": "a key the contract does not list", "set": { "project": "acme-billing" }, "problems": [{ "path": "project", "code": "unknown_key" }] },
+        { "name": "an action the list does not have", "set": { "used.actions.export_csv": 1, "used.actions.session_send": 1 }, "problems": [{ "path": "used.actions.export_csv", "code": "unknown_key" }] },
+        { "name": "a text in place of a count", "set": { "used.actions.search": "how do I rotate the stripe key" }, "problems": [{ "path": "used.actions.search", "code": "wrong_type" }] },
+        { "name": "a fraction is not a count", "set": { "used.screens.home": 2.5 }, "problems": [{ "path": "used.screens.home", "code": "wrong_type" }] },
+        { "name": "counts out of range", "set": { "used.screens.home": -1, "faults.serve_restarts": 100001 }, "problems": [{ "path": "faults.serve_restarts", "code": "out_of_range" }, { "path": "used.screens.home", "code": "out_of_range" }] },
+        { "name": "a screen or agent the lists do not have, as a map key", "set": { "used.screens.acme-dashboard": 1, "hooks.memory.my-agent": 2 }, "problems": [{ "path": "hooks.memory.my-agent", "code": "unknown_key" }, { "path": "used.screens.acme-dashboard", "code": "unknown_key" }] },
+        { "name": "a key added inside a part", "set": { "state.projects": ["acme-billing"], "faults.last_error": "ENOENT C:\\Users\\anna\\work" }, "problems": [{ "path": "faults.last_error", "code": "unknown_key" }, { "path": "state.projects", "code": "unknown_key" }] },
+        { "name": "agents: one the list does not have, one twice, one not a string", "set": { "state.agents": ["claude-code", "acme-bot", "claude-code", 7] }, "problems": [{ "path": "state.agents.1", "code": "not_allowed" }, { "path": "state.agents.2", "code": "duplicate" }, { "path": "state.agents.3", "code": "wrong_type" }] },
+        { "name": "values not in their lists", "set": { "os": "Windows", "arch": "x86", "state.keep_days": 45, "size.sessions": "123" }, "problems": [{ "path": "arch", "code": "not_allowed" }, { "path": "os", "code": "not_allowed" }, { "path": "size.sessions", "code": "not_allowed" }, { "path": "state.keep_days", "code": "not_allowed" }] },
+        { "name": "a value of the wrong type for its list", "set": { "state.keep_days": "90", "state.index": "yes", "size.tasks": 12 }, "problems": [{ "path": "size.tasks", "code": "wrong_type" }, { "path": "state.index", "code": "wrong_type" }, { "path": "state.keep_days", "code": "wrong_type" }] },
+        { "name": "strings not of their form", "set": { "install": "3F6C2A9E-8B1D-4C7E-9A2F-5D0B6E1C4A7F", "program": "0.21.0 (C:/Users/anna/keepplain)", "app": "v0.5", "os_version": "10.0.22631", "language": "ru-RU" }, "problems": [{ "path": "app", "code": "bad_format" }, { "path": "install", "code": "bad_format" }, { "path": "language", "code": "bad_format" }, { "path": "os_version", "code": "bad_format" }, { "path": "program", "code": "bad_format" }] },
+        { "name": "an install id that is not a version 4 UUID", "set": { "install": "3f6c2a9e-8b1d-1c7e-9a2f-5d0b6e1c4a7f" }, "problems": [{ "path": "install", "code": "bad_format" }] },
+        { "name": "null where the contract has no '?'", "set": { "program": null, "state.agents": null }, "problems": [{ "path": "program", "code": "wrong_type" }, { "path": "state.agents", "code": "wrong_type" }] },
+        { "name": "a part missing, and a key missing inside another", "unset": ["size", "faults.program_outdated"], "problems": [{ "path": "faults.program_outdated", "code": "missing" }, { "path": "size", "code": "missing" }] },
+        { "name": "a part of the wrong type: nothing under it is checked", "set": { "used.screens": ["home", "search"], "hooks": "none" }, "problems": [{ "path": "hooks", "code": "wrong_type" }, { "path": "used.screens", "code": "wrong_type" }] },
+        { "name": "today is not over yet", "set": { "day": "2026-11-28" }, "problems": [{ "path": "day", "code": "day_not_over" }] },
+        { "name": "a day in the future", "set": { "day": "2027-01-01" }, "problems": [{ "path": "day", "code": "day_not_over" }] },
+        { "name": "a day older than eight days", "set": { "day": "2026-11-19" }, "problems": [{ "path": "day", "code": "day_too_old" }] },
+        { "name": "a date that does not exist", "set": { "day": "2026-02-30" }, "problems": [{ "path": "day", "code": "bad_format" }] },
+        { "name": "a day with a time", "set": { "day": "2026-11-27T10:00:00Z" }, "problems": [{ "path": "day", "code": "bad_format" }] },
+        { "name": "nothing counted", "set": { "used.screens": {}, "used.actions": { "search": 0 }, "hooks.memory": {}, "hooks.rules": {} }, "problems": [{ "path": "", "code": "empty" }] },
+        { "name": "nothing counted is told only when nothing else is wrong", "set": { "used.screens": {}, "used.actions": {}, "hooks.memory": {}, "hooks.rules": {}, "os": "beos" }, "problems": [{ "path": "os", "code": "not_allowed" }] },
+        { "name": "another version: told alone", "set": { "v": 2, "project": "acme" }, "problems": [{ "path": "v", "code": "unsupported_version" }] },
+        { "name": "the version as a string", "set": { "v": "1" }, "problems": [{ "path": "v", "code": "wrong_type" }] },
+        { "name": "no version", "unset": ["v"], "problems": [{ "path": "v", "code": "missing" }] },
+        { "name": "a list, not an object", "report": [{ "v": 1 }], "problems": [{ "path": "", "code": "wrong_type" }] },
+        { "name": "a string, not an object", "report": "v=1&day=2026-11-27", "problems": [{ "path": "", "code": "wrong_type" }] }
+    ]
+}

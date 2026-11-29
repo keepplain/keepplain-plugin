@@ -1,0 +1,91 @@
+{
+    "_": "What counts cost at these prices, by the rule in resources/js/lib/sessionUsage.ts's header. Read by tests/js/sessionUsage.test.ts and tests/Feature/ModelPricesTest.php: both must give these figures (to 1e-9 dollars), notes and unpriced models. Made-up counts; the prices are the table's of 28.11.2026 plus one model with no cache prices.",
+    "prices": {
+        "claude-opus-5-5": { "input": 4, "output": 20, "cache_read": 0.2, "cache_write_5m": 5, "cache_write_1h": 8, "long": null },
+        "claude-haiku-5-5": { "input": 0.1, "output": 0.5, "cache_read": 0.01, "cache_write_5m": 0.125, "cache_write_1h": 0.2, "long": { "above": 100000, "input": 0.5, "output": 2.5, "cache_read": 0.05, "cache_write_5m": 0.625, "cache_write_1h": 1 } },
+        "gpt-6-1-sol": { "input": 2, "output": 10, "cache_read": 0.1, "cache_write_5m": 2.5, "cache_write_1h": null, "long": { "above": 272000, "input": 4, "output": 15, "cache_read": 0.2, "cache_write_5m": 5, "cache_write_1h": null } },
+        "plain-model": { "input": 1, "output": 2, "cache_read": null, "cache_write_5m": null, "cache_write_1h": null, "long": null }
+    },
+    "cases": [
+        {
+            "name": "an hour of cache costs twice the input, five minutes 1.25 times",
+            "usage": { "models": { "claude-opus-5-5": { "input": 1000, "output": 2000, "cache_read": 100000, "cache_write": 30000, "cache_write_5m": 10000, "cache_write_1h": 20000 } } },
+            "usd": 0.274,
+            "models": { "claude-opus-5-5": 0.274 },
+            "unpriced": [],
+            "notes": []
+        },
+        {
+            "name": "writes the agent gave no lifetime for are priced at 5 minutes and say so",
+            "usage": { "models": { "claude-opus-5-5": { "input": 0, "output": 0, "cache_read": 0, "cache_write": 1000 } } },
+            "usd": 0.005,
+            "models": { "claude-opus-5-5": 0.005 },
+            "unpriced": [],
+            "notes": ["cache_ttl_unknown"]
+        },
+        {
+            "name": "calls over the threshold are paid at the upper prices, the rest at the lower",
+            "usage": { "models": { "claude-haiku-5-5": { "input": 300000, "output": 3000, "cache_read": 1000000, "cache_write": 50000, "cache_write_1h": 50000, "long": { "above": 100000, "input": 200000, "output": 2000, "cache_read": 900000, "cache_write": 40000, "cache_write_1h": 40000 } } } },
+            "usd": 0.2035,
+            "models": { "claude-haiku-5-5": 0.2035 },
+            "unpriced": [],
+            "notes": []
+        },
+        {
+            "name": "no call over the threshold: all at the lower prices",
+            "usage": { "models": { "claude-haiku-5-5": { "input": 50000, "output": 1000, "cache_read": 0, "cache_write": 0, "long": { "above": 100000, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0 } } } },
+            "usd": 0.0055,
+            "models": { "claude-haiku-5-5": 0.0055 },
+            "unpriced": [],
+            "notes": []
+        },
+        {
+            "name": "counts of the older form: all at the lower prices, and the figure says the long calls are not known",
+            "usage": { "models": { "claude-haiku-5-5": { "input": 1000, "output": 100, "cache_read": 0, "cache_write": 0 } } },
+            "usd": 0.00015,
+            "models": { "claude-haiku-5-5": 0.00015 },
+            "unpriced": [],
+            "notes": ["long_context_unknown"]
+        },
+        {
+            "name": "counted at another threshold than the table's: priced by the split as counted, and said",
+            "usage": { "models": { "claude-haiku-5-5": { "input": 100000, "output": 0, "cache_read": 0, "cache_write": 0, "long": { "above": 50000, "input": 60000, "output": 0, "cache_read": 0, "cache_write": 0 } } } },
+            "usd": 0.034,
+            "models": { "claude-haiku-5-5": 0.034 },
+            "unpriced": [],
+            "notes": ["long_threshold_changed"]
+        },
+        {
+            "name": "OpenAI: one long call; no one-hour price, so a write of unknown lifetime is not a guess",
+            "usage": { "models": { "gpt-6.1-sol": { "input": 400000, "output": 10000, "cache_read": 600000, "cache_write": 20000, "long": { "above": 272000, "input": 300000, "output": 4000, "cache_read": 0, "cache_write": 20000 } } } },
+            "usd": 1.68,
+            "models": { "gpt-6.1-sol": 1.68 },
+            "unpriced": [],
+            "notes": []
+        },
+        {
+            "name": "a model with no price is left out and named; the others still count",
+            "usage": { "models": { "claude-opus-5-5": { "input": 1000, "output": 0, "cache_read": 0, "cache_write": 0 }, "mystery-model-7": { "input": 5, "output": 5, "cache_read": 0, "cache_write": 0 }, "unknown": { "input": 0, "output": 0, "cache_read": 0, "cache_write": 0 } } },
+            "usd": 0.004,
+            "models": { "claude-opus-5-5": 0.004, "mystery-model-7": null, "unknown": null },
+            "unpriced": ["mystery-model-7"],
+            "notes": []
+        },
+        {
+            "name": "a provider with no cache prices: those tokens are paid as input",
+            "usage": { "models": { "plain-model": { "input": 100, "output": 10, "cache_read": 1000, "cache_write": 200 } } },
+            "usd": 0.00132,
+            "models": { "plain-model": 0.00132 },
+            "unpriced": [],
+            "notes": []
+        },
+        {
+            "name": "nothing priced at all",
+            "usage": { "models": { "mystery-model-7": { "input": 5, "output": 5, "cache_read": 0, "cache_write": 0 } } },
+            "usd": null,
+            "models": { "mystery-model-7": null },
+            "unpriced": ["mystery-model-7"],
+            "notes": []
+        }
+    ]
+}

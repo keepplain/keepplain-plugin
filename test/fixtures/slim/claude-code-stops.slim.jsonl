@@ -1,0 +1,9 @@
+{"type":"user","timestamp":"2026-09-01T11:00:00.000Z","turnOrigin":"human","promptSource":"sdk","message":{"role":"user","content":"Run the migration on staging."}}
+{"type":"user","timestamp":"2026-09-01T11:00:00.400Z","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]}}
+{"type":"assistant","timestamp":"2026-09-01T11:00:09.000Z","message":{"role":"assistant","content":[{"type":"text","text":"Stopped before running anything."}]}}
+{"type":"user","timestamp":"2026-09-01T11:00:20.000Z","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]}}
+{"type":"user","timestamp":"2026-09-01T11:00:21.500Z","turnOrigin":"human","promptSource":"sdk","message":{"role":"user","content":"Not staging: use the local database."}}
+{"type":"assistant","timestamp":"2026-09-01T11:00:30.000Z","message":{"role":"assistant","content":[{"type":"text","text":"Ran it on the local database."}]}}
+{"type":"user","timestamp":"2026-09-01T11:01:00.000Z","turnOrigin":"human","promptSource":"sdk","message":{"role":"user","content":"Also add an index on orders.created_at"}}
+{"type":"user","timestamp":"2026-09-01T11:01:02.000Z","turnOrigin":"human","promptSource":"sdk","message":{"role":"user","content":"and note it in the README."}}
+{"type":"assistant","timestamp":"2026-09-01T11:01:10.000Z","message":{"role":"assistant","content":[{"type":"text","text":"Added the index and the note."}]}}

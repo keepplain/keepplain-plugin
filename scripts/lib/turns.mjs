@@ -1,6 +1,6 @@
 // Generated from the site's resources/js/lib/transcriptTurns.ts by `npm run plugin:sync`. Do not edit here: change the site's
 // file and sync again. test/generated.test.mjs checks this hash of everything below, so an edit here fails the tests.
-// sha256:5cab90b074399a3f710853062682378823419ab401836dc60769ca21459f434b
+// sha256:6ab059d54bfabdbf8c4fbafa5ebc5142b712bdc9f1169a92cd0a6bccd4cffe4c
 
 /**
  * The turns of a session, read in the browser for /transcript (docs/transcript-tool-brief.md): the page shows a session
@@ -32,10 +32,21 @@
  * for whatever reads them as such (a memory of their corrections), are the text of user turns without origin, less the
  * pasted lines. App\Services\Import\TurnParser reads the same (tests/Fixtures/slim/claude-code-origins.*).
  *
+ * The person stopping the agent ("[Request interrupted by user]", Codex's turn_aborted) is a turn of its own, flagged
+ * interrupted, never glued to a prompt sent a moment before or after it (claude-code-stops.*). A program that keeps
+ * every session asks transcriptTurns(text, { fewest: 1 }) and gets a session whose one prompt was never answered; a
+ * page that shows a transcript keeps the default, two turns.
+ *
+ * A session sent with its subagents (slimSession.ts, SUBAGENTS: the contract) holds their heads and lines after its
+ * own: transcriptTurns() reads the session's own turns only; an Agent call, or its result, carries sub (the subagent it
+ * started) and a Workflow call's result run. sessionSubagents() reads the heads, each subagent with its own turns, read
+ * by the same rules (its task and its lead's messages are turns of the user role, never the person's prompts).
+ * TurnParser::subagents reads the same (claude-code-subagents.*).
+ *
  * No imports: tests/js runs this file as it is.
  */
 /** TurnParser::WRAPPERS: blocks the agents write into the person's messages. Not what the person typed. */
-const WRAPPERS = 'system-reminder|local-command-stdout|local-command-stderr|local-command-caveat|task-notification|bash-stdout|bash-stderr|user_instructions|environment_context|command-message|recommended_plugins|guardian_tool_descriptions|in-app-browser-context|external_codex_apps_open_page|image|skill|turn_aborted';
+const WRAPPERS = 'system-reminder|local-command-stdout|local-command-stderr|local-command-caveat|task-notification|bash-stdout|bash-stderr|user_instructions|environment_context|command-message|recommended_plugins|guardian_tool_descriptions|in-app-browser-context|external_codex_apps_open_page|image|skill|turn_aborted|fork-boilerplate';
 const INTERRUPTED = '[Request interrupted by user]';
 /**
  * TurnParser::ORIGIN_TAG: a block that is a message from someone else, when a message of the person's role opens with
@@ -112,18 +123,29 @@ export function detectAgent(text) {
     }
     return null;
 }
-/** The turns of a slimmed session; null when the text is not a structured export or holds less than two turns. */
-export function transcriptTurns(text) {
+/**
+ * The turns of a slimmed session; null when the text is not a structured export, or holds fewer turns than `fewest`.
+ * A page that shows a transcript asks for two (the default): a lone message is no conversation to read, and most often
+ * not a session file at all. A program that keeps every session of its person passes { fewest: 1 }: a prompt the agent
+ * never answered is still theirs, to be shown and found.
+ */
+export function transcriptTurns(text, options = {}) {
     const trimmed = text.trim();
     if (trimmed === '' || (trimmed[0] !== '{' && trimmed[0] !== '['))
         return null;
     const objects = decode(trimmed);
     if (!objects || !objects.length)
         return null;
+    const turns = turnsOf(objects.filter((o) => isObject(o) && !isSubagentLine(o)));
+    return turns.length > 0 && turns.length >= (options.fewest ?? 2) ? turns : null;
+}
+/** A line of a subagent's (its head, a workflow run's head, its conversation): not the session's own turns. */
+function isSubagentLine(object) {
+    return typeof object.sub === 'string' || ((object.type === 'subagent' || object.type === 'workflow') && typeof object.id === 'string' && !('message' in object));
+}
+function turnsOf(objects) {
     let turns = [];
     for (const object of objects) {
-        if (!isObject(object))
-            continue;
         const rewound = Number.isInteger(object.rewound) && object.rewound > 0;
         for (const turn of turnsFrom(object)) {
             // A diff may start with a context line's space.
@@ -135,8 +157,176 @@ export function transcriptTurns(text) {
             turns.push(turn);
         }
     }
-    turns = mergeAdjacent(preferGitChanges(dropFailedPatches(turns)));
-    return turns.length >= 2 ? turns : null;
+    return mergeAdjacent(preferGitChanges(dropFailedPatches(turns)));
+}
+const STATUSES = new Set(['done', 'failed', 'stopped', 'running', 'no_report']);
+const ID = /^[A-Za-z0-9_-]{1,64}$/;
+const idOf = (v) => (typeof v === 'string' && ID.test(v) ? v : null);
+const textOf = (v, max) => (typeof v === 'string' && v.trim() !== '' ? v.trim().slice(0, max) : null);
+const idOfCall = (v) => (typeof v === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(v) ? v : null);
+const countOf = (v) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.floor(v) : 0);
+/**
+ * The session's subagents and workflow runs (TurnParser::subagents, the same rule): the heads in their order, each with
+ * its conversation's turns. A subagent's turns are read like the session's: its first message, the task, is a turn of
+ * the user role, and so is whatever its lead sent it later; none of them is the person's.
+ */
+export function sessionSubagents(text) {
+    const none = { subagents: [], workflows: [] };
+    const trimmed = text.trim();
+    if (trimmed === '' || trimmed[0] !== '{')
+        return none;
+    const objects = decode(trimmed);
+    if (!objects)
+        return none;
+    const subagents = [];
+    const workflows = [];
+    const lines = new Map();
+    for (const o of objects) {
+        if (!isObject(o))
+            continue;
+        const sub = idOf(o.sub);
+        if (sub) {
+            if (!lines.has(sub))
+                lines.set(sub, []);
+            lines.get(sub).push(o);
+            continue;
+        }
+        if (!isSubagentLine(o))
+            continue;
+        const id = idOf(o.id);
+        if (!id)
+            continue;
+        const status = (STATUSES.has(o.status) ? o.status : 'no_report');
+        // Once each: a head sent twice is the first.
+        if (o.type === 'workflow' ? workflows.some((w) => w.id === id) : subagents.some((s) => s.id === id))
+            continue;
+        if (o.type === 'workflow') {
+            workflows.push({ id, name: textOf(o.name, 300), summary: textOf(o.summary, 300), started: time(o.started), status });
+            continue;
+        }
+        const stats = isObject(o.stats) ? o.stats : {};
+        const omitted = isObject(o.omitted) ? { reason: textOf(o.omitted.reason, 32) ?? 'limit', bytes: countOf(o.omitted.bytes) } : null;
+        subagents.push({
+            id,
+            parent: idOf(o.parent),
+            run: idOf(o.run),
+            label: textOf(o.label, 120),
+            phase: textOf(o.phase, 80),
+            description: textOf(o.description, 200) ?? '',
+            agentType: textOf(o.agent_type, 64),
+            model: textOf(o.model, 64),
+            background: typeof o.background === 'boolean' ? o.background : null,
+            started: time(o.started),
+            ended: time(o.ended),
+            status,
+            ...(status === 'stopped' && time(o.stopped) !== null ? { stopped: { at: time(o.stopped), prompt: null } } : {}),
+            task: textOf(o.task, 2000),
+            report: textOf(o.report, 4000),
+            stats: { calls: countOf(stats.calls), files: countOf(stats.files), lines: countOf(stats.lines) },
+            usage: isObject(o.usage) ? o.usage : null,
+            omitted,
+            ...(isObject(o.fork) && idOfCall(o.fork.call) ? { fork: { call: idOfCall(o.fork.call), copied: countOf(o.fork.copied) } } : {}),
+            turns: [],
+        });
+    }
+    for (const subagent of subagents) {
+        // Lines without the mark: the same reading as the session's own.
+        const own = (lines.get(subagent.id) ?? []).map(({ sub: _sub, ...line }) => line);
+        subagent.turns = own.length ? turnsOf(own) : [];
+    }
+    return { subagents, workflows };
+}
+/**
+ * How many turns a subagent's conversation has, as its block says ("12 turns"): what it was told and what it said; its
+ * tool calls and their results (its hand-back among them) are not turns. The program counts it over a subagent's whole
+ * conversation when it indexes it and gives it in the head, for a view that reads the conversation later
+ * (SubagentView.turnCount). transcriptHtml.ts counts the same when it has the turns and no turnCount.
+ */
+export function subagentTurnCount(turns) {
+    return turns.filter((t) => t.role !== 'tool').length;
+}
+const HAND_BACK_CALL = 'SubagentHandback';
+const SPAWN_CALLS = new Set(['Agent', 'Task']);
+/**
+ * What each run of tool turns starts, as transcriptHtml.ts draws it (renderTools, spawnPlaces — a copy there, since that
+ * file stands alone in the desktop app): a subagent's block goes at the Agent or Task call that names it or whose answer
+ * does, a workflow run's at the Workflow call whose answer names it (spawnPlaces pairs them by kind). The sender names a
+ * run on the first answer in the session that gives its id only (slimSession.ts) — the call that started it, or the one
+ * that resumed it (input resumeFromRunId) in a session where it did not start, drawn "resumed".
+ */
+function spawnedIn(turns, subs, runs) {
+    for (let i = 0; i < turns.length; i++) {
+        if (turns[i].role !== 'tool')
+            continue;
+        let end = i;
+        while (end + 1 < turns.length && turns[end + 1].role === 'tool' && !!turns[end + 1].rewound === !!turns[i].rewound)
+            end++;
+        for (const spawn of spawnPlaces(turns.slice(i, end + 1)).values()) {
+            if (spawn.sub)
+                subs.add(spawn.sub);
+            if (spawn.run)
+                runs.add(spawn.run);
+        }
+        i = end;
+    }
+}
+/**
+ * In one run of tool turns, which call starts what (transcriptHtml.ts draws by a copy of this). Answers carry no call's
+ * id once slimmed, and a call may have no answer at all (a ToolSearch's), so an answer is not paired with "the next call
+ * waiting" here: by its kind instead. A subagent named on its Agent or Task call is placed there. An answer naming a
+ * subagent no call names goes to the earliest Agent or Task call before it not yet given one and naming none; an
+ * answer naming a run, to the earliest Workflow call before it not yet given one whose input does not name the run but
+ * to resume it (the sender names a run on the first answer that gives its id only; a call about a run, its status,
+ * names it in its input).
+ */
+export function spawnPlaces(turns) {
+    const places = new Map();
+    const named = new Set();
+    for (const t of turns) {
+        if (t.call && t.sub && SPAWN_CALLS.has(t.call) && !named.has(t.sub)) {
+            places.set(t, { sub: t.sub });
+            named.add(t.sub);
+        }
+    }
+    turns.forEach((t, j) => {
+        if (!t.reply || t.commit || t.call)
+            return;
+        if (t.sub && !named.has(t.sub)) {
+            const call = turns.slice(0, j).find((c) => c.call && SPAWN_CALLS.has(c.call) && !c.sub && !places.has(c));
+            if (call) {
+                places.set(call, { sub: t.sub });
+                named.add(t.sub);
+            }
+        }
+        else if (t.run && !named.has(`run:${t.run}`)) {
+            const resumes = (c) => c.text.includes(`"resumeFromRunId":"${t.run}"`);
+            const call = turns.slice(0, j).find((c) => c.call === 'Workflow' && !places.has(c) && (!c.text.includes(t.run) || resumes(c)));
+            if (call) {
+                places.set(call, resumes(call) ? { run: t.run, resumed: true } : { run: t.run });
+                named.add(`run:${t.run}`);
+            }
+        }
+    });
+    return places;
+}
+/**
+ * The subagents and workflow runs no call starts, so no block of theirs is drawn where it was called: a session written
+ * before Claude Code said which call started which, a call in a part of the chain not sent, a nested one whose call is
+ * not in its parent's conversation (that conversation was left out by the limit). Over the session's turns and every
+ * subagent's (their hand-back aside); a workflow's agents go with their run. They are drawn after the session's last
+ * turn (transcriptHtml.ts renderUnplacedSubagents). The program decides this over all of a session's turns when it
+ * indexes it and marks the heads; a view that reads in parts draws the list it is given.
+ */
+export function unplacedSubagents(turns, subagents) {
+    const subs = new Set();
+    const runs = new Set();
+    spawnedIn(turns, subs, runs);
+    for (const s of subagents)
+        spawnedIn(s.turns.filter((t, i, all) => t.call !== HAND_BACK_CALL && !(t.reply && all[i - 1]?.call === HAND_BACK_CALL)), subs, runs);
+    return {
+        subagents: subagents.filter((s) => !s.run && !subs.has(s.id)).map((s) => s.id),
+        runs: [...new Set(subagents.filter((s) => s.run && !runs.has(s.run)).map((s) => s.run))],
+    };
 }
 /** TurnParser::decode: one JSON document (a chat array, a Hermes session), or JSON lines. */
 function decode(text) {
@@ -250,7 +440,8 @@ function lineTurns(object) {
         }
         else if (blockType === 'tool_use' || blockType === 'toolCall') {
             const name = toolName(block.name);
-            turns.push({ role: 'tool', text: `${name} ${stringify(block.input ?? block.arguments ?? '')}`, at, flags: [], call: name });
+            const sub = idOf(block.agent);
+            turns.push({ role: 'tool', text: `${name} ${stringify(block.input ?? block.arguments ?? '')}`, at, flags: [], call: name, ...(sub ? { sub } : {}) });
             // A call that carries the changes it makes (Cursor's transcript has no results to put them on).
             const callChanges = Array.isArray(block.changes) ? block.changes : 'change' in block ? [block.change] : [];
             for (const c of callChanges) {
@@ -266,7 +457,9 @@ function lineTurns(object) {
                 turns.push({ ...changes[0], reply: true }, ...changes.slice(1));
             }
             else {
-                turns.push({ role: 'tool', text: stringify(block.content ?? ''), at, flags: block.is_error === true ? ['tool_error'] : [], reply: true });
+                const sub = idOf(block.agent);
+                const run = idOf(block.run);
+                turns.push({ role: 'tool', text: stringify(block.content ?? ''), at, flags: block.is_error === true ? ['tool_error'] : [], reply: true, ...(sub ? { sub } : {}), ...(run ? { run } : {}) });
             }
         }
     }
@@ -491,6 +684,10 @@ function changeTurn(change, at, pending = false) {
         additions: Math.max(0, Math.trunc(Number(change.additions) || 0)),
         deletions: Math.max(0, Math.trunc(Number(change.deletions) || 0)),
         ...(change.outside === true ? { outside: true } : {}),
+        // Read from the call, not from what the tool reported (slimSession.ts callChange, a subagent's edit).
+        ...(change.basis === 'call' ? { basis: 'call' } : {}),
+        ...(change.before === 'unknown' ? { before: 'unknown' } : {}),
+        ...(change.unconfirmed === true ? { unconfirmed: true } : {}),
         ...(withheld ? { withheld } : change.truncated === true ? { truncated: true } : {}),
     };
     const diff = typeof change.diff === 'string' ? change.diff : '';
@@ -566,13 +763,24 @@ function preferGitChanges(turns) {
 }
 /**
  * TurnParser::mergeAdjacent. Streaming exports split one reply into many objects; glue consecutive turns of one speaker.
- * A message from someone else is a turn of its own: nothing is glued to it, nor it to anything.
+ * A message from someone else is a turn of its own: nothing is glued to it, nor it to anything. So is the person
+ * stopping the agent: glued to the prompt sent a moment before it, or after it, the stop's flag took the prompt with it
+ * (no longer a prompt, drawn as "Stopped by the user").
  */
 function mergeAdjacent(turns) {
     const merged = [];
+    const stop = (turn) => turn.flags.includes('interrupted');
     for (const turn of turns) {
         const last = merged[merged.length - 1];
-        if (last && last.role === turn.role && turn.role !== 'tool' && !!last.rewound === !!turn.rewound && !last.origin && !turn.origin && (turn.at === null || last.at === null || turn.at - last.at < 5000)) {
+        if (last &&
+            last.role === turn.role &&
+            turn.role !== 'tool' &&
+            !!last.rewound === !!turn.rewound &&
+            !last.origin &&
+            !turn.origin &&
+            !stop(last) &&
+            !stop(turn) &&
+            (turn.at === null || last.at === null || turn.at - last.at < 5000)) {
             // The pasted lines of the turn glued on, counted from where its text starts.
             const shift = last.text.split('\n').length;
             if (turn.pasted)

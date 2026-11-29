@@ -1,6 +1,6 @@
 // Generated from the site's resources/js/lib/slimSession.ts by `npm run plugin:sync`. Do not edit here: change the site's
 // file and sync again. test/generated.test.mjs checks this hash of everything below, so an edit here fails the tests.
-// sha256:736571f79a8e2eb3666da7b59e1cfbeaf9c3c794f802d03cd5c4654c99b424c2
+// sha256:22a0b5ed2ddfbc5056d5d66c6f67ab6c4195154240264df0a58be5727f85000f
 
 /**
  * Claude Code and Codex sessions are mostly weight nobody reads: screenshots as base64, whole files
@@ -30,10 +30,15 @@ const SPEAKERS = new Set([
     'tool', 'function', 'tool_result', 'toolresult', 'function_call', 'function_call_output', 'custom_tool_call', 'custom_tool_call_output',
 ]);
 const TURN_KEYS = ['type', 'role', 'timestamp', 'ts', 'created_at', 'text', 'content', 'output', 'name', 'arguments', 'input', 'exit_code', 'changes', 'withheld'];
-/** Lines the plugin writes itself: what git saw change (snapshots.mjs) and the session's folders (learnFolders). */
+/**
+ * Lines the plugin writes itself: what git saw change (snapshots.mjs) and the session's folders (learnFolders); and the
+ * heads of a session's subagents and workflow runs (SUBAGENTS below).
+ */
 const OWN_LINES = new Map([
     ['git-changes', ['type', 'timestamp', 'by', 'changes', 'commits']],
     ['folders', ['type', 'timestamp', 'main', 'added']],
+    ['subagent', ['type', 'id', 'parent', 'run', 'label', 'phase', 'description', 'agent_type', 'model', 'background', 'started', 'ended', 'status', 'stopped', 'task', 'report', 'fork', 'stats', 'usage', 'omitted']],
+    ['workflow', ['type', 'id', 'name', 'summary', 'started', 'status']],
 ]);
 const TOOL_LINES = 60;
 const TOOL_CHARS = 8000;
@@ -380,6 +385,84 @@ function claudeChange(result, ctx) {
         lines.push(where, ...hunk.lines.filter((l) => typeof l === 'string'));
     }
     return lines.length ? fileChange(r.filePath, 'update', lines, ctx) : null;
+}
+/** Claude Code's tools that change files. */
+const CLAUDE_EDITS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
+/** What a result of an edit says when the edit was applied (Claude Code's words). */
+const EDIT_APPLIED = /^(File created successfully|The file [\s\S]+ has been updated|Applied \d+ edits?|(Updated|Inserted|Deleted|Replaced) cell)/;
+/**
+ * The change of a Claude Code edit whose result line has no toolUseResult. Claude Code writes none on the lines of a
+ * subagent's own file (every version seen, to 2.1.330; on a failed call it writes the error as a string), while the
+ * session's own lines always carry one. The call is known by its id, which only a line as Claude Code wrote it has, so
+ * a session slimmed before is never read this way. Every result pairs off its call (ctx.claudeEdits); only when
+ * `wanted` (the line has no toolUseResult at all) does the call become a change:
+ *   - a failed call (is_error, or a <tool_use_error> answer) changed nothing;
+ *   - Edit: old_string as removed lines, new_string as added ones (replace_all: one replacement shown and counted);
+ *     MultiEdit: a hunk per edit; Write: "File created successfully" is a new file with its content, otherwise the
+ *     file's new content with before 'unknown'; NotebookEdit: the cell's new source with before 'unknown' (delete: no
+ *     lines);
+ *   - basis 'call' on all of them, and unconfirmed when the answer is not one that says the edit was applied.
+ */
+function callChange(content, ctx, wanted) {
+    if (!Array.isArray(content) || !ctx.claudeEdits)
+        return null;
+    let change = null;
+    for (const b of content) {
+        if (b?.type !== 'tool_result' || typeof b.tool_use_id !== 'string')
+            continue;
+        const call = ctx.claudeEdits[b.tool_use_id];
+        if (!call)
+            continue;
+        delete ctx.claudeEdits[b.tool_use_id];
+        const said = blockText(b.content).trim();
+        if (!wanted || b.is_error === true || said.startsWith('<tool_use_error>'))
+            continue;
+        change = editOfCall(call, said, ctx);
+    }
+    return change;
+}
+function editOfCall(call, said, ctx) {
+    const i = call.input;
+    const path = typeof i.file_path === 'string' ? i.file_path : typeof i.notebook_path === 'string' ? i.notebook_path : '';
+    if (path === '')
+        return null;
+    const side = (text, sign) => (text === '' ? [] : text.replace(/\n+$/, '').split('\n').map((l) => sign + l));
+    const hunk = (old, now) => (typeof old === 'string' && typeof now === 'string' ? ['@@ @@', ...side(old, '-'), ...side(now, '+')] : []);
+    const marks = { basis: 'call' };
+    let op = 'update';
+    let lines;
+    if (call.name === 'Write') {
+        if (typeof i.content !== 'string')
+            return null;
+        const all = i.content.split('\n');
+        if (all[all.length - 1] === '')
+            all.pop();
+        if (said.startsWith('File created successfully')) {
+            op = 'add';
+            lines = [`@@ -0,0 +1,${all.length} @@`, ...all.map((l) => `+${l}`)];
+        }
+        else {
+            marks.before = 'unknown';
+            lines = ['@@ @@', ...all.map((l) => `+${l}`)];
+        }
+    }
+    else if (call.name === 'Edit') {
+        lines = hunk(i.old_string, i.new_string);
+        if (!lines.length)
+            return null;
+    }
+    else if (call.name === 'MultiEdit') {
+        lines = (Array.isArray(i.edits) ? i.edits : []).flatMap((e) => (e && typeof e === 'object' ? hunk(e.old_string, e.new_string) : []));
+        if (!lines.length)
+            return null;
+    }
+    else {
+        marks.before = 'unknown';
+        lines = i.edit_mode === 'delete' || typeof i.new_source !== 'string' ? [] : ['@@ @@', ...side(i.new_source, '+')];
+    }
+    if (!EDIT_APPLIED.test(said))
+        marks.unconfirmed = true;
+    return { ...fileChange(path, op, lines, ctx), ...marks };
 }
 /** The body of a JavaScript string literal starting at text[start] (a quote), unescaped; null when it does not end. */
 function jsString(text, start) {
@@ -1061,6 +1144,7 @@ function slimBlock(block, ctx) {
                 content: answer(mark, blockText(b.content)),
                 ...(mark === 'sensitive' ? { withheld: 'sensitive' } : {}),
                 ...(b.is_error === true ? { is_error: true } : {}),
+                ...spawned(b),
                 ...(b.change && typeof b.change === 'object' ? { change: b.change } : {}),
                 ...(Array.isArray(b.changes) ? { changes: b.changes } : {}),
             };
@@ -1068,11 +1152,19 @@ function slimBlock(block, ctx) {
         case 'tool_use': {
             const mark = callMark(typeof b.name === 'string' ? b.name : '', b.input);
             remember(ctx, b.id, mark);
+            // An Agent or Workflow call: its result names what it started. The subagent it started, when known.
+            if (typeof b.name === 'string' && SPAWN_TOOLS.has(b.name) && typeof b.id === 'string')
+                (ctx.spawns ??= {})[b.id] = true;
+            // An edit: its result may not say what it changed (callChange).
+            if (typeof b.name === 'string' && CLAUDE_EDITS.has(b.name) && typeof b.id === 'string' && b.input && typeof b.input === 'object' && !Array.isArray(b.input))
+                (ctx.claudeEdits ??= {})[b.id] = { name: b.name, input: b.input };
+            const agent = subagentId(b.agent) ?? (typeof b.id === 'string' ? subagentId(ctx.subagents?.[b.id]) : null);
             // A call slimmed before keeps the changes it carries (Cursor's do: its transcript has no results to put them on).
             return {
                 type: 'tool_use',
                 name: b.name,
                 input: callInput(mark, b.input),
+                ...(agent ? { agent } : {}),
                 ...(b.change && typeof b.change === 'object' ? { change: b.change } : {}),
                 ...(Array.isArray(b.changes) ? { changes: b.changes } : {}),
             };
@@ -1177,12 +1269,26 @@ function slimKept(d, type, payload, ctx) {
         const m = d.message;
         const content = Array.isArray(m.content) ? m.content.map((b) => slimBlock(b, ctx)).filter(Boolean) : m.content;
         // The change an edit made rides on its result; a line carries one tool result, so there is no doubt whose.
-        const change = claudeChange(d.toolUseResult, ctx);
+        // Without a toolUseResult (a subagent's file), the call says what it changed.
+        const asked = callChange(m.content, ctx, d.toolUseResult === undefined);
+        const change = claudeChange(d.toolUseResult, ctx) ?? asked;
         const results = Array.isArray(content) ? content.filter((b) => b?.type === 'tool_result') : [];
         if (change && results.length === 1)
             results[0].change = change;
+        // The subagent an Agent call started, or the run a Workflow call did: on its result, as the call's line says.
+        const spawn = spawnOf(d.toolUseResult);
+        if (spawn && results.length === 1 && Array.isArray(m.content) && m.content.some((b) => isSpawnResult(b, ctx))) {
+            // A run is named on the first answer that gives its id: the call that started it, or the one that resumed it
+            // in a session where it did not start. Later calls about it (its status) name nothing.
+            const run = typeof spawn.run === 'string' ? spawn.run : null;
+            if (!run || !ctx.runsNamed?.[run])
+                Object.assign(results[0], spawn);
+            if (run)
+                (ctx.runsNamed ??= {})[run] = true;
+        }
         const rewound = Number.isInteger(d.rewound) && d.rewound > 0 ? { rewound: d.rewound } : {};
-        return { type, timestamp: d.timestamp, ...(d.isMeta === true ? { isMeta: true } : {}), ...sender(d), ...rewound, message: { role: m.role, content } };
+        const sub = subagentId(d.sub) ? { sub: d.sub } : {};
+        return { type, timestamp: d.timestamp, ...(d.isMeta === true ? { isMeta: true } : {}), ...sender(d), ...rewound, ...sub, message: { role: m.role, content } };
     }
     // Hermes's gateway transcripts (sessions/<id>.jsonl): a chat message per line, with its tool calls or the call it answers.
     if (type === undefined && ('tool_calls' in d || 'tool_call_id' in d))
@@ -1202,16 +1308,16 @@ function only(d, keys) {
 }
 /**
  * The slim JSON lines of a session, or null when the text is not JSON lines: then it goes as it is.
- * Also used by the Claude Code plugin (keepplain-plugin, scripts/lib/slim.mjs via `npm run plugin:sync`).
+ * Also used by the Claude Code plugin (keepplain-plugin, scripts/lib/slim.mjs via `npm run plugin:sync`). `ctx` may
+ * come with what the caller knows before the first line (SlimContext.subagents, repositoryOf).
  */
-export function slimJsonl(text) {
+export function slimJsonl(text, ctx = {}) {
     const lines = text.split(/\r?\n/).filter((l) => l.trim() !== '');
     // A single JSON document is slimmed only when it is a Hermes session; anything else (a chat array or metadata)
     // goes as it is, and the server decides.
     if (lines.length < 2)
         return slimDocument(text);
     const out = [];
-    const ctx = {};
     let parsed = 0;
     let sessions = 0;
     for (const line of lines) {
@@ -1246,6 +1352,489 @@ function slimDocument(text) {
     const d = decoded(text);
     const lines = d && typeof d === 'object' && !Array.isArray(d) ? slimChatDocument(d, {}) : null;
     return lines ? lines.map((l) => JSON.stringify(l)).join('\n') : null;
+}
+/*
+ * SUBAGENTS — THE CONTRACT (29.11.2026). App\Services\Import\SessionSlimmer keeps the same lines, transcriptTurns.ts
+ * (sessionSubagents) and App\Services\Import\TurnParser (subagents) read them, tests/Fixtures/slim/claude-code-subagents.*
+ * hold a session all of them agree on.
+ *
+ * Claude Code runs a subagent (the Agent tool, once Task) in a transcript of its own beside the session's file:
+ * <folder>/<session id>/subagents/agent-<id>.jsonl, with agent-<id>.meta.json ({toolUseId: the Agent call that started
+ * it, description, agentType, model, requestShape: foreground|background, parentAgentId for one another subagent started,
+ * finished}); a workflow run's agents under subagents/workflows/<run id>/, with the run's journal.jsonl ({type: started,
+ * agentId, label, phase}, {type: result, agentId, result}, {type: failed, agentId}). Nothing of their conversations is
+ * in the session's own file: only the call, its result ({agentId} or {runId}) and the report the subagent hands back.
+ *
+ * What goes is ONE session file, as before: the session's own slimmed lines, then for each subagent its head and its
+ * slimmed lines, all through the same privacy check (one report for all of it), packed and limited as one upload:
+ *
+ *   - the session's Agent call keeps whose it is: the tool_use block gets "agent": "<id>" (SlimContext.subagents, from
+ *     the .meta.json files: SubagentLinks.meta) and so does its tool_result (from the line's toolUseResult.agentId, so a
+ *     file sent without its subagents still says which call started one); a Workflow call's tool_result gets "run",
+ *     on the first answer in the session that gives the run's id only: the call that started it, or the one that
+ *     resumed it (its input's resumeFromRunId) in a session where it did not start; later calls about the run (its
+ *     status, a second resume) name nothing. The run's block goes where "run" is (transcriptTurns.ts);
+ *   - a workflow run: {"type": "workflow", "id": "<run id>", "name", "summary", "started", "status"};
+ *   - a subagent: {"type": "subagent", "id": "<agent id>", "parent": "<agent id>" | null (the session started it),
+ *     "run": "<run id>" | null, "label"?, "phase"? (a workflow agent's: its journal's; an older run's journal has
+ *     none, and where its agents would be named alike the sender makes the label, nameRunAgents), "description",
+ *     "agent_type", "model" (the one it ran at: its .meta.json's, else its first answer's; a fork's .meta.json says
+ *     "inherit", so a fork's is its first answer's),
+ *     "background": true | false | null, "started", "ended" (ISO times of its first and last line), "status",
+ *     "stopped"? (a stopped one's: the ISO time the session stopped it, its TaskStop call's, else that of the
+ *     notification saying it was stopped or killed; absent when neither is in the session's lines),
+ *     "task" (its first message, the task it was given, up to 2,000 characters; a fork's without the frame Claude Code
+ *     puts before it, <fork-boilerplate>, which transcriptTurns.ts drops from the turn too), "report" (what it handed back: its
+ *     SubagentHandback message, a workflow's result, or its last words once done; up to 4,000; null without one),
+ *     "fork"?: {"call": "<tool_use id>", "copied": n} (a fork, .meta.json isFork: it began with its parent's — "parent",
+ *     or the session's — conversation up to that call; those n lines are a copy and are not sent, forkOwn),
+ *     "stats": {"calls", "files", "lines"} (its tool calls but the hand-back, files it changed, conversation lines sent),
+ *     "usage": its own tokens in sessionUsage.ts's form, or null, "omitted"?: {"reason": "limit", "bytes"}};
+ *   A fork's times, stats, usage and lines are its own, from after the copy; the session's tokens (the "usage" field
+ *   sent beside the file) count each message once, so they do not change.
+ *   - its lines: each line slimmed like the session's (slimLine), with "sub": "<agent id>"; what its lead sent it while
+ *     it ran (queued_command) as messages of the user role. A nested subagent's call is in its parent subagent's lines.
+ *     Claude Code writes no toolUseResult on a subagent's lines (an edit's result is only its words), so the change of
+ *     its Edit, MultiEdit, Write or NotebookEdit comes from the call (callChange): "basis": "call", hunks without line
+ *     numbers, "before": "unknown" where what it replaced is not known, "unconfirmed" when the answer does not say it
+ *     was applied; a failed one is no change. It rides on the result like any change, so the head's stats.files and the
+ *     session's changed files count it.
+ *   Order: the session's lines, then the heads, each subagent's lines after its head; workflow heads before their
+ *   agents; subagents by when they started. An id is [A-Za-z0-9_-]{1,64}; anything else is dropped.
+ *
+ * status: done (it reported, finished, or its notification said completed), failed (an error ended it), stopped (the
+ * session or the person stopped it: TaskStop, a stopped or killed notification), running (no report yet, the session is
+ * still going and the subagent wrote within RUNNING_MS), no_report (none of these: the file ends before it reported).
+ * A later send of the same session replaces all of its subagents.
+ *
+ * The limit: the upload as a whole (the plugin's 20 MB packed). Over it, the conversations of the biggest subagents go
+ * first (largestSubagents, joinSubagents' omit): their heads stay, with omitted. Never one subagent's part of a
+ * conversation.
+ *
+ * Who does what. Nothing here reads a disk: the caller finds the files (lib/subagents.mjs subagentFiles in the
+ * plugin, a dropped folder in the browser) and passes their text. A sender:
+ *   1. feeds every raw line of the session (all files of its chain) to a SubagentLinks, and each subagent's .meta.json
+ *      to links.meta(id, meta);
+ *   2. slims the session with ctx.subagents = links.calls (slimJsonl(text, ctx), or slimLine per line);
+ *   3. slimSubagents(files, links, {journals, usage, live, ctx}) — files of subagents a continuation copied from the
+ *      session it continues are not given (they are that session's);
+ *   4. appends joinSubagents(parts, omit) to the slimmed session, checks the whole for privacy, packs it, and while it is
+ *      over the limit adds the next of largestSubagents(parts) to omit and joins again;
+ *   5. says what goes: parts.heads.length subagents, omit.size of their conversations left out by the limit.
+ * The token counts sent beside the file (the "usage" field) stay as they are: the session's with its subagents'.
+ */
+/** What Claude Code puts before a fork's task: how to behave as a fork, not the task. */
+const FORK_FRAME = /^\s*<fork-boilerplate>[\s\S]*?<\/fork-boilerplate>\s*/;
+/** The tools that start a subagent or a workflow run: their call and its result keep whose it is. */
+const SPAWN_TOOLS = new Set(['Agent', 'Task', 'Workflow']);
+/** How long a subagent of a session still going may be quiet and still be told as running. */
+export const RUNNING_MS = 15 * 60 * 1000;
+const SUBAGENT_ID = /^[A-Za-z0-9_-]{1,64}$/;
+export function subagentId(value) {
+    return typeof value === 'string' && SUBAGENT_ID.test(value) ? value : null;
+}
+/** What a block slimmed before says it started. */
+function spawned(b) {
+    const agent = subagentId(b.agent);
+    const run = subagentId(b.run);
+    return { ...(agent ? { agent } : {}), ...(run ? { run } : {}) };
+}
+/** What the result of an Agent or Workflow call says it started (Claude Code's toolUseResult). */
+function spawnOf(result) {
+    if (!result || typeof result !== 'object')
+        return null;
+    const r = result;
+    const agent = subagentId(r.agentId);
+    const run = subagentId(r.runId);
+    return agent ? { agent } : run ? { run } : null;
+}
+function isSpawnResult(block, ctx) {
+    const b = block;
+    return !!b && b.type === 'tool_result' && typeof b.tool_use_id === 'string' && ctx.spawns?.[b.tool_use_id] === true;
+}
+const NOTE = /<task-notification>([\s\S]*?)<\/task-notification>/g;
+const noteTag = (body, tag) => body.match(new RegExp(`<${tag}>([^<]*)</${tag}>`))?.[1]?.trim() ?? null;
+/**
+ * What a session's own lines say about the subagents and workflow runs it started: fed every raw line of the session
+ * (before slimming), and each subagent's .meta.json. calls is what slimming needs (SlimContext.subagents).
+ */
+export class SubagentLinks {
+    /** The session's Agent calls by tool_use id, and the subagent each started. */
+    calls = {};
+    /** Workflow runs the session started, by run id. */
+    runs = {};
+    /** The time of the session's last line. */
+    last = null;
+    names = {};
+    launched = {};
+    errors = new Set();
+    stops = new Set();
+    /** When the session stopped one, by subagent id, tool_use id or task id: a TaskStop call's time, or a notification's. */
+    stoppedAt = {};
+    reported = new Set();
+    notes = {};
+    /** One parsed raw line of the session, or of a subagent (a nested subagent's call is in its parent's lines). */
+    add(d) {
+        if (!d || typeof d !== 'object')
+            return;
+        if (typeof d.timestamp === 'string' && d.isSidechain !== true)
+            this.last = d.timestamp;
+        const m = d.message;
+        const blocks = m && Array.isArray(m.content) ? m.content : [];
+        if (d.type === 'assistant') {
+            for (const b of blocks) {
+                if (b?.type !== 'tool_use' || typeof b.id !== 'string' || typeof b.name !== 'string')
+                    continue;
+                this.names[b.id] = b.name;
+                const input = (b.input ?? {});
+                const stopped = subagentId(input.task_id) ?? subagentId(input.shell_id);
+                if (b.name === 'TaskStop' && stopped) {
+                    this.stops.add(stopped);
+                    if (typeof d.timestamp === 'string')
+                        this.stoppedAt[stopped] ??= d.timestamp;
+                }
+            }
+        }
+        if (d.type === 'user') {
+            const r = (d.toolUseResult ?? null);
+            for (const b of blocks) {
+                if (b?.type === 'tool_result' && typeof b.tool_use_id === 'string') {
+                    const name = this.names[b.tool_use_id];
+                    const agent = r ? subagentId(r.agentId) : null;
+                    const run = r ? subagentId(r.runId) : null;
+                    if (agent && (name === 'Agent' || name === 'Task')) {
+                        this.calls[b.tool_use_id] = agent;
+                        this.launched[agent] = { background: r.status === 'async_launched' || r.isAsync === true, done: r.status === 'completed' };
+                    }
+                    if (run && name === 'Workflow') {
+                        const text = (v) => (typeof v === 'string' && v.trim() !== '' ? v.trim().slice(0, 300) : null);
+                        this.runs[run] = { name: text(r.workflowName), summary: text(r.summary), task: text(r.taskId), at: typeof d.timestamp === 'string' ? d.timestamp : null };
+                    }
+                    if (b.is_error === true && (name === 'Agent' || name === 'Task'))
+                        this.errors.add(b.tool_use_id);
+                }
+                else if (b?.type === 'text' && typeof b.text === 'string')
+                    this.said(b.text, d.timestamp);
+            }
+            if (m && typeof m.content === 'string')
+                this.said(m.content, d.timestamp);
+        }
+        const a = d.attachment;
+        if (d.type === 'attachment' && a?.type === 'queued_command' && typeof a.prompt === 'string')
+            this.said(a.prompt, d.timestamp);
+    }
+    /** A subagent's .meta.json: the call that started it. */
+    meta(id, meta) {
+        const call = meta && typeof meta === 'object' ? meta.toolUseId : null;
+        if (typeof call === 'string' && call !== '' && subagentId(id))
+            this.calls[call] = id;
+    }
+    /** Whether the session started it in the background, when its lines say. */
+    background(id) {
+        return this.launched[id]?.background ?? null;
+    }
+    /** How a subagent ended, from what the session saw and what its own files say. */
+    status(id, call, own, live, now) {
+        const note = this.notes[id] ?? (call ? this.notes[call] : undefined);
+        if (this.stops.has(id) || note === 'stopped' || note === 'killed')
+            return 'stopped';
+        if (note === 'failed' || (call !== null && this.errors.has(call)) || own.journal === 'failed')
+            return 'failed';
+        if (this.reported.has(id) || note === 'completed' || this.launched[id]?.done || own.handback || own.finished || own.journal === 'result')
+            return 'done';
+        if (live && own.last !== null && now - Date.parse(own.last) < RUNNING_MS)
+            return 'running';
+        return 'no_report';
+    }
+    /** How a workflow run ended, by its notification; else from its agents. */
+    runStatus(run, agents) {
+        const task = this.runs[run]?.task;
+        const note = this.notes[run] ?? (task ? this.notes[task] : undefined);
+        if (note === 'completed')
+            return 'done';
+        if (note === 'failed')
+            return 'failed';
+        if (note === 'stopped' || note === 'killed')
+            return 'stopped';
+        if (agents.includes('running'))
+            return 'running';
+        return agents.length && agents.every((s) => s === 'done' || s === 'failed') ? 'done' : 'no_report';
+    }
+    /** When the session stopped it (a stopped one): its TaskStop call's time, else that of the notification saying so. */
+    stopTime(id, call) {
+        return this.stoppedAt[id] ?? (call ? this.stoppedAt[call] : undefined) ?? null;
+    }
+    said(text, at) {
+        for (const m of text.matchAll(/<agent-message from="([^"]{1,64})"/g))
+            this.reported.add(m[1]);
+        for (const m of text.matchAll(NOTE)) {
+            const status = noteTag(m[1], 'status');
+            if (!status)
+                continue;
+            for (const key of [noteTag(m[1], 'task-id'), noteTag(m[1], 'tool-use-id')]) {
+                if (!key)
+                    continue;
+                this.notes[key] = status;
+                if ((status === 'stopped' || status === 'killed') && typeof at === 'string')
+                    this.stoppedAt[key] ??= at;
+            }
+        }
+    }
+}
+/** How many subagents and workflow runs a session's own lines (its file as written) say it started. */
+export function subagentsStarted(text) {
+    const links = new SubagentLinks();
+    for (const d of parsedLines(text))
+        links.add(d);
+    return Object.keys(links.calls).length + Object.keys(links.runs).length;
+}
+const clipText = (value, max) => {
+    if (typeof value !== 'string')
+        return null;
+    const text = value.trim();
+    return text === '' ? null : text.length > max ? `${clip(text, max)}…` : text;
+};
+/** The text of a message: a string, or its text blocks. */
+function messageText(m) {
+    const content = m && typeof m === 'object' ? m.content : null;
+    if (typeof content === 'string')
+        return content;
+    return Array.isArray(content) ? content.map((b) => (b && typeof b === 'object' && b.type === 'text' && typeof b.text === 'string' ? b.text : '')).join('\n') : '';
+}
+function parsedLines(text) {
+    const out = [];
+    for (const line of text.split(/\r?\n/)) {
+        if (line.trim() === '')
+            continue;
+        try {
+            const d = JSON.parse(line);
+            if (d && typeof d === 'object' && !Array.isArray(d))
+                out.push(d);
+        }
+        catch {
+            // not a JSON line
+        }
+    }
+    return out;
+}
+/** The heads and slimmed lines of a session's subagents (the contract above). */
+/**
+ * The agents of an older workflow run have no description and their journal no label, and their tasks begin alike
+ * (often wholly alike): named by their task's first line (up to 60 characters), they would all be called the same. Such
+ * an agent whose name its run shares gets a label: that line and its place among the run's agents sent with the
+ * session, by when it started — the order its run's block lists them — "You are a senior architect doing ONE slice… ·
+ * #17". Heads in order of their start.
+ */
+function nameRunAgents(heads) {
+    const nameOf = (h) => {
+        const line = (typeof h.task === 'string' ? h.task : '').split('\n').find((l) => l.trim() !== '')?.trim().replace(/\s+/g, ' ') ?? '';
+        return line.length > 60 ? `${line.slice(0, 60).trimEnd()}…` : line || 'Subagent';
+    };
+    const runs = new Map();
+    for (const h of heads)
+        if (typeof h.run === 'string')
+            runs.set(h.run, [...(runs.get(h.run) ?? []), h]);
+    for (const agents of runs.values()) {
+        const unnamed = agents.filter((h) => !h.description && !h.label);
+        const seen = new Map();
+        for (const h of unnamed)
+            seen.set(nameOf(h), (seen.get(nameOf(h)) ?? 0) + 1);
+        for (const h of unnamed)
+            if (seen.get(nameOf(h)) > 1)
+                h.label = `${nameOf(h)} · #${agents.indexOf(h) + 1}`;
+    }
+}
+/**
+ * A fork's own lines (its .meta.json says isFork): Claude Code starts its file with a copy of its parent's conversation
+ * (the same messages, the parent's ids), up to and with the call that started the fork; the next line answers that call
+ * and gives the fork its task. What it did is after the call: the copy goes, and so does the call's answer (the task
+ * stays). copied: the conversation lines (user and assistant) of the copy. Without the call in the file, null: kept
+ * whole.
+ */
+function forkOwn(all, call) {
+    const names = (d, type, key) => (d.type === 'user' || d.type === 'assistant') && Array.isArray(d.message?.content) && d.message.content.some((b) => b?.type === type && b[key] === call);
+    let at = -1;
+    all.forEach((d, i) => {
+        if (names(d, 'tool_use', 'id'))
+            at = i;
+    });
+    if (at < 0)
+        return null;
+    const lines = [];
+    for (const d of all.slice(at + 1)) {
+        if (!names(d, 'tool_result', 'tool_use_id')) {
+            lines.push(d);
+            continue;
+        }
+        const m = d.message;
+        const content = m.content.filter((b) => !(b?.type === 'tool_result' && b.tool_use_id === call));
+        if (content.length)
+            lines.push({ ...d, message: { ...m, content } });
+    }
+    return { lines, copied: all.slice(0, at + 1).filter((d) => d.type === 'user' || d.type === 'assistant').length };
+}
+export function slimSubagents(files, links, options = {}) {
+    const now = options.now ?? Date.now();
+    const journals = {};
+    for (const [run, text] of Object.entries(options.journals ?? {})) {
+        const agents = (journals[run] = new Map());
+        for (const j of parsedLines(text)) {
+            const id = subagentId(j.agentId);
+            if (!id)
+                continue;
+            const entry = agents.get(id) ?? {};
+            if (j.type === 'started')
+                Object.assign(entry, { label: clipText(j.label, 120) ?? undefined, phase: clipText(j.phase, 80) ?? undefined });
+            if (j.type === 'result')
+                Object.assign(entry, { end: 'result', result: typeof j.result === 'string' ? j.result : JSON.stringify(j.result ?? null) });
+            if (j.type === 'failed')
+                entry.end = 'failed';
+            agents.set(id, entry);
+        }
+    }
+    const found = [];
+    for (const file of files) {
+        const path = file.path.replace(/\\/g, '/');
+        const all = parsedLines(file.text);
+        const id = subagentId(path.match(/(?:^|\/)agent-([^/]+)\.jsonl$/)?.[1]) ?? subagentId(all.find((l) => l.agentId)?.agentId);
+        if (!id)
+            continue;
+        const run = subagentId(path.match(/(?:^|\/)workflows\/([^/]+)\//)?.[1]);
+        const meta = (file.meta && typeof file.meta === 'object' ? file.meta : {});
+        // A fork begins with a copy of its parent's conversation: what it did is what comes after.
+        const forked = meta.isFork === true && typeof meta.toolUseId === 'string' ? forkOwn(all, meta.toolUseId) : null;
+        const lines = forked ? forked.lines : all;
+        const journal = run ? journals[run]?.get(id) : undefined;
+        const times = lines.map((l) => l.timestamp).filter((t) => typeof t === 'string');
+        const call = Object.entries(links.calls).find(([, agent]) => agent === id)?.[0] ?? (typeof meta.toolUseId === 'string' ? meta.toolUseId : null);
+        // The slimmed conversation, named like the session's: its folders, its repositories.
+        const parent = options.ctx ?? {};
+        const ctx = { cwd: parent.cwd, roots: parent.roots, announced: parent.announced, repositoryOf: parent.repositoryOf, repositories: parent.repositories, subagents: links.calls };
+        const out = [];
+        let handback = null;
+        let lastWords = null;
+        let task = null;
+        let model = null;
+        let calls = 0;
+        const changed = new Set();
+        for (const d of lines) {
+            if (d.type === 'assistant' && d.message && typeof d.message === 'object') {
+                const m = d.message;
+                if (model === null && typeof m.model === 'string' && m.model !== '<synthetic>')
+                    model = m.model;
+                for (const b of Array.isArray(m.content) ? m.content : []) {
+                    if (b?.type === 'tool_use' && b.name === 'SubagentHandback')
+                        handback = typeof b.input?.message === 'string' ? b.input.message : handback;
+                }
+                const said = messageText(m).trim();
+                if (said !== '')
+                    lastWords = said;
+            }
+            if (task === null && d.type === 'user' && d.isMeta !== true)
+                task = clipText(forked ? messageText(d.message).replace(FORK_FRAME, '') : messageText(d.message), 2000);
+            // What the lead sent while it ran: a message of the user role.
+            const a = d.attachment;
+            const line = d.type === 'attachment' && a?.type === 'queued_command' && typeof a.prompt === 'string' ? { type: 'user', timestamp: d.timestamp, message: { role: 'user', content: a.prompt } } : d;
+            const slim = slimLine({ ...line, sub: id }, ctx);
+            if (!slim || slim.sub !== id)
+                continue;
+            for (const b of Array.isArray(slim.message?.content) ? slim.message.content : []) {
+                if (b?.type === 'tool_use' && b.name !== 'SubagentHandback')
+                    calls++;
+                const change = (b?.change ?? null);
+                if (b?.type === 'tool_result' && change && typeof change.path === 'string')
+                    changed.add(`${change.root ?? ''}/${change.path}`);
+            }
+            out.push(JSON.stringify(slim));
+        }
+        const status = links.status(id, call, { handback: handback !== null, finished: meta.finished === true, last: times.at(-1) ?? null, journal: journal?.end ?? null }, options.live === true, now);
+        const report = handback ?? journal?.result ?? (status === 'done' ? lastWords : null);
+        const background = meta.requestShape === 'background' ? true : meta.requestShape === 'foreground' ? false : run ? null : links.background(id);
+        const head = {
+            type: 'subagent',
+            id,
+            parent: subagentId(meta.parentAgentId),
+            run,
+            ...(journal?.label ? { label: journal.label } : {}),
+            ...(journal?.phase ?? clipText(meta.workflowPhase, 80) ? { phase: journal?.phase ?? clipText(meta.workflowPhase, 80) } : {}),
+            description: clipText(meta.description, 200) ?? journal?.label ?? '',
+            agent_type: clipText(meta.agentType, 64),
+            model: clipText(meta.model === 'inherit' ? null : meta.model, 64) ?? clipText(model, 64),
+            background,
+            started: times[0] ?? null,
+            ended: times.at(-1) ?? null,
+            status,
+            ...(status === 'stopped' && links.stopTime(id, call) ? { stopped: links.stopTime(id, call) } : {}),
+            task,
+            report: clipText(report, 4000),
+            ...(forked ? { fork: { call: meta.toolUseId, copied: forked.copied } } : {}),
+            stats: { calls, files: changed.size, lines: out.length },
+            usage: options.usage ? (options.usage(lines) ?? null) : null,
+        };
+        found.push({ head, lines: out, started: times[0] ?? '' });
+    }
+    found.sort((a, b) => (a.started < b.started ? -1 : a.started > b.started ? 1 : 0));
+    nameRunAgents(found.map((f) => f.head));
+    // Its keys in the contract's order (a label set by nameRunAgents comes after run).
+    for (const f of found)
+        f.head = only(f.head, OWN_LINES.get('subagent'));
+    const heads = [];
+    const byId = {};
+    const runsDone = new Set();
+    for (const { head, lines } of found) {
+        const run = head.run;
+        if (run && !runsDone.has(run)) {
+            runsDone.add(run);
+            const info = links.runs[run];
+            const statuses = found.filter((f) => f.head.run === run).map((f) => f.head.status);
+            heads.push({ type: 'workflow', id: run, name: info?.name ?? null, summary: info?.summary ?? null, started: info?.at ?? head.started, status: links.runStatus(run, statuses) });
+        }
+        heads.push(head);
+        byId[head.id] = lines;
+    }
+    return { heads, lines: byId };
+}
+/** The subagents' lines to append to the slimmed session: heads in order, each subagent's lines after it, but those in omit (head kept, with omitted). */
+export function joinSubagents(parts, omit = new Set()) {
+    const out = [];
+    for (const head of parts.heads) {
+        const lines = head.type === 'subagent' ? (parts.lines[head.id] ?? []) : [];
+        const gone = head.type === 'subagent' && omit.has(head.id);
+        out.push(JSON.stringify(gone ? { ...head, stats: { ...head.stats, lines: 0 }, omitted: { reason: 'limit', bytes: lines.reduce((n, l) => n + l.length + 1, 0) } } : head));
+        if (!gone)
+            out.push(...lines);
+    }
+    return out.join('\n');
+}
+/** The subagents whose conversations go first when the upload is over its limit: the biggest first. */
+export function largestSubagents(parts) {
+    const size = (id) => (parts.lines[id] ?? []).reduce((n, l) => n + l.length + 1, 0);
+    return Object.keys(parts.lines)
+        .filter((id) => size(id) > 0)
+        .sort((a, b) => size(b) - size(a) || (a < b ? -1 : 1));
+}
+/**
+ * A session file and its subagents' as one slimmed text (steps 1–4 of the contract, without the privacy check and the
+ * packing): what the browser does with a dropped session folder. `omit` as joinSubagents'.
+ */
+export function slimWithSubagents(main, files, options = {}) {
+    const links = new SubagentLinks();
+    for (const d of parsedLines(main))
+        links.add(d);
+    for (const file of files) {
+        const id = subagentId(file.path.replace(/\\/g, '/').match(/(?:^|\/)agent-([^/]+)\.jsonl$/)?.[1]);
+        if (id)
+            links.meta(id, file.meta);
+        // A nested subagent's call is in its parent subagent's lines (every one of them isSidechain).
+        for (const d of parsedLines(file.text))
+            links.add(d);
+    }
+    const ctx = { subagents: links.calls };
+    const slim = slimJsonl(main, ctx);
+    const parts = slimSubagents(files, links, { ...options, ctx });
+    if (slim === null || !parts.heads.length)
+        return { text: slim, parts, links };
+    return { text: `${slim}\n${joinSubagents(parts, options.omit)}`, parts, links };
 }
 export async function slimSession(file) {
     if (!/\.jsonl?$/i.test(file.name))

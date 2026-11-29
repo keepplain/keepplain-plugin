@@ -613,5 +613,36 @@
             "IP_ADDRESS",
             "IP_ADDRESS"
         ]
+    },
+    {
+        "name": "paddle api key in a header",
+        "text_base64": "Y3VybCAtSCAiQXV0aG9yaXphdGlvbjogQmVhcmVyIHBkbF9saXZlX2FwaTxmYWtlPmtleV8wMWd0Z3p0cDhmNGtlazN5ZDRnMXdya3NhM19xNlRHVEo8ZmFrZT55dm9JejdMRHRYVDY1Ylg3X0FRTyIgaHR0cHM6Ly9hcGkucGFkZGxlLmNvbS9wcm9kdWN0cw==",
+        "redacted_base64": "Y3VybCAtSCAiQXV0aG9yaXphdGlvbjogQmVhcmVyIFtSRURBQ1RFRDpQQURETEVfS0VZXSIgaHR0cHM6Ly9hcGkucGFkZGxlLmNvbS9wcm9kdWN0cw==",
+        "types": [
+            "PADDLE_KEY"
+        ]
+    },
+    {
+        "name": "paddle sandbox key and webhook secret",
+        "text_base64": "UEFERExFX1NBTkRCT1g9cGRsX3NkYnhfYXBpPGZha2U+a2V5XzAxaHg3bTJrOXE0cjhzNnQzdjV3MXkwejJhX1prM0xtTjxmYWtlPjVwUjd0Vjl3WDF5QTNiQzVfZEU3Cm5vdGlmaWNhdGlvbiBzZWNyZXQ6IHBkbF9udGY8ZmFrZT5zZXRfMDFna3BqcDhia20zdG01M2tkZ2t4NnNtczdfNmgzcWQzdUY8ZmFrZT5TaTlZQ0QzT0xZQVNoUUk5MFhUSTV2RUk=",
+        "redacted_base64": "UEFERExFX1NBTkRCT1g9W1JFREFDVEVEOlBBRERMRV9LRVldCm5vdGlmaWNhdGlvbiBzZWNyZXQ6IFtSRURBQ1RFRDpQQURETEVfS0VZXQ==",
+        "types": [
+            "PADDLE_KEY",
+            "PADDLE_KEY"
+        ]
+    },
+    {
+        "name": "a live key of another service",
+        "text_base64": "Y29uc3QgY2xpZW50ID0gbmV3IENsaWVudCgicGFkZGxldG9rZW5fbGk8ZmFrZT52ZV9YazI5ZkpxN0xtM05wOFJ0NVZ3Mll6NEJjNkRoOCIp",
+        "redacted_base64": "Y29uc3QgY2xpZW50ID0gbmV3IENsaWVudCgiW1JFREFDVEVEOkxJVkVfS0VZXSIp",
+        "types": [
+            "LIVE_KEY"
+        ]
+    },
+    {
+        "name": "live and paddle lookalikes that are not keys",
+        "text_base64": "ZGVmIHRlc3RfbGl2ZV9zdHJlYW1pbmdfaXNfZW5hYmxlZF9mb3JfdXNlcnMoKToKaXNfbGl2ZV9wcmV2aWV3X2VuYWJsZWRfZm9yX2V2ZXJ5b25lID0gdHJ1ZQpjaGFubmVsX2xpdmVfMjAyNjExMjgKUGFkZGxlLkluaXRpYWxpemUoeyB0b2tlbjogImxpdmVfN2QyNzlmNjFhMzQ5OWZlZDUyMGY3Y2Q4YzA4IiB9KQpBUEkga2V5cyBzdGFydCB3aXRoIHBkbF9saXZlX2FwaWtleV8gYW5kIHBkbF9zZGJ4X2FwaWtleV8u",
+        "redacted_base64": "ZGVmIHRlc3RfbGl2ZV9zdHJlYW1pbmdfaXNfZW5hYmxlZF9mb3JfdXNlcnMoKToKaXNfbGl2ZV9wcmV2aWV3X2VuYWJsZWRfZm9yX2V2ZXJ5b25lID0gdHJ1ZQpjaGFubmVsX2xpdmVfMjAyNjExMjgKUGFkZGxlLkluaXRpYWxpemUoeyB0b2tlbjogImxpdmVfN2QyNzlmNjFhMzQ5OWZlZDUyMGY3Y2Q4YzA4IiB9KQpBUEkga2V5cyBzdGFydCB3aXRoIHBkbF9saXZlX2FwaWtleV8gYW5kIHBkbF9zZGJ4X2FwaWtleV8u",
+        "types": []
     }
 ]

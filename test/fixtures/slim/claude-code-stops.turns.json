@@ -1,0 +1,7 @@
+[
+    { "text": "Run the migration on staging.", "stop": false },
+    { "text": "[Request interrupted by user]", "stop": true },
+    { "text": "[Request interrupted by user]", "stop": true },
+    { "text": "Not staging: use the local database.", "stop": false },
+    { "text": "Also add an index on orders.created_at\nand note it in the README.", "stop": false }
+]

@@ -1,6 +1,6 @@
 // Generated from the site's resources/js/lib/privacyScan.ts by `npm run plugin:sync`. Do not edit here: change the site's
 // file and sync again. test/generated.test.mjs checks this hash of everything below, so an edit here fails the tests.
-// sha256:f3916ad1b510d04de2aa6b6c07919e23f2ace95346bea59547adabd7563eab40
+// sha256:c00f8bc20bee840c97ccee7174ea0ebcba626e5c20e8101ada70ee57d599d677
 
 /**
  * The privacy check that runs where the session lives (plan: local-first privacy, stage 2): in the browser before an
@@ -53,6 +53,12 @@ const RULES = [
     { type: 'ANTHROPIC_KEY', pattern: /(?:\b|(?<=\\[nrt]))sk-ant-(?:api|admin|oat)\d{0,2}-?[A-Za-z0-9_-]{20,}/g },
     { type: 'OPENAI_KEY', pattern: /(?:\b|(?<=\\[nrt]))sk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,200}T3BlbkFJ[A-Za-z0-9_-]{20,}|(?:\b|(?<=\\[nrt]))sk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{40,}|(?:\b|(?<=\\[nrt]))sk-[A-Za-z0-9]{48}\b/g },
     { type: 'STRIPE_KEY', pattern: /(?:\b|(?<=\\[nrt]))(?:sk|rk|pk)_(?:live|test)_[0-9A-Za-z]{16,}\b|(?:\b|(?<=\\[nrt]))whsec_[0-9A-Za-z]{24,}\b/g },
+    // Paddle Billing: API keys (live and sandbox) and notification (webhook) secrets. Its client-side tokens, live_ or
+    // test_ and 27 hex digits, are left: Paddle has them put in a page's code for anyone to read.
+    { type: 'PADDLE_KEY', pattern: /(?:\b|(?<=\\[nrt]))pdl_(?:(?:live|sdbx)_apikey|ntfset)_[A-Za-z0-9_]{20,}/g },
+    // Any other service's live key in Stripe's manner, <word>_live_<random>: the random part has letters and digits,
+    // so a name like test_live_streaming_enabled stays.
+    { type: 'LIVE_KEY', pattern: /(?:\b|(?<=\\[nrt]))[a-z][a-z0-9]{1,23}_live_(?=[A-Za-z0-9]*[0-9])(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{20,}\b/g },
     { type: 'GITHUB_TOKEN', pattern: /(?:\b|(?<=\\[nrt]))(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}\b|(?:\b|(?<=\\[nrt]))github_pat_[A-Za-z0-9_]{50,}\b/g },
     { type: 'AWS_ACCESS_KEY', pattern: /(?:\b|(?<=\\[nrt]))(?:AKIA|ASIA|ABIA|ACCA|AGPA|AIDA|AROA)[0-9A-Z]{16}\b/g },
     // (?i:aws) in PHP: spelled out, Node 20 has no inline modifiers.
@@ -402,6 +408,8 @@ export const PRIVACY_LABELS = {
     ANTHROPIC_KEY: 'Anthropic API key',
     OPENAI_KEY: 'OpenAI API key',
     STRIPE_KEY: 'Stripe key',
+    PADDLE_KEY: 'Paddle API key or webhook secret',
+    LIVE_KEY: 'live API key',
     GITHUB_TOKEN: 'GitHub token',
     AWS_ACCESS_KEY: 'AWS access key ID',
     AWS_SECRET_KEY: 'AWS secret key',
