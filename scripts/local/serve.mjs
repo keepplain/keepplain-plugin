@@ -666,7 +666,8 @@
  *   sessions come with blame.edits). -32006 the file cannot be blamed: data {why, file, lines?}; why: not_found,
  *   folder, not_git (not in a git repository), not_in_repository, too_long (lines: how many it has; ask for a part).
  *   -32602 for a path that is not absolute, or from and to apart or reversed. The usage report's actions.blame.
- * blame.edits {ticket} → {ticket, status: "ok", project: key|null, commits: {sha: {committed_at, agent_sessions (its
+ * blame.edits {ticket} → {ticket, status: "ok", indexing: Run|null (an index run going on: sessions it has not read
+ *   yet are missing from this answer; ask again once index.finished comes), project: key|null, commits: {sha: {committed_at, agent_sessions (its
  *   Agent-Session trailers), sessions: [CommitSession], closed: [], none, local: null, shown}}, lines: [LineEdit],
  *   edits: {key: Edit}, kept_since: ISO|null, summary: [{kind, lines}], sessions: [CommitSession & {key, lines}]}. The
  *   second step of the blame.file that gave ticket; a ticket is taken once and kept 10 minutes (the last eight):
@@ -683,47 +684,74 @@
  *   unconfirmed?}. none: null (sessions found), not_found, not_sent (a trailer names a session the index does not
  *   have), uncommitted, not_asked (beyond the 300 newest commits). shown: {agent, mark, text, more}, the command's
  *   gutter for the commit.
- *   LineEdit, in the order of the lines: {n, edit: key, match, hunk} or {n, edit: null, none, last?}. match, how sure
+ *   LineEdit, in the order of the lines: {n, edit: key, match, hunk}, {n, edit: null, none: "by_hand" | "between_turns",
+ *   hand: key, match, hunk} or {n, edit: null, none, snapshots?, last?}. match, how sure
  *   the binding is, the surest first:
  *     text: the edit's diff, laid over the file with its context, holds this line at this one place;
  *     neighbors: a blank line or a bracket between two lines the edit holds so, in the same commit;
- *     repeated: the edit wrote this text, but at several places alike (a "return null;"): one of them is this one;
+ *     repeated: the edit wrote this text, but at several places alike (a "return null;"): one of them is this one,
+ *       near where its hunk lies for sure (changed 29.11.2026: within the hunk's length of its lines at one place; a
+ *       blank line or a bracket never so, only in a run with its neighbours or as neighbors);
  *     past_cut: the edit made the file (or wrote it over whole) and is the only such of the line's commit, but its
  *       diff is kept only in part and the line is past it: likely its, not checked (on this computer's index, eight
  *       lines in ten of a diff cut on purpose were the edit's; the others changed after it, none was another edit's).
- *   hunk: which of edit.hunks holds it. none, why no edit: not_in_edits (the agents' edits of its commit, or since the
- *   last commit, wrote other lines: it was changed by hand, or by a command an agent ran; the index does not read the
- *   git snapshots that would tell which, so never "by hand"), cut (an edit's diff is kept only in part: not checked),
+ *   hunk: which of edit.hunks holds it. An edit is an edit of the agent's (a call: Edit, Write, a patch, a subagent's)
+ *   or, new 29.11.2026 (schema 21), what the plugin's git snapshots saw change between the session's turns (basis
+ *   "snapshot"): a call's edit at the same place wins, and so does another session's edit at that time, or its
+ *   snapshot's when a command of its names the file (sessions run side by side in one working tree, and a snapshot
+ *   sees all of it). none, why no edit: by_hand (the snapshots saw the person change it, between the agent's stop and
+ *   their next prompt, no agent did at that time and no other session of that working tree was going on then: hand is
+ *   that change, an Edit with by "person"), between_turns (the same, but another session of that working tree was going
+ *   on then: by hand, or by that session's agent in a way no edit or command of its shows; hand as with by_hand),
+ *   not_in_edits
+ *   (the agents' edits and snapshots of its commit, or since the last commit, wrote other lines; snapshots: whether
+ *   the sessions of its scope had snapshots at all: true, and none saw it change (changed outside every session's
+ *   turns, or by a program); false, nothing to tell by, so never "by hand"), cut (an edit's diff is kept only in part: not checked),
  *   withheld (the file may hold secrets: its edits' content is not kept), before_index (its commit is older than
  *   kept_since: KeepPlain held no sessions of the project when it was written), no_session (no session behind its
- *   commit, in the time the index holds), session_gone (its trailer names a session not on this computer), not_asked,
- *   uncommitted (not committed, and no agent edit of the file since its last commit). last: {edit: key, wrote?: text}:
+ *   commit, in the time the index holds), session_gone (its trailer names a session not on this computer),
+ *   not_indexed_yet (its trailer names a session whose file is on this computer and the index has not read yet: during
+ *   the first build, or before the next run), not_asked,
+ *   uncommitted (not committed, and no agent edit of the file since its last commit; snapshots as above, of the
+ *   sessions of this working tree since that commit). last: {edit: key, wrote?: text}:
  *   with not_in_edits, the edit that wrote at this place and what it wrote there (the file has something else now:
  *   "the agent wrote = 3, the file has = 4"); with cut, the edit cut short.
  *   Edit: {key, session, agent, title, cursor (the session's turn of the edit; open the session there: sessions.turns
  *   {id, cursor}), subagent?: {id, name, cursor (its own turn: sessions.subagent)}, path (the name it had then), op,
  *   at, own, found_by (as its commit's CommitSession; edits_before also for an edit of another session in the commit's
  *   time, where its trailer's session wrote no such line: a session that committed what its side sessions wrote;
- *   after_last_commit for one not committed yet, by a session of this working tree), request: {cursor, text, from:
- *   person (prompt: its number among the person's) | session (message: its number, by: who sent it) | null}|null (the
- *   request is one of 20 characters or more, as search takes it), then: {cursor, prompt, text}|null (the person's last
+ *   after_last_commit for one not committed yet, by a session of this working tree), request: {cursor, text, at (when
+ *   it was sent), from: person (prompt: its number among the person's) | session (message: its number; by: the sending
+ *   session's name, by_id: its address (local_…), by_session: its id in the index; from the message's tag, else, for
+ *   the first message of a session another one started, from that session: sessions.parent and its title; null where
+ *   neither says) | null}|null (the request is one of 20 characters or more, as search takes it), then: {cursor,
+ *   prompt, text, at}|null (the person's last
  *   prompt between the request and the edit, a short one: "go on"), prompts (how many the session has: "prompt 3 of
  *   6"), said: the agent's last words before the edit (after the request; up to 400 characters)|null, hunks: [{header
  *   ("@@ -12,6 +12,9 @@", null where the edit gave no line numbers: a subagent's, Cursor's), old_start, new_start
- *   (null then too), at (the file's line it begins at now), lines: ["+…", "-…", " …"] (null, with at null, for a hunk
- *   none of whose lines is in the file now: the whole diff is the turn's text in sessions.turns)}], truncated? (the
+ *   (null then too), at (changed 29.11.2026: the file's line of the first of its added lines that is in the file now at
+ *   one place only; a blank line or a bracket the diff writes at several places alike no longer says where it is),
+ *   lines: ["+…", "-…", " …"], places: [n|null] (beside lines: for each added line, the file's line it is at now, at one
+ *   place only; null for the others; mark the chosen lines by these) (lines and places null, with at null, for a hunk
+ *   none of whose lines is in the file now at one place: the whole diff is the turn's text in sessions.turns)}], truncated? (the
  *   diff is cut at 300 lines or 20 000 characters), withheld?, before?: "unknown" (a file written over: only its new
  *   content), unconfirmed? (the tool's answer did not say it applied), basis?: "call" (read from the call, not from
- *   what the tool did), additions, deletions, lines (how many of the file's lines it holds now)}. Its key names it for
- *   this answer only.
+ *   what the tool did) | "snapshot" (what the git snapshots saw), additions, deletions, lines (how many of the file's
+ *   lines it holds now)}; and from the snapshots: by: agent | person, between: {from, to} (the two snapshots, ISO),
+ *   command (agent): {cursor, text}|null, the agent's last shell call in the interval that names the file (null: none
+ *   did, the snapshot alone says the file changed then); cursor is the agent's last turn in the interval, or for the
+ *   person's change the prompt it led to (request then is that prompt; said and then null). Its key names it for this
+ *   answer only.
  * changes.recent {project?: key, limit?: 1..200 (default 30)} → {files: [{path, project: Project, file: absolute
- *   path|null (on this computer, in the project's folder), at (the last edit), edits, additions, deletions (their
- *   lines, summed over the edits), sessions: [{id, agent, agent_name, title, at}] (the five latest), more, agents,
+ *   path|null (on this computer, in the project's folder), at (the last edit), edits, by_command (how many of them the
+ *   git snapshots saw, by a command of the agent's; one an edit shows too is counted once, as the edit), additions,
+ *   deletions (their lines, summed over the edits), sessions: [{id, agent, agent_name, title, at}] (the five latest), more, agents,
  *   uncommitted: true|false|null (git status of the project's folder; null when it is not here)}]}: the files agents
  *   edited, the latest first. -32602 for an unknown project.
  * sessions.files {id} → {session_id, files: [{path, op (its last edit's), ops, edits, additions, deletions, cursor
  *   (its last edit's turn), first_cursor, at, own, by_session (the session's agent edited it, not only its subagents),
- *   subagents: [{id, name}], file: absolute path|null}]}: the files the session changed, in the order it first did.
+ *   by_command (the git snapshots saw the agent change it by a command, no edit of its showing it), subagents: [{id,
+ *   name}], file: absolute path|null}]}: the files the session changed, in the order it first did.
  *   -32002 for an unknown id.
  *
  * ── Notifications ────────────────────────────────────────────────────────────────────────────────────────────────────

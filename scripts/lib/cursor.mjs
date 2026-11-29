@@ -175,6 +175,55 @@ export function cursorEvent(raw, env = process.env) {
     };
 }
 
+/**
+ * The folder conversation $id ran in, which its transcript ($transcript) does not say: what its hooks noted (the
+ * workspace's root, as Cursor gave it), else the one folder of this computer whose path Cursor's rule (cursorSlug) turns
+ * into the name of the folder its transcripts are under. That is found going down from the disk's root, one folder at a
+ * time, while the rule gives the start of that name: computed forward only, as the rule loses what it replaced. Null
+ * when neither: no hooks then, and no such folder now (it was removed), or two folders give the same name.
+ */
+export function cursorFolder(id, transcript, env = process.env) {
+    const noted = readCursorSidecar(id, env)?.cwd;
+    if (typeof noted === 'string' && noted) return noted;
+    const parts = String(transcript ?? '').split(/[\\/]+/);
+    const at = parts.lastIndexOf('agent-transcripts');
+    // <projects>/<slug>/agent-transcripts/<id>/<id>.jsonl, or the flat <id>.jsonl under it.
+    const slug = at > 0 ? parts[at - 1] : null;
+
+    return slug ? folderOfSlug(slug) : null;
+}
+
+/** The one folder whose path cursorSlug makes $slug, or null (see cursorFolder). */
+export function folderOfSlug(slug) {
+    const win = process.platform === 'win32';
+    const fold = (s) => (win ? s.toLowerCase() : s);
+    const drive = win ? /^([A-Za-z])-/.exec(slug) : null;
+    if (win && !drive) return null;
+    const start = win ? `${drive[1].toUpperCase()}:\\` : '/';
+    const want = fold(slug);
+    const found = [];
+    let looked = 0;
+    const walk = (dir) => {
+        if (found.length > 1 || looked++ > 2000) return;
+        let entries = [];
+        try {
+            entries = readdirSync(dir, { withFileTypes: true });
+        } catch {
+            return;
+        }
+        for (const e of entries) {
+            if (!e.isDirectory()) continue;
+            const path = join(dir, e.name);
+            const made = fold(cursorSlug(path));
+            if (made === want) found.push(path);
+            else if (made && want.startsWith(`${made}-`)) walk(path);
+        }
+    };
+    walk(start);
+
+    return found.length === 1 ? found[0] : null;
+}
+
 /** What a conversation's hooks noted: {id, cwd, transcript_path, model, prompts: [{at, generation_id}], stops: […], usage}, or null. */
 export function readCursorSidecar(id, env = process.env) {
     return id ? readJson(sidecarFile(id, env)) : null;

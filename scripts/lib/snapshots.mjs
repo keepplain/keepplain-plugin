@@ -211,6 +211,11 @@ export function diffTrees(root, from, to) {
     const text = git(root, ['diff', '--no-color', '--no-ext-diff', '-M', from, to], { timeout: 10_000, maxBuffer: 64 * 1024 * 1024 });
     if (text === null) return countsOnly(root, from, to);
 
+    return parseDiff(text);
+}
+
+/** The files a `git diff` text changes, in the format of the session's own changes (slim.mjs), paths from the root. */
+function parseDiff(text) {
     const changes = [];
     for (const block of text.split(/^diff --git /m).slice(1)) {
         const lines = block.split('\n');
@@ -295,6 +300,59 @@ export function gitChangeLines(sessionId, agentTimes = [], dir = snapshotDir()) 
 
     return lines;
 }
+
+/**
+ * The snapshots of a session as the local index keeps them (scripts/local/index.mjs, readTree): {root, snapshots,
+ * intervals: [{from, to, kind, by, changes}]}, one interval per pair of neighbouring snapshots whose trees differ, by
+ * as gitChangeLines tells it (agent up to a stop, or when the agent wrote in between; human up to a prompt or a start
+ * otherwise); null when the session has none. The diffs come from one `git log -p` of the session's chain of snapshot
+ * commits (each the snapshot before it as its parent): a git command a pair would cost a quarter of a second on Windows,
+ * and a session has hundreds. A pair the chain does not hold (a commit that was not kept) is diffed on its own, up to
+ * MAX_LOOSE of them; the rest have no changes read.
+ *
+ * @param agentTimes  timestamps (ms) of the agent's turns in the session
+ */
+export function snapshotIntervals(sessionId, agentTimes = [], dir = snapshotDir()) {
+    const state = readSnapshots(sessionId, dir);
+    if (!state?.root || !Array.isArray(state.snapshots) || !state.snapshots.length) return null;
+    // readable: whether what the snapshots saw could be read (false: the repository is not there now, or git failed).
+    const out = { root: state.root, snapshots: state.snapshots.length, disabled: state.disabled ?? null, readable: true, intervals: [] };
+    // One tree all along (most sessions that changed nothing): no git to ask.
+    if (new Set(state.snapshots.map((s) => s.tree)).size < 2) return out;
+    if (!existsSync(state.root)) return { ...out, readable: false };
+    // The chain, oldest first: each commit's diff against its parent, keyed by the two trees.
+    const byPair = new Map();
+    if (state.commit) {
+        const text = git(state.root, ['log', '--reverse', '--first-parent', '-p', '-M', '--no-color', '--no-ext-diff', '--format=%x00%H %T %P', state.commit], { timeout: 120_000, maxBuffer: 512 * 1024 * 1024 });
+        if (text === null) return { ...out, readable: false };
+        const treeOf = new Map();
+        for (const part of text.split('\0').slice(1)) {
+            const cut = part.indexOf('\n');
+            const [sha, tree, parent] = (cut < 0 ? part : part.slice(0, cut)).trim().split(' ');
+            treeOf.set(sha, tree);
+            if (parent && treeOf.has(parent)) byPair.set(`${treeOf.get(parent)}>${tree}`, cut < 0 ? '' : part.slice(cut + 1));
+        }
+    }
+    let loose = 0;
+    for (let i = 1; i < state.snapshots.length; i++) {
+        const [a, b] = [state.snapshots[i - 1], state.snapshots[i]];
+        if (a.tree === b.tree) continue;
+        const key = `${a.tree}>${b.tree}`;
+        let changes = null;
+        if (byPair.has(key)) changes = parseDiff(byPair.get(key));
+        else if (loose++ < MAX_LOOSE) changes = diffTrees(state.root, a.tree, b.tree);
+        if (!changes?.length) continue;
+        const [start, end] = [Date.parse(a.at), Date.parse(b.at)];
+        const agentWrote = agentTimes.some((t) => t > start && t <= end);
+        const by = (b.kind === 'prompt' || b.kind === 'start') && !agentWrote ? 'human' : 'agent';
+        out.intervals.push({ from: a.at, to: b.at, kind: b.kind, by, changes });
+    }
+
+    return out;
+}
+
+/** The pairs of snapshots a reading diffs one by one, when the chain of commits does not hold them. */
+const MAX_LOOSE = 20;
 
 /**
  * The slimmed session lines with the git lines put in place: the agent's work after the last line written before the

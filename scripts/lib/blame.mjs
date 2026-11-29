@@ -310,7 +310,7 @@ function withShown(result, names = {}) {
         // session; a line no agent edit wrote is no agent's, whatever its commit's sessions.
         if (result.edits) {
             const edit = line.edit ? result.edits[line.edit] : null;
-            const kind = edit ? edit.agent ?? 'other' : line.commit === UNCOMMITTED ? 'uncommitted' : 'none';
+            const kind = edit ? edit.agent ?? 'other' : line.none === 'by_hand' ? 'by_hand' : line.commit === UNCOMMITTED ? 'uncommitted' : 'none';
             counts.set(kind, (counts.get(kind) ?? 0) + 1);
             if (edit) {
                 const s = commit.sessions.find((x) => x.id === edit.session) ?? { id: edit.session, agent: edit.agent, agents: [edit.agent], title: edit.title, url: null, own: edit.own, found_by: edit.found_by };
@@ -336,7 +336,7 @@ function withShown(result, names = {}) {
 const AGENT_NAMES = { 'claude-code': 'Claude Code', codex: 'Codex', cursor: 'Cursor', pi: 'Pi', antigravity: 'Antigravity', copilot: 'Copilot', 'gemini-cli': 'Gemini CLI', windsurf: 'Windsurf', aider: 'Aider' };
 
 /** What a line says when the local index found no agent edit that wrote it, in a commit it found sessions for. */
-const UNBOUND = { not_in_edits: 'no agent edit wrote it', cut: "the agent's edit, cut short", withheld: 'edited, content not kept' };
+const UNBOUND = { not_in_edits: 'no agent edit wrote it', cut: "the agent's edit, cut short", withheld: 'edited, content not kept', by_hand: 'by hand, between turns', between_turns: 'changed between turns' };
 
 /**
  * The gutter of one line. With the edits of the local index: an edit's line says its agent and the person's request
@@ -363,7 +363,7 @@ export function renderBlame(result, { color = false } = {}) {
     const colorOf = (agent) => COLORS[agent] ?? (agent ? 250 : DIM);
     const cut = (text, width) => (text.length > width ? `${text.slice(0, width - 1)}…` : text.padEnd(width));
     // With the edits, a line of no agent may still be in a commit of a session: none says no agent edit wrote it.
-    const label = (kind) => ({ none: result.edits ? 'no agent edit' : 'no session', uncommitted: 'not committed' })[kind] ?? AGENT_NAMES[kind] ?? kind;
+    const label = (kind) => ({ none: result.edits ? 'no agent edit' : 'no session', uncommitted: 'not committed', by_hand: 'by hand' })[kind] ?? AGENT_NAMES[kind] ?? kind;
     const width = String(result.lines.at(-1)?.n ?? 1).length;
     const out = [`${result.file}${result.rev !== 'HEAD' ? ` at ${result.rev}` : ''}`, ''];
     let previous = null;

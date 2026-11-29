@@ -19,7 +19,8 @@ import { required } from '../lib/programs.mjs';
 import { keepCutoff } from './cli.mjs';
 import { RpcError } from './rpc.mjs';
 import { visible } from './safety.mjs';
-import { agentName, catalog, index } from './serve-index.mjs';
+import { agentName, catalog, index, runView } from './serve-index.mjs';
+import { agentOfSession, sessionPath } from '../lib/sessions.mjs';
 
 const run = promisify(execFile);
 
@@ -129,12 +130,23 @@ export const BLAME_METHODS = {
             const r = await lookUp(kept.read, {
                 ask: async (body) => blameAnswer(db, body, { show: visible }),
                 edits: async (result, context) => blameEdits(db, result, context, { show: visible, keepFrom: keepCutoff(s.home) }),
+                // A trailer naming a session the index does not hold, whose file is on this computer: not read yet (an
+                // index run going on, or one to come), not gone.
+                local: (id) => {
+                    const agent = agentOfSession(id);
+                    return agent && sessionPath(agent, id) ? { agent, title: null, first_prompt: null } : null;
+                },
             });
+            // An index run going on: sessions not read yet are missing from the answer (indexing, its Run).
+            const run = runView(s.home);
+            const indexing = run && ['starting', 'listing', 'running'].includes(run.status) ? run : null;
             const commits = Object.fromEntries(Object.entries(r.commits).map(([sha, c]) => [sha, { committed_at: c.committed_at, agent_sessions: c.agent_sessions, sessions: c.sessions, closed: c.closed, none: c.none, local: c.local, shown: c.shown }]));
 
             return {
-                ticket, status: r.status, project: kept.read.context.project, commits,
-                lines: r.lines.map(({ n, edit, match, hunk, none, last }) => ({ n, edit, ...(edit ? { match, hunk } : { none, ...(last ? { last } : {}) }) })),
+                ticket, status: r.status, indexing, project: kept.read.context.project, commits,
+                lines: r.lines.map(({ n, edit, match, hunk, none, last, hand, snapshots }) => ({
+                    n, edit, ...(edit ? { match, hunk } : { none, ...(hand ? { hand, match, hunk } : {}), ...(snapshots !== undefined ? { snapshots } : {}), ...(last ? { last } : {}) }),
+                })),
                 edits: r.edits ?? {}, kept_since: r.kept_since ?? null, summary: r.summary, sessions: r.sessions,
             };
         },
@@ -148,7 +160,7 @@ export const BLAME_METHODS = {
             if (key === '' || (key !== null && !cat.projects.has(key))) throw new RpcError(-32602, `The index has no project "${p.project}": take its key from sessions.projects.`);
             const limit = p.limit === undefined || p.limit === null ? RECENT_LIMIT : p.limit;
             if (!Number.isInteger(limit) || limit < 1 || limit > RECENT_MAX) throw new RpcError(-32602, `limit is a whole number from 1 to ${RECENT_MAX}.`);
-            const files = db.query(`select s.project, c.value as path, max(c.turn_at) as at, count(*) as edits, sum(c.additions) as additions, sum(c.deletions) as deletions
+            const files = db.query(`select s.project, c.value as path, max(c.turn_at) as at, count(*) as edits, sum(c.additions) as additions, sum(c.deletions) as deletions, sum(c.basis = 'snapshot') as commands
                 from changes c join sessions s on s.id = c.session where c.kind = 'file' and s.project is not null${key ? ' and s.project = ?' : ''}
                 group by s.project, c.value order by at desc, c.value limit ?`).all(...(key ? [key] : []), limit);
             const sessionsOf = db.query(`select c.session as id, s.agent, s.title, s.first_prompt, max(c.turn_at) as at from changes c join sessions s on s.id = c.session
@@ -162,7 +174,7 @@ export const BLAME_METHODS = {
                 const absolute = project.here ? join(project.root, f.path) : null;
                 const sessions = sessionsOf.all(f.path, f.project);
                 out.push({
-                    path: f.path, project, file: absolute && existsSync(absolute) ? absolute : null, at: iso(f.at), edits: f.edits, additions: f.additions ?? 0, deletions: f.deletions ?? 0,
+                    path: f.path, project, file: absolute && existsSync(absolute) ? absolute : null, at: iso(f.at), edits: f.edits, by_command: f.commands ?? 0, additions: f.additions ?? 0, deletions: f.deletions ?? 0,
                     sessions: sessions.slice(0, RECENT_SESSIONS).map((r) => ({ id: r.id, agent: r.agent, agent_name: agentName(r.agent), title: visible(r.title || String(r.first_prompt ?? '').split('\n').find((l) => l.trim())?.trim().slice(0, 120) || '') || null, at: iso(r.at) })),
                     more: Math.max(0, sessions.length - RECENT_SESSIONS), agents: [...new Set(sessions.map((r) => r.agent))],
                     uncommitted: changed ? changed.has(f.path) : null,
@@ -183,7 +195,7 @@ export const BLAME_METHODS = {
             const { subagentName } = await load();
             const head = db.query("select head from subagents where session = ? and id = ? and kind = 'subagent'");
             const byPath = new Map();
-            for (const r of db.query("select value, op, cursor, agent, additions, deletions, turn_at, own from changes where session = ? and kind = 'file' order by cursor, id").all(id)) {
+            for (const r of db.query("select value, op, cursor, agent, additions, deletions, turn_at, own, basis from changes where session = ? and kind = 'file' order by cursor, id").all(id)) {
                 const f = byPath.get(r.value) ?? { path: r.value, ops: [], edits: 0, additions: 0, deletions: 0, first_cursor: r.cursor, subagents: [], own: false };
                 f.op = r.op;
                 if (r.op && !f.ops.includes(r.op)) f.ops.push(r.op);
@@ -196,11 +208,13 @@ export const BLAME_METHODS = {
                 // A subagent's edit is at the session's turn that started it; its own turn: sessions.subagent.
                 if (r.agent && !f.subagents.some((a) => a.id === r.agent)) f.subagents.push({ id: r.agent, name: visible(subagentName(JSON.parse(head.get(id, r.agent)?.head ?? '{}'))) });
                 f.by_session ||= !r.agent;
+                // Seen by the git snapshots only: the agent changed it by a command it ran.
+                f.by_command ||= r.basis === 'snapshot';
                 byPath.set(r.value, f);
             }
             const files = [...byPath.values()].map((f) => {
                 const absolute = session.cwd ? join(session.cwd, f.path) : null;
-                return { ...f, by_session: Boolean(f.by_session), file: absolute && existsSync(absolute) ? absolute : null };
+                return { ...f, by_session: Boolean(f.by_session), by_command: Boolean(f.by_command), file: absolute && existsSync(absolute) ? absolute : null };
             });
 
             return { session_id: id, files };

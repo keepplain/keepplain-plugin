@@ -104,6 +104,22 @@ export function subagentChanges(turns, sessionTurns, cursor, agent) {
     return changesOf(turns).map((c) => ({ ...c, cursor, request_cursor: request[0], request: request[1], agent }));
 }
 
+/**
+ * The last request at or before turn $cursor, by the rules of changesOf: [cursor, text] or [null, null]. For what the
+ * index reads beside the turns (the git snapshots: index.mjs, readTree).
+ */
+export function requestBefore(turns, cursor) {
+    let request = [null, null];
+    for (let i = 0; i <= cursor && i < turns.length; i++) {
+        const turn = turns[i];
+        if (turn.rewound || turn.role !== 'user') continue;
+        const asked = isRequest(turn) ? requestOf(String(turn.text ?? '')) : null;
+        if (asked !== null) request = [i, asked.slice(0, REQUEST_CHARS)];
+    }
+
+    return request;
+}
+
 /** WorkMemory::changeOf: the file a turn changed, or the commit a snapshot saw at it. */
 function changeOf(turn, committing, printed) {
     const change = turn.change;
@@ -128,6 +144,9 @@ function changeOf(turn, committing, printed) {
 
     return { kind: 'commit', value: lower, op: null, own };
 }
+
+/** Whether a turn is the agent's call of a tool that runs a shell command (SHELL_TOOLS). */
+export const isShellCall = (turn) => Boolean(turn?.call) && SHELL_TOOLS.has(String(turn.call).toLowerCase().split(/__|[/:]/).pop());
 
 /** WorkMemory::gitCommitOf: the command of the agent's shell call running git commit, or null. */
 export function gitCommitOf(turn) {

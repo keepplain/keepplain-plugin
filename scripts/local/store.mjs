@@ -28,7 +28,20 @@
  *     marks (lib/slim.mjs FileChange: basis "call", taken from the call's input, as a subagent's edits are; before
  *     "unknown", a file written over whose old content is not known; unconfirmed 1, the tool's answer did not say it
  *     applied); additions, deletions: the lines a file's change added and removed (its diff's counts, whole even when
- *     the diff is cut; null for a commit);
+ *     the diff is cut; null for a commit); basis "snapshot": a file the agent changed between a prompt and its stop that
+ *     the git snapshots saw and none of its edits did, by a command of its that names the file, at that command's turn,
+ *     from tree_changes;
+ *   - tree_changes: what the plugin's git snapshots (lib/snapshots.mjs) saw change between two of a session's turns,
+ *     each file once an interval: by agent (up to a stop, or when the agent wrote in between) or human (between a stop
+ *     and the next prompt: the person's own edits); cursor, the turn it is at (the agent's last turn in the interval,
+ *     or the prompt the person's edits led to); from_at and at, the interval (seconds); edited 1 when an edit of the
+ *     agent's (changes) changed the file in the interval too; command, the turn of the agent's last shell call in the
+ *     interval that names the file (null: none did: sessions run side by side in one working tree, and what one's
+ *     snapshots saw may be another's or the person's); data, the diff (zstd, checked for secrets as the turns
+ *     are), null where it is withheld or too big to read. Kept from the snapshots when the session is read: a
+ *     snapshot goes after 14 days, and a session read again after that keeps what was read of it before. A rebuild of
+ *     the index (a new schema) reads only the snapshots still there;
+ *   - sessions.snapshots: how many snapshots the session had when it was read (null: none, the hooks took none);
  *   - tasks: the pieces of work sessions are grouped into (tasks.mjs);
  *   - usage: the tokens its model calls spent (lib/usage.mjs, as the site counts them), per hour and model: the app's
  *     statistics (serve-storage.mjs). cache_write_5m and cache_write_1h are the part of cache_write the agent gave a
@@ -124,8 +137,12 @@ import { dirname, join } from 'node:path';
  * diff, Turn.change), for the files agents changed lately and those of a session (serve: changes.recent,
  * sessions.files) without reading every session's turns; and lib/turns.mjs of 29.11.2026: a call whose answer has no
  * text (ToolSearch's, links alone) carries no_output among its flags, so the answers after it are not drawn under it.
+ * 21: what the plugin's git snapshots saw change between a session's turns (tree_changes; changes with basis
+ * "snapshot": the agent's work no edit of its shows, by a command), and how many snapshots a session had
+ * (sessions.snapshots); a Cursor session's folder, from its hooks' notes or its transcripts' folder, so its edits are
+ * in its project (index.mjs, readSession).
  */
-export const SCHEMA = 20;
+export const SCHEMA = 21;
 
 /** contentless_delete, which the passages' index needs, came in SQLite 3.43 (macOS 14's own). */
 const OLDEST_SQLITE = [3, 43, 0];
@@ -168,7 +185,8 @@ create table if not exists sessions (
     parent text,
     parent_kind text,
     parent_cursor integer,
-    root text
+    root text,
+    snapshots integer
 );
 create index if not exists sessions_project on sessions(project, started_at);
 create index if not exists sessions_task on sessions(task);
@@ -239,6 +257,28 @@ create table if not exists changes (
 );
 create index if not exists changes_value on changes(kind, value);
 create index if not exists changes_session on changes(session);
+create table if not exists tree_changes (
+    id integer primary key,
+    session text not null references sessions(id) on delete cascade,
+    seq integer not null,
+    path text not null,
+    op text,
+    by text not null,
+    cursor integer,
+    request_cursor integer,
+    request text,
+    from_at integer,
+    at integer,
+    additions integer,
+    deletions integer,
+    edited integer not null default 0,
+    command integer,
+    truncated integer not null default 0,
+    withheld text,
+    data blob
+);
+create index if not exists tree_changes_path on tree_changes(path);
+create index if not exists tree_changes_session on tree_changes(session);
 create table if not exists usage (
     session text not null references sessions(id) on delete cascade,
     hour integer not null,
@@ -394,7 +434,7 @@ function upgradeNote(db) {
 export const upgraded = (db) => db.query("delete from index_meta where key = 'upgrade'").run();
 
 /** What the index builds from the sessions' files: everything but the agents' links. */
-const BUILT = ['usage', 'turns', 'subagents', 'session_uuids', 'session_starts', 'passages', 'changes', 'sessions', 'tasks', 'passage_words', 'title_words'];
+const BUILT = ['usage', 'tree_changes', 'turns', 'subagents', 'session_uuids', 'session_starts', 'passages', 'changes', 'sessions', 'tasks', 'passage_words', 'title_words'];
 
 /**
  * The agents' links of an index of any schema, by the columns every schema had (session, task) and those it has of the
