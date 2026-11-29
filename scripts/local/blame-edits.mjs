@@ -44,7 +44,7 @@
  * not_in_edits or cut, last: the edit of its scope that wrote at this place, and with not_in_edits what it wrote
  * there (wrote), when its runs say where.
  */
-import { commandWrites, gitPath, isShellCall, requestBefore, shellCommand } from './changes.mjs';
+import { commandFolders, commandWrites, gitPath, isShellCall, requestBefore, shellCommand } from './changes.mjs';
 import { REWORK_DAYS, subagentName, subagentOf, turnsOf } from './memory.mjs';
 import { readable } from './safety.mjs';
 import { unpackJson } from './store.mjs';
@@ -74,30 +74,12 @@ const slash = (path) => String(path ?? '').replace(/\\/g, '/').replace(/\/+$/, '
 
 /**
  * What another session's shell command says of a file of this working tree ($path from its $root), as commandWrites:
- * by the file's whole path as typed (slashes, backslashes, Git Bash's /f/…); or, for a session of this working tree
- * that moves nowhere (no cd), by its path from that session's folder. Its name alone may be another file of that name
- * (a memory folder's notes beside the docs, another clone): not this one. The best of what they say.
+ * by the file's path, whole (slashes, backslashes, Git Bash's /f/…) or from the folder the command runs in (that
+ * session's, moved by a cd in it). Its name alone may be another file of that name (a memory folder's notes beside the
+ * docs, another clone): not this one.
  */
 function otherWrites(typed, path, root, cwd) {
-    const text = String(typed ?? '');
-    const lower = text.toLowerCase();
-    const file = `${root}/${slash(path)}`;
-    const rank = { writes: 0, unknown: 1, names: 2 };
-    let best = null;
-    const say = (w) => {
-        if (w && (best === null || rank[w] < rank[best])) best = w;
-    };
-    for (const form of new Set([file, file.replace(/\//g, '\\'), file.replace(/\//g, '\\\\'), file.replace(/^([a-z]):/, '/$1')])) {
-        const at = lower.indexOf(form);
-        if (at >= 0) say(commandWrites(text, text.slice(at, at + form.length)));
-    }
-    const dir = slash(cwd);
-    if (dir && (file === dir || file.startsWith(`${dir}/`)) && !/(^|[\s;&|(])(cd|pushd|popd|Set-Location)(\s|$)/i.test(text)) {
-        const from = String(path).replace(/\\/g, '/');
-        say(commandWrites(text, from.slice(from.length - (file.length - dir.length - 1))));
-    }
-
-    return best;
+    return commandWrites(String(typed ?? ''), { file: `${root}/${slash(path)}`, cwd: cwd ?? null });
 }
 
 /** The hunks of a diff, each with its new side in order ([{text, added}]) and its lines as kept. A patch without @@ (a new file) is one hunk. */
@@ -291,7 +273,7 @@ function thenOf(row, turns, show) {
  * $context the file's names, its commits' times before them and its last commit (readBlame). $show: what the texts go
  * through (readable for an agent, visible for the person).
  */
-export function blameEdits(db, result, context, { show = readable, keepFrom = null, cleared = new Set() } = {}) {
+export function blameEdits(db, result, context, { show = readable, keepFrom = null, cleared = new Set(), steps = false } = {}) {
     const { commits } = result;
     // Since when the index holds the project's sessions: its first one here, or the keeping time's start ($keepFrom,
     // cli.mjs keepCutoff), the later. A commit older than that was written before KeepPlain kept anything of it.
@@ -343,7 +325,9 @@ export function blameEdits(db, result, context, { show = readable, keepFrom = nu
             const text = (t) => String(t.text ?? '').replace(/\\+/g, '/').toLowerCase();
             const names = active.some(({ t }) => text(t).includes(String(row.value).toLowerCase()) || text(t).includes(name.toLowerCase())) ? 'path'
                 : active.some(({ t }) => text(t).includes(folder.toLowerCase())) ? 'folder' : null;
-            const wrote = active.filter(({ t }) => isShellCall(t) && otherWrites(shellCommand(t), row.value, root, s.cwd) === 'writes').at(-1) ?? null;
+            // Each call from the folder it starts in (a cd of an earlier call carries).
+            const folders = commandFolders(turns, s.cwd);
+            const wrote = active.filter(({ t, cursor }) => isShellCall(t) && otherWrites(shellCommand(t), row.value, root, folders.get(cursor) ?? s.cwd) === 'writes').at(-1) ?? null;
             found.push({ id: s.id, agent: s.agent, title: s.title || String(s.first_prompt ?? '').split('\n').find((l) => l.trim())?.trim().slice(0, 120) || null, names, writes: Boolean(wrote), command: wrote ? wrote.cursor : null });
         }
         // Those whose turns name the file first, then the working tree's folder.
@@ -527,7 +511,59 @@ export function blameEdits(db, result, context, { show = readable, keepFrom = nu
         return { edit: null, none: o.none, ...(o.snapshots !== undefined ? { snapshots: o.snapshots } : {}), ...(o.last ? { last: { edit: keyOf(o.last, o.by), ...(o.wrote !== undefined ? { wrote: show(o.wrote) } : {}) } } : {}) };
     });
 
-    return { edits, lines, kept_since: keptSince === null ? null : new Date(keptSince).toISOString() };
+    return { edits, lines, kept_since: keptSince === null ? null : new Date(keptSince).toISOString(), ...(steps ? { steps: stepsOf(result, out, scopeOf, placed, keyOf, show) } : {}) };
+}
+
+/**
+ * The edits that changed one place one after another within one commit (an edit, then one over it, committed
+ * together), the newest first: git sees the commit's last state only. From the edits that hold the lines a commit
+ * added (result.lines with added), back through an earlier edit of the same scope whose added lines are what a later
+ * one's hunk there removed, and so on. The earlier ones are calls: a snapshot's change is judged by the lines it holds
+ * (who changed it, by hand only when nobody else was at work), and an earlier one holds none of them any more.
+ * [{edit: key, hunks: [{header, lines}] (its hunks at this place; [] when its content is withheld), truncated?}].
+ */
+function stepsOf(result, out, scopeOf, placed, keyOf, show) {
+    const added = result.lines.map((l, i) => (l.added ? i : -1)).filter((i) => i >= 0);
+    if (!added.length) return [];
+    const scope = scopeOf(result.lines[added[0]].commit);
+    const all = scope.all.map(placed);
+    const byOf = (e) => (scope.then.includes(e.row) ? (e.row.tree ? 'snapshots_before' : 'edits_before') : null);
+    const found = new Map();
+    // The edits holding the commit's lines, and the hunks of theirs that hold them.
+    for (const i of added) {
+        const e = out[i]?.edit;
+        const hunk = out[i]?.hunk;
+        if (!e || !Number.isInteger(hunk)) continue;
+        if (!found.has(e)) found.set(e, new Set());
+        found.get(e).add(hunk);
+    }
+    const queue = [...found.keys()];
+    while (queue.length) {
+        const later = queue.shift();
+        const removed = new Set([...found.get(later)].flatMap((k) => later.hunks[k]?.lines ?? []).filter((l) => l.startsWith('-')).map((l) => norm(l.slice(1))).filter((t) => !plain(t)));
+        if (!removed.size) continue;
+        // Older than it in the scope (the scope is the latest first), a call, writing what it removed.
+        // A line put to another session's command (asOther) is its snapshot's change, where it stands in the scope.
+        const at = all.findIndex((x) => String(x.row.id) === String(later.row.id).split('@')[0]);
+        for (const e of all.slice(at + 1)) {
+            // In this commit's time (after the file's commit before it): an older edit is an older commit's version.
+            if (e.row.tree || !scope.window || e.row.turn_at === null || e.row.turn_at <= scope.window.from || e.row.turn_at > scope.window.to) continue;
+            const hunks = e.hunks.map((h, k) => (h.side.some((s) => s.added && removed.has(s.text)) ? k : -1)).filter((k) => k >= 0);
+            if (!hunks.length) continue;
+            if (!found.has(e)) {
+                found.set(e, new Set());
+                queue.push(e);
+            }
+            for (const k of hunks) found.get(e).add(k);
+        }
+    }
+
+    const order = (e) => all.findIndex((x) => String(x.row.id) === String(e.row.id).split('@')[0]);
+    return [...found.keys()].sort((a, b) => order(a) - order(b)).map((e) => ({
+        edit: keyOf(e, byOf(e)),
+        hunks: e.change?.withheld ? [] : [...found.get(e)].sort((a, b) => a - b).map((k) => ({ header: e.hunks[k].header, lines: e.hunks[k].lines.map((l) => show(l)) })),
+        ...(e.change?.truncated ? { truncated: true } : {}),
+    }));
 }
 
 /** An edit as the answer gives it (Edit in serve.mjs's header). */
@@ -569,17 +605,25 @@ function commandOf(db, turns, row, show) {
     // A subagent's command has the session's turn that started the subagent, null when no call of the session is known
     // to have (the subagent then found by its own turns).
     if ((row.command === null || row.command === undefined) && !row.command_agent) return null;
-    const name = String(row.value).split('/').pop();
+    // The file by its path from the folder the call starts in (commandFolders); by its name where the session's folder
+    // is not known.
+    const file = row.cwd ? `${slash(row.cwd)}/${row.value}` : null;
+    const of = (folders, cursor) => (file ? { file, cwd: folders.get(cursor) ?? row.cwd } : String(row.value).split('/').pop());
+    const folders = commandFolders(turns, row.cwd);
     let t = turns[row.command];
+    let name = of(folders, row.command);
     let sub = null;
     // A subagent's command: found again in its own turns in the interval, one that writes the file first.
     if (row.command_agent) {
         const [from, to] = [(row.from_at ?? 0) * 1000 - 2000, (row.at ?? 0) * 1000 + 2000];
-        const own = (subagentOf(db, row.session, row.command_agent)?.turns ?? []).map((x, cursor) => ({ x, cursor }))
-            .filter(({ x }) => typeof x.at === 'number' && x.at >= from && x.at <= to && isShellCall(x) && commandWrites(shellCommand(x), name));
-        const found = own.filter(({ x }) => commandWrites(shellCommand(x), name) === 'writes').at(-1) ?? own.at(-1) ?? null;
+        const subTurns = subagentOf(db, row.session, row.command_agent)?.turns ?? [];
+        const subFolders = commandFolders(subTurns, row.cwd);
+        const own = subTurns.map((x, cursor) => ({ x, cursor }))
+            .filter(({ x, cursor }) => typeof x.at === 'number' && x.at >= from && x.at <= to && isShellCall(x) && commandWrites(shellCommand(x), of(subFolders, cursor)));
+        const found = own.filter(({ x, cursor }) => commandWrites(shellCommand(x), of(subFolders, cursor)) === 'writes').at(-1) ?? own.at(-1) ?? null;
         if (!found) return null;
         t = found.x;
+        name = of(subFolders, found.cursor);
         sub = { id: row.command_agent, cursor: found.cursor };
     }
     if (!t) return null;

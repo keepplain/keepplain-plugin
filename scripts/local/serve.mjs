@@ -679,8 +679,9 @@
  *   yet are missing from this answer; ask again once index.finished comes), project: key|null, commits: {sha: {committed_at, agent_sessions (its
  *   Agent-Session trailers), sessions: [CommitSession], closed: [], none, local: null, shown}}, lines: [LineEdit],
  *   edits: {key: Edit}, kept_since: ISO|null, summary: [{kind, lines}], sessions: [CommitSession & {key, lines}]}. The
- *   second step of the blame.file that gave ticket; a ticket is taken once and kept 10 minutes (the last eight):
- *   -32002 otherwise (ask blame.file again). -32005 without an index. kept_since: since when the index holds this
+ *   second step of the blame.file that gave ticket; a ticket is kept 10 minutes (the last eight), for blame.edits
+ *   (asked again, the same answer: changed 30.11.2026, it was taken once) and blame.history: -32002 otherwise (ask
+ *   blame.file again). -32005 without an index. kept_since: since when the index holds this
  *   project's sessions (its first session here, or the start of the keeping time, the later). summary and sessions
  *   count the lines by the edit behind each (kind: the edit's agent, none for a line no agent edit wrote, uncommitted
  *   for one not committed that none wrote either; sessions: those whose edits wrote lines, the most lines first), not
@@ -777,6 +778,31 @@
  *   as above. cursor is the agent's last turn in the interval (the command's, for another session's), or for the
  *   person's change the prompt it led to (request then is that prompt; said and then null). Its key names it for this
  *   answer only.
+ * blame.history {ticket, from, to, limit?: 1..50 (default 10), before?: key} (new 30.11.2026) → {ticket, file, from, to,
+ *   head: {from, to}|null, indexing: Run|null, versions: [Version], next: key|null}. Blame's Earlier versions: what the
+ *   block of lines from..to of a blame.file's answer (its line numbers) was before, the newest version first. How it
+ *   is worked out (scripts/lib/blame-history.mjs): the block mapped onto HEAD (git diff -U0 HEAD; head, where it is
+ *   there, null when every line of it is new), then git log -L of that block, which follows the block through each
+ *   change and the file through renames; each commit's hunk of the block is a version, and its added lines are put to
+ *   their edits as a blame of that commit would put them (the same rules as blame.edits: an edit, a snapshot's
+ *   change, by_hand, between_turns, during_turns, or why there is none). Within one commit, the edits of its scope that
+ *   changed the place one after another (an edit, then one over it, committed together) are versions of their own, in
+ *   the order of their turns: what git cannot know. Paged by commits: limit commits (the change not committed yet
+ *   counts as one), a commit's steps never apart; next, the key to give as before for the next page, null at the end.
+ *   The first page of a block: 0.42 s in the median, 0.47 s at worst (12 blocks of this computer's files with the
+ *   longest past, up to 29 versions), two thirds of it git (git diff and one git log -L for the whole past, read once
+ *   a ticket and block; the commits' times in one run); the same block again on that ticket, 0.11 s.
+ *   Version: {key, kind: "uncommitted" | "commit" | "step", commit: null (uncommitted) | {sha, short, subject, author,
+ *   author_time, path (the file's name then), from_path? (the name it had before, when this commit renamed it),
+ *   committed_at, agent_sessions, sessions: [CommitSession], closed, none, local, shown, diff? (with a step: the whole
+ *   commit's hunk, as below)}, step?: {n (1: the first of the commit's edits at this place), of}, edit? (with a step:
+ *   the key of its edit, in edits), diff: {hunks: [{header (an edit's, null for git's), old_start?, old_count?,
+ *   new_start?, new_count?, lines: [" kept" | "-removed" | "+added"]}], truncated?: true (an edit's diff kept only in
+ *   part)} | null (why: "withheld", its content not kept), lines: [LineEdit & {text}] (the lines the version added,
+ *   numbered as the file was then; a step's, those its edit holds, the newest with those no step holds), edits: {key:
+ *   Edit} (those the lines name, and a step's edit)}. A version that only removed lines has lines []: its diff shows
+ *   them. -32602 for from or to not lines of that blame, reversed, or a before not of this block; -32603 when git
+ *   could not read the past.
  * changes.recent {project?: key, limit?: 1..200 (default 30)} → {files: [{path, project: Project, file: absolute
  *   path|null (on this computer, in the project's folder), at (the last edit), edits, by_command (how many of them the
  *   git snapshots saw, by a command of the agent's; one an edit shows too is counted once, as the edit), additions,

@@ -8,6 +8,7 @@
  * that no turn shows (a commit made by hand after the session), and the folder's prefix in its repository.
  */
 
+import { posix } from 'node:path';
 import { isRequest } from './viewer.mjs';
 
 /** SessionSlimmer::SHELL_TOOLS: the tools that run a shell command. */
@@ -263,19 +264,20 @@ function commandParts(text) {
 }
 
 /**
- * Whether a script writes the file named $file (a pattern): its path, as a whole string of the script, written by
- * open(…, "w"), writeFileSync or Path(…).write_text; held in a variable that is written so; or given to a function of
- * the script's own when the script writes. Only naming it (in a text it puts into another file, an import) is not.
+ * Whether a script writes the file $file spells (a pattern of its spellings, $flags its regexp's): its path, as a
+ * whole string of the script, written by open(…, "w"), writeFileSync or Path(…).write_text; held in a variable that is
+ * written so; or given to a function of the script's own when the script writes. Only naming it (in a text it puts
+ * into another file, an import) is not. $any: the name with any folders before it (a command with no folder known).
  */
-function scriptWrites(body, file) {
-    const path = `['"\`](?:[^'"\`\\s]*[\\\\/])?${file}['"\`]`;
-    const into = (what) => new RegExp(`(?:\\bopen|io\\.open|codecs\\.open)\\(\\s*${what}\\s*,\\s*(?:mode\\s*=\\s*)?['"][wax]|(?:writeFileSync|writeFile|appendFileSync|file_put_contents|WriteAllText)\\(\\s*${what}|Path\\(\\s*${what}\\s*\\)\\.write_(?:text|bytes)`);
+function scriptWrites(body, file, flags = '', any = true) {
+    const path = any ? `['"\`](?:[^'"\`\\s]*[\\\\/])?(?:${file})['"\`]` : `['"\`](?:${file})['"\`]`;
+    const into = (what) => new RegExp(`(?:\\bopen|io\\.open|codecs\\.open)\\(\\s*${what}\\s*,\\s*(?:mode\\s*=\\s*)?['"][wax]|(?:writeFileSync|writeFile|appendFileSync|file_put_contents|WriteAllText)\\(\\s*${what}|Path\\(\\s*${what}\\s*\\)\\.write_(?:text|bytes)`, flags);
     if (into(path).test(body)) return true;
-    for (const m of body.matchAll(new RegExp(`(?<![\\w$])([A-Za-z_$][\\w$]*)\\s*=\\s*(?:Path\\(\\s*)?${path}`, 'g'))) {
+    for (const m of body.matchAll(new RegExp(`(?<![\\w$])([A-Za-z_$][\\w$]*)\\s*=\\s*(?:Path\\(\\s*)?${path}`, `g${flags}`))) {
         const v = escape(m[1]);
         if (into(`${v}\\b`).test(body) || new RegExp(`(?<![\\w$])${v}\\.write_(?:text|bytes)`).test(body)) return true;
     }
-    for (const m of body.matchAll(new RegExp(`(?<![\\w$.])([A-Za-z_$][\\w$]*)\\(\\s*${path}`, 'g'))) {
+    for (const m of body.matchAll(new RegExp(`(?<![\\w$.])([A-Za-z_$][\\w$]*)\\(\\s*${path}`, `g${flags}`))) {
         const f = escape(m[1]);
         if (/^(open|readFileSync|readFile|existsSync|statSync|require|Path|print|join|resolve)$/.test(m[1])) continue;
         const defined = new RegExp(`\\bdef\\s+${f}\\s*\\(|\\bfunction\\s+${f}\\s*\\(|(?<![\\w$])${f}\\s*=\\s*(?:async\\s*)?(?:\\([^)]*\\)|[\\w$]+)\\s*=>`);
@@ -285,61 +287,165 @@ function scriptWrites(body, file) {
     return false;
 }
 
+const slashed = (path) => String(path ?? '').replace(/\\/g, '/').replace(/\/+$/, '');
+
 /**
- * Whether a shell command, by its text, writes the file named $name: 'writes' (a redirection or tee into it, sed -i or
- * perl -pi given it after their expression, a copy or move onto it, a formatter's write, a checkout or restore of it,
+ * The ways a command run in folder $dir spells the file $file (absolute): its whole path (F:/…, F:\…, Git Bash's
+ * /f/…) and, the folder known, its path from there ("screens/blame.js", "./screens/blame.js", with / or \). A pattern
+ * of alternatives, compared without case (Windows' paths). Never the name alone when the file is not in that folder.
+ */
+function spellings(file, dirs) {
+    const abs = slashed(file);
+    const forms = new Set([abs, abs.replace(/\//g, '\\'), abs.replace(/^([A-Za-z]):/, (_, d) => `/${d.toLowerCase()}`)]);
+    for (const dir of [].concat(dirs ?? []).filter(Boolean)) {
+        const rel = posix.relative(slashed(dir).toLowerCase(), abs.toLowerCase());
+        if (rel && !rel.includes(':')) for (const r of [rel, `./${rel}`]) forms.add(r).add(r.replace(/\//g, '\\'));
+    }
+
+    return [...forms].sort((a, b) => b.length - a.length).map(escape).join('|');
+}
+
+/** The folder a part of a command line moves to (cd, pushd, Set-Location), from $dir: null when it cannot be told. */
+function movedTo(part, dir) {
+    const m = /^(?:cd|pushd|chdir|Set-Location|sl)(?:\s+-\w+)*(?:\s+(.*))?$/i.exec(part.trim());
+    if (!m) return undefined;
+    let to = String(m[1] ?? '').trim().replace(/^(['"])(.*)\1$/, '$2');
+    if (!to || to === '-' || to.startsWith('~') || to.includes('$')) return null;
+    to = slashed(to).replace(/^\/(?:cygdrive\/)?([A-Za-z])(?=\/|$)/, (_, d) => `${d.toUpperCase()}:`);
+    if (/^[A-Za-z]:(\/|$)/.test(to) || to.startsWith('/')) return posix.normalize(to);
+
+    return dir ? posix.join(slashed(dir), to) : null;
+}
+
+/** A shell call's own folder, where its input names one (Codex's workdir): null otherwise. */
+function workdirOf(turn) {
+    const text = String(turn?.text ?? '');
+    const brace = text.indexOf('{');
+    if (brace < 0) return null;
+    try {
+        const input = JSON.parse(text.slice(brace));
+        const dir = input?.workdir ?? input?.cwd ?? null;
+        return typeof dir === 'string' && dir ? slashed(dir) : null;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * The folders each shell call of a session's $turns may start in: Map(cursor → [folder]). Claude Code's shell may keep
+ * its folder from one call to the next (a cd carries, back to the session's folder, $cwd, when a call leaves it), or
+ * start each in the session's folder, by its version and settings, which its turns do not tell: both, when they differ
+ * (on this computer: a script after a carried cd wrote there, and one after another wrote from the session's folder).
+ * A call whose input names its folder (Codex's workdir) runs there, and moves no other.
+ */
+export function commandFolders(turns, cwd) {
+    const home = cwd ? slashed(cwd) : null;
+    const inside = (d) => Boolean(home && d) && (d.toLowerCase() === home.toLowerCase() || d.toLowerCase().startsWith(`${home.toLowerCase()}/`));
+    const at = new Map();
+    let dir = home;
+    (turns ?? []).forEach((t, i) => {
+        if (!isShellCall(t)) return;
+        const own = workdirOf(t);
+        // Whether the shell kept the folder of the call before is not told by its turns (Claude Code's versions and
+        // settings differ): from either, that one and the session's.
+        at.set(i, own ? [own] : [...new Set([dir, home].filter(Boolean))]);
+        if (own) return;
+        let d = dir;
+        for (const p of commandParts(heredocs(shellCommand(t)).rest)) {
+            const to = movedTo(p, d);
+            if (to !== undefined) d = to;
+        }
+        dir = inside(d) ? d : home;
+    });
+
+    return at;
+}
+
+/**
+ * Whether a shell command, by its text, writes a file: 'writes' (a redirection or tee into it, sed -i or perl -pi
+ * given it after their expression, a copy or move onto it, a formatter's write, a checkout or restore of it,
  * PowerShell's Set-Content, or a script that writes it by its path: scriptWrites), 'names' (it names the file and every
  * part that does only reads it, or only says it in a text it writes into another file), 'unknown' (it names the file
  * otherwise: a script or a program that may or may not write it). null when it does not name it. The parts are taken
  * as the shell takes them: a quoted ; or | does not end one, a heredoc's text is not a command.
+ * $target: {file (absolute), cwd (the folder the command starts in, or the folders it may start in)}: the file by its path, from the folder each part
+ * runs in (a cd in the command moves it, a heredoc's or an inline script's paths are from its part's folder), so
+ * "screens/blame.js" from src/renderer is not src/renderer/blame.js (changed 30.11.2026); or, a name alone, as said
+ * with any folders before it, for a command whose folder is not known.
  */
-export function commandWrites(command, name) {
+export function commandWrites(command, target) {
     const text = String(command ?? '');
-    if (!name) return null;
-    const file = escape(name);
-    // The name as a word of the command: "pay.ts", "src/pay.ts", "'pay.ts'"; not "repay.ts" nor "pay.ts.bak".
-    const named = new RegExp(`(^|[^A-Za-z0-9_.-])${file}($|[^A-Za-z0-9_-])`);
-    if (!named.test(text)) return null;
+    if (!target) return null;
+    const where = typeof target === 'object' ? target : null;
+    const name = where ? slashed(where.file).split('/').pop() : target;
+    if (!name || !text.toLowerCase().includes(name.toLowerCase())) return null;
+    const flags = where ? 'i' : '';
+    // How the file is spelled from a folder, and as a word of the command: "pay.ts", "src/pay.ts", "'pay.ts'"; not
+    // "repay.ts" nor "pay.ts.bak"; with a folder known, not "other/pay.ts" either.
+    const formsAt = (dir) => (where ? spellings(where.file, dir) : escape(name));
+    const namedAt = (dir) => (where
+        ? new RegExp(`(^|[^A-Za-z0-9_.\\-/\\\\~$])(?:${formsAt(dir)})($|[^A-Za-z0-9_\\-/\\\\])`, 'i')
+        : new RegExp(`(^|[^A-Za-z0-9_.-])${escape(name)}($|[^A-Za-z0-9_-])`));
     const { rest, bodies } = heredocs(text);
     const parts = commandParts(rest);
+    // The folder each part runs in.
+    const dirs = [];
+    // A call's start may be either of two folders (commandFolders): each followed.
+    let dir = [].concat(where?.cwd ?? []).filter(Boolean).map(slashed);
+    for (const p of parts) {
+        dirs.push(dir);
+        const moved = (dir.length ? dir : [null]).map((d) => movedTo(p, d));
+        if (moved.some((m) => m !== undefined)) dir = [...new Set(moved.map((m, k) => (m === undefined ? dir[k] : m)).filter(Boolean))];
+    }
     // A heredoc's text is a script when a program reads it (python - <<EOF), or when it is put into a file that a part
     // of the same command runs (cat > fix.py <<EOF … && python fix.py); otherwise it is a file's text, which writes
-    // only that file.
+    // only that file. Its part's folder is where its paths are from.
     const scripts = [];
+    let from = 0;
+    // Whether the command names it at all: in a part, or in a heredoc's text (a file's text that says it).
+    let named = false;
     for (const { head, body } of bodies) {
+        const k = parts.findIndex((p, i) => i >= from && p.startsWith(head));
+        if (k >= 0) from = k;
+        const at = k >= 0 ? dirs[k] : [].concat(where?.cwd ?? []);
+        if (namedAt(at).test(body)) named = true;
         const into = /\b(?:cat|tee)\b[^<]*?>?\s*['"]?([^\s'"<>]+)['"]?\s*<</.exec(head)?.[1];
         const ran = into && parts.some((p) => INTERPRETER.test(p) && p.includes(into.split(/[\\/]/).at(-1)));
-        // A shell's heredoc is a command line itself.
-        if (/^(?:\S*[\\/])?(?:bash|sh|zsh)(?:\.exe)?(?=\s|$)/.test(head.trim()) && commandWrites(body, name) === 'writes') return 'writes';
-        if (INTERPRETER.test(head.trim()) || ran) scripts.push(body);
+        // A shell's heredoc is a command line itself, from that folder.
+        if (/^(?:\S*[\\/])?(?:bash|sh|zsh)(?:\.exe)?(?=\s|$)/.test(head.trim()) && commandWrites(body, where ? { file: where.file, cwd: at } : name) === 'writes') return 'writes';
+        if (INTERPRETER.test(head.trim()) || ran) scripts.push({ body, dir: at });
     }
-    if (scripts.some((s) => scriptWrites(s, file))) return 'writes';
-    let script = scripts.some((s) => named.test(s));
+    if (scripts.some((s) => scriptWrites(s.body, formsAt(s.dir), flags, !where))) return 'writes';
+    let script = scripts.some((s) => namedAt(s.dir).test(s.body));
     // Parts known to only read it: a sed -i whose expression names it, a copy from it.
     const reads = new Set();
-    for (const p of parts) {
-        if (!named.test(p)) continue;
+    for (const [i, p] of parts.entries()) {
+        const spelled = namedAt(dirs[i]);
+        if (!spelled.test(p)) continue;
+        named = true;
+        const forms = formsAt(dirs[i]);
         // A script given inline: python -c, node -e, bun -e, php -r.
         const inline = INTERPRETER.test(p) && /\s(?:-c|-e|-r|--eval|-Command)\s+('[^']*'|"(?:[^"\\]|\\.)*")/.exec(p);
         if (inline) {
-            if (scriptWrites(inline[1].slice(1, -1).replace(/\\(["$`\\])/g, '$1'), file)) return 'writes';
+            if (scriptWrites(inline[1].slice(1, -1).replace(/\\(["$`\\])/g, '$1'), forms, flags, !where)) return 'writes';
             script = true;
             continue;
         }
         // A redirection into it, or tee: outside the part's quoted texts (the quotes of a path kept).
         const bare = p.replace(/'[^']*\s[^']*'|"(?:[^"\\]|\\.)*\s(?:[^"\\]|\\.)*"/g, '""');
-        if (new RegExp(`>>?\\s*["']?[^\\s"'&|;]*${file}`).test(bare) || (/^tee\b/.test(p) && named.test(bare))) return 'writes';
+        const redirect = where ? new RegExp(`>>?\\s*["']?(?:${forms})(?=$|[\\s"'&|;)])`, 'i') : new RegExp(`>>?\\s*["']?[^\\s"'&|;]*${forms}`);
+        if (redirect.test(bare) || (/^tee\b/.test(p) && spelled.test(bare))) return 'writes';
         // sed -i and perl -pi write the files after their expression, not what the expression says.
         const inPlace = /^(?:sed\s+(?:-[a-zA-Z]*i\S*|--in-place\S*)|perl\s+-[a-zA-Z]*i\S*)(?:\s+-[a-zA-Z]+)*\s+(?:-e\s+)?('[^']*'|"(?:[^"\\]|\\.)*"|\S+)([\s\S]*)$/.exec(p);
         if (inPlace) {
-            if (named.test(inPlace[2])) return 'writes';
+            if (spelled.test(inPlace[2])) return 'writes';
             reads.add(p);
             continue;
         }
         // A copy or a move onto it: its last argument.
         const copy = /^(?:cp|mv|Copy-Item|Move-Item)\b([\s\S]*)$/.exec(p);
         if (copy) {
-            if (named.test(copy[1].trim().split(/\s+/).at(-1) ?? '')) return 'writes';
+            if (spelled.test(copy[1].trim().split(/\s+/).at(-1) ?? '')) return 'writes';
             reads.add(p);
             continue;
         }
@@ -350,8 +456,9 @@ export function commandWrites(command, name) {
     }
 
     if (script) return 'unknown';
+    if (!named) return null;
 
-    return parts.every((p) => !named.test(p) || reads.has(p) || READERS.test(p.replace(/^(\w+=\S*\s+)+/, ''))) ? 'names' : 'unknown';
+    return parts.every((p, i) => !namedAt(dirs[i]).test(p) || reads.has(p) || READERS.test(p.replace(/^(\w+=\S*\s+)+/, ''))) ? 'names' : 'unknown';
 }
 
 /** WorkMemory::gitCommitOf: the command of the agent's shell call running git commit, or null. */

@@ -103,6 +103,9 @@ const ready = (async () => {
     write('subcmd.ts', ['// Subcmd.', 'export const SUBCMD = 1;']);
     write('hand.ts', ['// Hand.', 'export const HAND = 1;']);
     write('py.ts', ['// Py.', 'export const PY = 1;']);
+    mkdirSync(file('lib'), { recursive: true });
+    write('twin.ts', ['// Twin.', 'export const TWIN = 1;']);
+    write('lib/twin.ts', ['// Lib twin.', 'export const LIB_TWIN = 1;']);
     git(['add', '-A']);
     git(['commit', '-q', '-m', 'Payments']);
 
@@ -114,6 +117,9 @@ const ready = (async () => {
     write('pay.ts', ['// Payments.', 'const LIMIT = 3;', 'const RETRIES = 5;', 'export function pay(order) {', '  return order.total;', '}']);
     write('hand.ts', ['// Hand.', '// before the snapshots', 'export const HAND = 2;']);
     write('py.ts', ['// Py.', 'export const PY = 2;']);
+    // Two files of one name; the script writes the one in lib/, from there.
+    write('twin.ts', ['// Twin.', 'export const TWIN = 2;']);
+    write('lib/twin.ts', ['// Lib twin.', 'export const LIB_TWIN = 2;']);
     // Session B, in the same working tree, from before A's stop: its agent changes another file by a command.
     snap('start', T0 + 1 * H + 50_000, B);
     snap('prompt', T0 + 1 * H + 60_000, B);
@@ -161,6 +167,7 @@ const ready = (async () => {
         { at: T0 + 1 * H + 2000, call: { name: 'Bash', input: { command: "sed -i 's/RETRIES = 3/RETRIES = 5/' pay.ts" }, result: '' } },
         { at: T0 + 1 * H + 2500, call: { name: 'Bash', input: { command: "sed -i 's/HAND = 1/HAND = 2/' hand.ts" }, result: '' } },
         // A Python script from a heredoc after a cd, writing the file by a variable with more arguments.
+        { at: T0 + 1 * H + 2800, call: { name: 'Bash', input: { command: "cd lib && node - <<'EOF'\nconst fs = require('fs');\nconst s = fs.readFileSync('twin.ts', 'utf8');\nfs.writeFileSync('twin.ts', s.replace('= 1', '= 2'));\nEOF" }, result: '' } },
         { at: T0 + 1 * H + 2700, call: { name: 'Bash', input: { command: `cd ${repo.replace(/\\/g, '/')}; python - <<'EOF'\np='py.ts'\ns=open(p,encoding='utf-8').read()\nopen(p,'w',encoding='utf-8',newline='').write(s.replace('PY = 1','PY = 2'))\nEOF` }, result: '' } },
         { at: T0 + 1 * H + 3000, say: 'Done.' },
         { at: T0 + 2 * H + 1000, prompt: ASK_EDIT, say: 'Logging before the call.' },
@@ -257,6 +264,30 @@ async function blame(path) {
 
     return { lines, at: (text) => lines.find((l) => l.text === text), edits: second.edits };
 }
+
+test('a command writes the file its path names from the folder it runs in, a cd in it moving that folder; not another of the same name', { timeout: 120_000 }, async () => {
+    await ready;
+    // cd lib, then a script writing twin.ts from there: lib/twin.ts, A's.
+    const lib = await blame('lib/twin.ts');
+    const e = lib.edits[lib.at('export const LIB_TWIN = 2;').edit];
+    assert.deepEqual([e?.session, e?.basis, e?.command?.writes], [A, 'snapshot', 'writes']);
+    // The twin at the root, changed in the same interval while B was at work: not A's command's, who changed it not known.
+    const root = (await blame('twin.ts')).at('export const TWIN = 2;');
+    assert.deepEqual([root.edit, root.none], [null, 'during_turns']);
+});
+
+test('the folder a call starts in: a cd of the call before carries (or not: both told), the file then by its path from there', async () => {
+    const { commandFolders, commandWrites } = await import('../../scripts/local/changes.mjs');
+    const call = (command) => ({ role: 'tool', call: 'Bash', text: `Bash ${JSON.stringify({ command })}` });
+    const script = "python - <<'EOF'\np='twin.ts'\nopen(p,'w').write('x')\nEOF";
+    const turns = [call('cd lib'), call(script)];
+    const root = repo.replace(/\\/g, '/');
+    const folders = commandFolders(turns, root);
+    assert.deepEqual(folders.get(1), [`${root}/lib`, root]);
+    assert.equal(commandWrites(script, { file: `${root}/lib/twin.ts`, cwd: folders.get(1) }), 'writes');
+    // Not a file of that name in another folder.
+    assert.equal(commandWrites(script, { file: `${root}/sub/twin.ts`, cwd: folders.get(1) }), null);
+});
 
 test('a line the agent wrote by a command it ran: its session, its request, the command, from the snapshots', { timeout: 120_000 }, async () => {
     await ready;

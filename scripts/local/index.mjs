@@ -41,7 +41,7 @@ import { sessionSubagents, subagentTurnCount, transcriptTurns, unplacedSubagents
 import { UsageCounter } from '../lib/usage.mjs';
 import { usageCount } from '../lib/usage-metrics.mjs';
 import { keepCutoff, keepDays } from './cli.mjs';
-import { changesOf, commandWrites, gitPath, isShellCall, requestBefore, shellCommand, subagentChanges } from './changes.mjs';
+import { changesOf, commandFolders, commandWrites, gitPath, isShellCall, requestBefore, shellCommand, subagentChanges } from './changes.mjs';
 import { snapshotDir, snapshotIntervals } from '../lib/snapshots.mjs';
 import { forgetTree, openTree, recordTree, treeFacts } from './tree-store.mjs';
 import { codexParent, linkSessions, readAppSessions, scratchpadOwner, StartCalls, startCursors, startedByUnnamed } from './children.mjs';
@@ -1032,6 +1032,9 @@ export function readTree(id, turns, cwd, changes, dir = snapshotDir(), subagents
         return same(base, here) ? '' : same(here.slice(0, base.length + 1), `${base}/`) ? `${here.slice(base.length + 1)}/` : null;
     };
     const timed = turns.map((t, cursor) => ({ t, cursor })).filter(({ t }) => !t.rewound && typeof t.at === 'number');
+    // The folder each shell call starts in, the session's and each subagent's (changes.mjs, commandFolders).
+    const folders = commandFolders(turns, here);
+    const subFolders = new Map(subagents.map((s) => [s.id, commandFolders(s.turns, here)]));
     const rows = [];
     facts.intervals.forEach((interval) => {
         const [from, to] = [interval.from, interval.to];
@@ -1053,11 +1056,13 @@ export function readTree(id, turns, cwd, changes, dir = snapshotDir(), subagents
             // The agent's shell call in the interval that names the file, its own or a subagent's: one that writes it by its
             // text first (changes.mjs, commandWrites), the last of them. What makes the change the agent's: a snapshot sees the
             // whole working tree, and sessions of other folders write into it too (a sync script run from another repository).
-            const name = path.split('/').pop();
+            // The file by its path, from the folder each call starts in (commandFolders: the shell keeps a cd from one call
+            // to the next; a cd in a call moves it on).
+            const file = `${here}/${path}`;
             const calls = interval.by !== 'agent' ? [] : [
-                ...timed.filter(({ t }) => t.at >= from - 2000 && t.at <= to + 2000 && isShellCall(t)).map(({ t, cursor: c }) => ({ t, cursor: c, agent: null })),
-                ...subagents.flatMap((s) => s.turns.filter((t) => typeof t.at === 'number' && t.at >= from - 2000 && t.at <= to + 2000 && isShellCall(t)).map((t) => ({ t, cursor: s.cursor, agent: s.id }))),
-            ].map((c) => ({ ...c, writes: commandWrites(shellCommand(c.t), name) })).filter((c) => c.writes);
+                ...timed.filter(({ t }) => t.at >= from - 2000 && t.at <= to + 2000 && isShellCall(t)).map(({ t, cursor: c }) => ({ t, cursor: c, agent: null, dir: folders.get(c) ?? here })),
+                ...subagents.flatMap((s) => s.turns.map((t, k) => ({ t, k })).filter(({ t }) => typeof t.at === 'number' && t.at >= from - 2000 && t.at <= to + 2000 && isShellCall(t)).map(({ t, k }) => ({ t, cursor: s.cursor, agent: s.id, dir: subFolders.get(s.id)?.get(k) ?? here }))),
+            ].map((c) => ({ ...c, writes: commandWrites(shellCommand(c.t), { file, cwd: c.dir }) })).filter((c) => c.writes);
             const call = calls.filter((c) => c.writes === 'writes').at(-1) ?? calls.at(-1) ?? null;
             const edited = interval.by === 'agent' && changes.some((c) => c.kind === 'file' && c.value === path && c.turn_at !== null && c.turn_at * 1000 > from - 1000 && c.turn_at * 1000 <= to + 1000);
             rows.push({

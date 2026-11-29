@@ -13,7 +13,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
-import { lookUp, readBlame } from '../lib/blame.mjs';
+import { UNCOMMITTED, details, fileHistory, lookUp, readAt, readBlame } from '../lib/blame.mjs';
 import { projectOf } from '../lib/git.mjs';
 import { required } from '../lib/programs.mjs';
 import { keepCutoff } from './cli.mjs';
@@ -43,6 +43,105 @@ async function load() {
 }
 
 const iso = (s) => (s === null || s === undefined ? null : new Date(s * 1000).toISOString());
+
+const HISTORY_LIMIT = 10;
+const HISTORY_MAX = 50;
+
+/** A line of an answer as blame.edits gives it (LineEdit). */
+const lineOf = ({ n, edit, match, hunk, none, last, hand, snapshots }) => ({
+    n, edit, ...(edit ? { match, hunk } : { none, ...(hand ? { hand, match, hunk } : {}), ...(snapshots !== undefined ? { snapshots } : {}), ...(last ? { last } : {}) }),
+});
+
+/** A commit of an answer as blame.edits gives it. */
+const commitOf = (c) => ({ committed_at: c.committed_at, agent_sessions: c.agent_sessions, sessions: c.sessions, closed: c.closed, none: c.none, local: c.local, shown: c.shown });
+const commitsOf = (commits) => Object.fromEntries(Object.entries(commits).map(([sha, c]) => [sha, commitOf(c)]));
+
+/** The lookUp of a blame's ticket, once: blame.edits and blame.history read it again. */
+async function editsOf(s, kept) {
+    kept.answer ??= (async () => {
+        const db = await index(s);
+        const { blameAnswer, blameEdits } = await load();
+        const cleared = await clearedOf(s.home);
+        // The person reads their own sessions here: the texts as kept (visible), not as an agent is given them.
+        return lookUp(kept.read, {
+            ask: async (body) => blameAnswer(db, body, { show: visible }),
+            edits: async (result, context) => blameEdits(db, result, context, { show: visible, keepFrom: keepCutoff(s.home), cleared }),
+            local: localSession,
+        });
+    })();
+    try {
+        return await kept.answer;
+    } catch (e) {
+        kept.answer = null;
+        throw e;
+    }
+}
+
+/**
+ * A trailer naming a session the index does not hold, whose file is on this computer: not read yet (an index run
+ * going on, or one to come), not gone.
+ */
+function localSession(id) {
+    const agent = agentOfSession(id);
+    return agent && sessionPath(agent, id) ? { agent, title: null, first_prompt: null } : null;
+}
+
+/** The edits an answer's lines name (edit, hand, last), out of its edits. */
+function editsNamed(lines, edits, more = []) {
+    const keys = new Set([...lines.flatMap((l) => [l.edit, l.hand, l.last?.edit]), ...more].filter(Boolean));
+    return Object.fromEntries([...keys].filter((k) => edits[k]).map((k) => [k, edits[k]]));
+}
+
+/** The block's change not committed yet: its lines added as blame.edits put them. */
+async function uncommittedVersion(s, kept, hunk, from, to) {
+    const r = await editsOf(s, kept);
+    const lines = r.lines.filter((l) => l.n >= from && l.n <= to && l.commit === UNCOMMITTED).map((l) => ({ ...lineOf(l), text: l.text }));
+
+    return { key: 'uncommitted', kind: 'uncommitted', commit: null, diff: { hunks: [{ header: null, ...hunk }] }, lines, edits: editsNamed(lines, r.edits ?? {}) };
+}
+
+/**
+ * A commit's versions of the block: one, its hunk as git has it, the lines it added put to their edits as a blame of
+ * that commit would put them (readAt, then lookUp and blameEdits: the same rules); or, where several edits of its
+ * scope changed the place one after another (steps), one a step, the newest first, each with its own hunk there.
+ */
+async function commitVersions(s, db, { blameAnswer, blameEdits, cleared }, kept, c, dated) {
+    const { result } = kept.read;
+    const lines = [];
+    let n = c.hunk.new_start;
+    for (const l of c.hunk.lines) {
+        if (l.startsWith('-')) continue;
+        lines.push({ n, text: l.slice(1), ...(l.startsWith('+') ? { added: true } : {}) });
+        n++;
+    }
+    const read = readAt({ root: result.root, path: c.path, rev: c.sha, subject: c.subject, author: c.author, author_time: c.author_time, lines, history: kept.fileHistory, dated, projectKey: () => kept.read.context.project });
+    let steps = [];
+    const r = await lookUp(read, {
+        ask: async (body) => blameAnswer(db, body, { show: visible }),
+        edits: async (res, context) => {
+            const got = blameEdits(db, res, context, { show: visible, keepFrom: keepCutoff(s.home), cleared, steps: true });
+            steps = got.steps ?? [];
+            return got;
+        },
+        local: localSession,
+    });
+    const own = r.lines.filter((l) => l.added).map((l) => ({ ...lineOf(l), text: l.text }));
+    const commit = { sha: c.sha, short: c.sha.slice(0, 7), subject: c.subject, author: c.author, author_time: c.author_time, path: c.path, ...(c.from_path ? { from_path: c.from_path } : {}), ...commitOf(r.commits[c.sha]) };
+    const gitDiff = { hunks: [{ header: null, old_start: c.hunk.old_start, old_count: c.hunk.old_count, new_start: c.hunk.new_start, new_count: c.hunk.new_count, lines: c.hunk.lines.map((l) => visible(l)) }] };
+    if (steps.length < 2) return [{ key: c.sha, kind: 'commit', commit, diff: gitDiff, lines: own, edits: editsNamed(own, r.edits ?? {}) }];
+
+    // Several edits at this place before the commit: one version each, the newest (the commit's state) first, each
+    // with the lines of the commit it holds; the lines no step holds with the newest.
+    const stepKeys = new Set(steps.map((x) => x.edit));
+    return steps.map((step, k) => {
+        const mine = own.filter((l) => (l.edit ?? l.hand) === step.edit || (k === 0 && !stepKeys.has(l.edit ?? l.hand)));
+        return {
+            key: k ? `${c.sha}~${k}` : c.sha, kind: 'step', commit: { ...commit, diff: gitDiff }, step: { n: steps.length - k, of: steps.length },
+            diff: step.hunks.length ? { hunks: step.hunks, ...(step.truncated ? { truncated: true } : {}) } : null, ...(step.hunks.length ? {} : { why: 'withheld' }),
+            lines: mine, edit: step.edit, edits: editsNamed(mine, r.edits ?? {}, [step.edit]),
+        };
+    });
+}
 
 /** The sessions whose facts of the snapshots the person cleared (tree-store.mjs): a Set, empty without a store. */
 async function clearedOf(home) {
@@ -134,32 +233,76 @@ export const BLAME_METHODS = {
             const ticket = typeof p.ticket === 'string' ? p.ticket : null;
             const kept = ticket ? tickets(s).get(ticket) : null;
             if (!kept) throw new RpcError(-32002, 'That blame is no longer kept: ask blame.file again.', { id: ticket });
-            tickets(s).delete(ticket);
-            const db = await index(s);
-            const { blameAnswer, blameEdits } = await load();
-            // The person reads their own sessions here: the texts as kept (visible), not as an agent is given them.
-            const r = await lookUp(kept.read, {
-                ask: async (body) => blameAnswer(db, body, { show: visible }),
-                edits: async (result, context) => blameEdits(db, result, context, { show: visible, keepFrom: keepCutoff(s.home), cleared: await clearedOf(s.home) }),
-                // A trailer naming a session the index does not hold, whose file is on this computer: not read yet (an
-                // index run going on, or one to come), not gone.
-                local: (id) => {
-                    const agent = agentOfSession(id);
-                    return agent && sessionPath(agent, id) ? { agent, title: null, first_prompt: null } : null;
-                },
-            });
+            const r = await editsOf(s, kept);
             // An index run going on: sessions not read yet are missing from the answer (indexing, its Run).
             const run = runView(s.home);
             const indexing = run && ['starting', 'listing', 'running'].includes(run.status) ? run : null;
-            const commits = Object.fromEntries(Object.entries(r.commits).map(([sha, c]) => [sha, { committed_at: c.committed_at, agent_sessions: c.agent_sessions, sessions: c.sessions, closed: c.closed, none: c.none, local: c.local, shown: c.shown }]));
 
             return {
-                ticket, status: r.status, indexing, project: kept.read.context.project, commits,
-                lines: r.lines.map(({ n, edit, match, hunk, none, last, hand, snapshots }) => ({
-                    n, edit, ...(edit ? { match, hunk } : { none, ...(hand ? { hand, match, hunk } : {}), ...(snapshots !== undefined ? { snapshots } : {}), ...(last ? { last } : {}) }),
-                })),
-                edits: r.edits ?? {}, kept_since: r.kept_since ?? null, summary: r.summary, sessions: r.sessions,
+                ticket, status: r.status, indexing, project: kept.read.context.project, commits: commitsOf(r.commits),
+                lines: r.lines.map(lineOf), edits: r.edits ?? {}, kept_since: r.kept_since ?? null, summary: r.summary, sessions: r.sessions,
             };
+        },
+    },
+
+    'blame.history': {
+        run: async (s, p) => {
+            const ticket = typeof p.ticket === 'string' ? p.ticket : null;
+            const kept = ticket ? tickets(s).get(ticket) : null;
+            if (!kept) throw new RpcError(-32002, 'That blame is no longer kept: ask blame.file again.', { id: ticket });
+            const { result } = kept.read;
+            const from = lineNumber(p, 'from');
+            const to = lineNumber(p, 'to');
+            const text = new Map(result.lines.map((l) => [l.n, l.text]));
+            if (from === null || to === null || to < from || !text.has(from) || !text.has(to)) throw new RpcError(-32602, 'from and to are the first and the last line of the block, lines of that blame.');
+            const limit = p.limit === undefined || p.limit === null ? HISTORY_LIMIT : p.limit;
+            if (!Number.isInteger(limit) || limit < 1 || limit > HISTORY_MAX) throw new RpcError(-32602, `limit is a whole number from 1 to ${HISTORY_MAX}.`);
+            const before = p.before === undefined || p.before === null ? null : p.before;
+            if (before !== null && typeof before !== 'string') throw new RpcError(-32602, 'before is a version\'s key, as next gave it.');
+            const { blameAnswer, blameEdits } = await load();
+            const { rangeHistory } = await import('../lib/blame-history.mjs');
+            // The blame's own second step first (once a ticket): the project's key, which every version's lookUp asks
+            // its sessions by, and the lines not committed.
+            await editsOf(s, kept);
+            // The file's history (its names, each commit's commit before) beside what git knows of the block, once a ticket
+            // and block: one git log -L for its whole past.
+            kept.fileHistory ??= fileHistory(result.root, result.file, null);
+            kept.fileHistory.catch(() => {});
+            kept.past ??= new Map();
+            const block = `${from},${to}`;
+            if (!kept.past.has(block)) {
+                const pending = rangeHistory({ root: result.root, path: result.file, from, to, text: (n) => text.get(n) });
+                pending.catch(() => {});
+                kept.past.set(block, pending);
+            }
+            let past;
+            try {
+                past = await kept.past.get(block);
+            } catch (e) {
+                kept.past.delete(block);
+                throw new RpcError(-32603, `KeepPlain could not read the past of ${result.file}: ${e.message}`);
+            }
+            // The page: after the commit whose version before names; whole commits (the versions of one are never split).
+            const keys = past.commits.map((c) => c.sha);
+            const after = before === null ? -1 : before === 'uncommitted' ? -1 : keys.indexOf(before.split('~')[0]);
+            if (before !== null && before !== 'uncommitted' && after < 0) throw new RpcError(-32602, `before is a version's key of this block, as next gave it: ${before}`);
+            const versions = [];
+            if (before === null && past.uncommitted) versions.push(await uncommittedVersion(s, kept, past.uncommitted, from, to));
+            let i = after + 1;
+            const page = [];
+            for (let n = versions.length; i < past.commits.length && n < limit; i++, n++) page.push(past.commits[i]);
+            if (page.length) {
+                const db = await index(s);
+                const cleared = await clearedOf(s.home);
+                // Their times and trailers in one git run.
+                const dated = details(result.root, page.map((c) => c.sha));
+                dated.catch(() => {});
+                for (const c of page) versions.push(...(await commitVersions(s, db, { blameAnswer, blameEdits, cleared }, kept, c, dated)));
+            }
+            const run = runView(s.home);
+            const indexing = run && ['starting', 'listing', 'running'].includes(run.status) ? run : null;
+
+            return { ticket, file: result.file, from, to, head: past.head, indexing, versions, next: i < past.commits.length ? (page.length ? page.at(-1).sha : 'uncommitted') : null };
         },
     },
 

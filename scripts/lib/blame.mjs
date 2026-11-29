@@ -77,7 +77,7 @@ export function parsePorcelain(text) {
 }
 
 /** One git command in $cwd; its output, or a Failure-like Error with git's own words. */
-async function git(cwd, args, timeoutMs = 60_000) {
+export async function git(cwd, args, timeoutMs = 60_000) {
     try {
         const { stdout } = await run(required('git'), ['-c', 'core.quotePath=false', ...args], { cwd, encoding: 'utf8', timeout: timeoutMs, maxBuffer: 256 * 1024 * 1024, windowsHide: true });
 
@@ -108,7 +108,7 @@ export async function locate(file, cwd, rev = null) {
 }
 
 /** When each commit was made and the sessions its Agent-Session trailer names, a few hundred commits a call. */
-async function details(root, shas) {
+export async function details(root, shas) {
     const found = {};
     for (let i = 0; i < shas.length; i += 200) {
         const text = await git(root, ['log', '--no-walk=unsorted', '--format=%H%x09%cI%x09%(trailers:key=Agent-Session,valueonly,separator=%x2C)', ...shas.slice(i, i + 200)]);
@@ -127,7 +127,7 @@ async function details(root, shas) {
  * the file had (names: its edits in the sessions are kept under the name it had then); when it was last committed
  * (last: an edit after it is not committed yet).
  */
-async function fileHistory(root, path, rev) {
+export async function fileHistory(root, path, rev) {
     const text = await git(root, ['log', '--follow', '--format=%H%x09%cI', '--name-only', ...(rev ? [rev] : []), '--', path]).catch(() => '');
     const history = [];
     const names = new Set([path]);
@@ -193,6 +193,25 @@ export async function readBlame({ file, cwd = process.cwd(), rev = null, lines =
 
     return {
         result: { file: path, root, rev: rev ?? 'HEAD', lines: blamed.lines, commits },
+        context: { project: null, projectKey, path, rev, pending },
+    };
+}
+
+/**
+ * A first step's answer, as readBlame gives one, for the block of lines a commit $rev left in $path (Blame's Earlier
+ * versions: lib/blame-history.mjs, serve-blame.mjs): each line that commit's, added marking the ones it added; its
+ * time and trailers asked as readBlame asks them ($dated: details' promise for several commits at once, one git run);
+ * the file's history ($history: fileHistory's promise, one for all the
+ * versions of a block). The second step (lookUp) then puts the commit to its sessions and each line to its edit by the
+ * very rules of a blame.
+ */
+export function readAt({ root, path, rev, subject = null, author = null, author_time = null, lines, history, dated = null, projectKey = () => null }) {
+    const commits = { [rev]: { short: rev.slice(0, 7), subject, author, author_time, committed_at: null, path, agent_sessions: [], sessions: [], closed: [], none: 'unknown', local: null } };
+    const pending = Promise.all([dated ?? details(root, [rev]), history]);
+    pending.catch(() => {});
+
+    return {
+        result: { file: path, root, rev, lines: lines.map((l) => ({ n: l.n, commit: rev, text: l.text, ...(l.added ? { added: true } : {}) })), commits },
         context: { project: null, projectKey, path, rev, pending },
     };
 }
