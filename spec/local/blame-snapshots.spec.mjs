@@ -298,6 +298,9 @@ test('the folder a call starts in: a cd of the call before carries (or not: both
     assert.equal(commandWrites(script, { file: `${root}/lib/twin.ts`, cwd: folders.get(1) }), 'writes');
     // Not a file of that name in another folder.
     assert.equal(commandWrites(script, { file: `${root}/sub/twin.ts`, cwd: folders.get(1) }), null);
+    // A redirection between two quoted texts: the text between them is not quoted (it was taken for a quoted text with
+    // a blank, and the redirection with it).
+    assert.equal(commandWrites("printf 'x' > twin.ts 'y'", { file: `${root}/twin.ts`, cwd: root }), 'writes');
 });
 
 test('a line the agent wrote by a command it ran: its session, its request, the command, from the snapshots', { timeout: 120_000 }, async () => {

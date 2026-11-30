@@ -66,6 +66,9 @@ export function longPath(file, cwd = process.cwd(), platform = process.platform)
     if (platform === 'win32') path = localPath(path);
     // Another Git Bash path (/usr/…) names no Windows folder this can tell: as not there, not "not in git".
     if (platform === 'win32' && /^[\\/](?![\\/])/.test(path)) return path;
+    // A drive with no folder after it ("C:5", "C:notes.txt": that drive's current folder, which this process has
+    // not): as given, not made "C:\C:" (changed 30.11.2026).
+    if (platform === 'win32' && /^[A-Za-z]:(?![\\/])/.test(path)) return path;
     path = isAbsolute(path) ? path : resolve(cwd, path);
     try {
         return realpathSync.native(path);

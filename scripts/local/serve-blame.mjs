@@ -13,7 +13,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
-import { MAX_LINES, UNCOMMITTED, details, fileHistory, lookUp, readAt, readBlame } from '../lib/blame.mjs';
+import { MAX_LINES, UNCOMMITTED, details, fileHistory, lineCount, lookUp, readAt, readBlame } from '../lib/blame.mjs';
 import { localPath } from '../lib/paths.mjs';
 import { fileRepository, projectOf } from '../lib/git.mjs';
 import { required } from '../lib/programs.mjs';
@@ -168,7 +168,7 @@ async function commitVersions(s, db, { blameAnswer, blameEdits, cleared }, kept,
     return steps.map((step, k) => {
         const mine = own.filter((l) => (l.edit ?? l.hand) === step.edit || (k === 0 && !stepKeys.has(l.edit ?? l.hand)));
         return {
-            key: k ? `${c.sha}~${k}` : c.sha, kind: 'step', commit: { ...commit, diff: gitDiff }, step: { n: steps.length - k, of: steps.length },
+            key: k ? `${c.sha}~${k}` : c.sha, kind: 'step', commit: { ...commit, diff: gitDiff }, step: { n: steps.length - k, of: steps.length, began_at: step.began_at ?? null },
             diff: step.hunks.length ? { hunks: step.hunks, ...(step.truncated ? { truncated: true } : {}) } : null, ...(step.hunks.length ? {} : { why: 'withheld' }),
             lines: mine, edit: step.edit, edits: editsNamed(mine, r.edits ?? {}, [step.edit]),
         };
@@ -198,18 +198,22 @@ function lineNumber(p, name) {
  * Why a file cannot be blamed, from readBlame's sentence: -32006 with data {why, file}: not_found, folder, not_git,
  * not_in_repository, too_long (with lines: how many it has; give from and to).
  */
-function blameError(e, file) {
+function blameError(e, file, from = null) {
     const said = String(e?.message ?? e);
     const why = /does not exist/.test(said) ? 'not_found' : /is a folder/.test(said) ? 'folder' : /is a binary file/.test(said) ? 'binary' : /is not in a git repository/.test(said) ? 'not_git'
         : /is not in the repository at/.test(said) ? 'not_in_repository' : /has \d+ lines\. Blame a part/.test(said) ? 'too_long' : null;
-    // A part asked past the file's end (git: "file … has only N lines"): the request's, not KeepPlain's.
+    // A part asked past the file's end (git: "file … has only N lines"): the request's, not KeepPlain's; its first line
+    // there, or only its last.
     const only = /has only (\d+) lines?/.exec(said);
-    if (only) return new RpcError(-32602, `from is past the file's end: it has ${only[1]} lines.`, { lines: Number(only[1]) });
+    if (only) return pastEnd(Number(only[1]), from);
     if (!why) return new RpcError(-32603, `KeepPlain could not blame ${file}: ${said}`);
     const lines = why === 'too_long' ? Number(/has (\d+) lines/.exec(said)[1]) : undefined;
 
     return new RpcError(-32006, said, { why, file, ...(lines ? { lines } : {}) });
 }
+
+/** A part of a file of $lines lines asked from line $from: past its end. */
+const pastEnd = (lines, from) => new RpcError(-32602, `${from !== null && from <= lines ? 'to' : 'from'} is past the file's end: it has ${lines} lines.`, { lines });
 
 /** The tickets of this server, the oldest first, the stale ones gone. */
 function tickets(s) {
@@ -250,12 +254,22 @@ export const BLAME_METHODS = {
             const to = lineNumber(p, 'to');
             if ((from === null) !== (to === null) || (from !== null && to < from)) throw new RpcError(-32602, 'from and to go together: the first and the last line, to not before from.');
             // A part as a whole file: at most MAX_LINES lines at a time (changed 30.11.2026: a part was not held to it).
-            if (from !== null && to - from + 1 > MAX_LINES) throw new RpcError(-32602, `from and to take at most ${MAX_LINES} lines at a time.`);
+            // A part past the end of a shorter file says so first: from 1 to 999999 of 449 lines is not "too many".
+            if (from !== null && to - from + 1 > MAX_LINES) {
+                let lines = null;
+                try {
+                    lines = lineCount(file);
+                } catch {
+                    // not a file that can be read: said as any such file
+                }
+                if (lines !== null && to > lines) throw pastEnd(lines, from);
+                throw new RpcError(-32602, `from and to take at most ${MAX_LINES} lines at a time.`);
+            }
             let read;
             try {
                 read = await readBlame({ file, cwd: process.cwd(), lines: from === null ? null : `${from},${to}`, projectKey: (root) => projectOf(root)?.key ?? null });
             } catch (e) {
-                throw blameError(e, file);
+                throw blameError(e, file, from);
             }
             const all = tickets(s);
             const ticket = randomUUID();

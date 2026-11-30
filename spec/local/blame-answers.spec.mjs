@@ -16,6 +16,7 @@ import { after, test } from 'node:test';
 import { openBlame } from '../../scripts/lib/blame-open.mjs';
 import { takeSnapshot } from '../../scripts/lib/snapshots.mjs';
 import { indexAll } from '../../scripts/local/index.mjs';
+import { dbPath, openStore } from '../../scripts/local/store.mjs';
 
 const KEEPPLAIN = fileURLToPath(new URL('../../scripts/keepplain.mjs', import.meta.url));
 const temp = realpathSync.native(mkdtempSync(join(tmpdir(), 'kp-blame-answers-')));
@@ -34,6 +35,12 @@ const D = 'aa000000-0000-4000-8000-0000000000d4';
 const E = 'aa000000-0000-4000-8000-0000000000e5';
 const F = 'aa000000-0000-4000-8000-0000000000f6';
 const G = 'aa000000-0000-4000-8000-0000000000a7';
+const Q = 'aa000000-0000-4000-8000-0000000000a8';
+const V = 'aa000000-0000-4000-8000-0000000000a9';
+const W = 'aa000000-0000-4000-8000-0000000000b0';
+const T = 'aa000000-0000-4000-8000-0000000000b1';
+const R = 'aa000000-0000-4000-8000-0000000000b3';
+const P = 'aa000000-0000-4000-8000-0000000000b4';
 const ASK_TABLE = 'Write the table of values with its pairs';
 const ASK_TWO = 'Make function a return two, and b twenty';
 const ASK_SCRIPT = 'Count the hill monkeys with the troop script';
@@ -163,9 +170,56 @@ const ready = (async () => {
     const title = edit('note.md', 1, ['-# Note', '+# Note, renamed'], ['# Note, renamed', 'Label: done by hand']);
     session(F, [{ at: T0 + 6.5 * H, prompt: `<cross-session-message from="local_aa" from-session="${E}">${ASK_FROM}</cross-session-message>`, calls: [title] }]);
 
+    // V works with snapshots and runs nothing; W, at work in V's interval, runs a Python script that writes io.md by its
+    // path from W's folder (io.open(p, 'w')).
+    const snapV = (kind, at) => assert.ok(takeSnapshot({ session_id: V, cwd: repo }, kind, { dir: snapshots, now: at, budgetMs: 60_000 }), `snapshot ${kind}`);
+    snapV('start', T0 + 7.2 * H);
+    snapV('prompt', T0 + 7.2 * H + 1000);
+    write('io.md', ['By the script.']);
+    snapV('stop', T0 + 7.5 * H);
+    session(V, [{ at: T0 + 7.2 * H + 1000, prompt: ASK_TABLE, say: 'Looked at it.' }]);
+    const py = { name: 'Bash', input: { command: "python - <<'EOF'\nimport io\np='io.md'\nio.open(p,'w',encoding='utf-8').write('By the script.\\n')\nEOF" }, result: '' };
+    session(W, [{ at: T0 + 7.3 * H, prompt: ASK_SCRIPT, calls: [py] }]);
+    // T edits a Go file indented with tabs; its Edit's structuredPatch has each tab of the indent as two spaces, as
+    // Claude Code writes it.
+    write('tabs.go', ['package main', 'func main() {', '\tx := 1', '\tprintln(x)', '}']);
+    const tabbed = edit('tabs.go', 2, [' func main() {', '   x := 1', '   println(x)', '+  println(x + 1)', ' }'], ['package main', 'func main() {', '\tx := 1', '\tprintln(x)', '\tprintln(x + 1)', '}']);
+    session(T, [{ at: T0 + 7.55 * H, prompt: ASK_TWO, calls: [tabbed] }]);
+    // R writes a block; later it changes a line inside it and writes a block like it below: R's first edit's longest
+    // run lies on the copy, whose lines the later edit holds.
+    write('blocks.blade.php', ['<div>', 'head', '</div>']);
+    const BLOCK = ['@foreach($rows as $row)', '<span class="n">', "{{ $row['m'] }}", '</span>', '@endforeach'];
+    const first = edit('blocks.blade.php', 1, [' <div>', ' head', ...BLOCK.map((l) => `+${l}`), ' </div>'], ['<div>', 'head', ...BLOCK, '</div>']);
+    const MARK = "{{ $row['m'] }} %";
+    const changed = ['<div>', 'head', BLOCK[0], BLOCK[1], MARK, BLOCK[3], BLOCK[4], '</div>'];
+    const inside = edit('blocks.blade.php', 4, [` ${BLOCK[1]}`, `-${BLOCK[2]}`, `+${MARK}`, ` ${BLOCK[3]}`], changed);
+    const copy = edit('blocks.blade.php', 8, [' </div>', '+<div>', '+tail', ...BLOCK.map((l) => `+${l}`), '+</div>'], [...changed, '<div>', 'tail', ...BLOCK, '</div>']);
+    session(R, [{ at: T0 + 7.6 * H, prompt: ASK_TABLE, calls: [first] }, { at: T0 + 7.7 * H, prompt: ASK_NEXT, calls: [inside, copy] }]);
+    // P writes calc.py, then changes it by Python run from the shell: a heredoc that adds a line; a later one that
+    // finds that line to add another after it; a script it writes and runs; and a heredoc that adds a common line.
+    const calc = create('calc.py', ['def total(items, ledger):', '    return sum(items)']);
+    const heredoc = (old, now) => ({ name: 'Bash', input: { command: `python - <<'EOF'\np='calc.py'\ns=open(p).read()\ns=s.replace('''${old}''', '''${now}''')\nopen(p,'w').write(s)\nEOF` }, result: '' });
+    const RECORD = '    record_the_total(items, ledger)';
+    const AUDIT = '    audit_the_ledger_now(ledger, items)';
+    const EMIT = '    emit_report_for(ledger, items)';
+    const added = heredoc('def total(items, ledger):', `def total(items, ledger):\n${RECORD}`);
+    const after = heredoc(RECORD, `${RECORD}\n${AUDIT}`);
+    const patcher = create('tools/patch_calc.py', ['import io', "p = 'calc.py'", "s = io.open(p).read()", `s = s.replace('${AUDIT}', '${AUDIT}\\n${EMIT}')`, "io.open(p, 'w').write(s)"]);
+    const run = { name: 'Bash', input: { command: 'python tools/patch_calc.py' }, result: '' };
+    const common = heredoc('    return sum(items)', '    return None\n    return sum(items)');
+    write('calc.py', ['def total(items, ledger):', RECORD, AUDIT, EMIT, '    return None', '    return sum(items)']);
+    session(P, [{ at: T0 + 7.8 * H, prompt: ASK_TWO, calls: [calc, added] }, { at: T0 + 7.85 * H, prompt: ASK_NEXT, calls: [after, patcher, run, common] }]);
+    // Q stops; the person changes quiet.md; Q's next prompt comes eighteen hours later, as the snapshot of it is taken.
+    const snapQ = (kind, at) => assert.ok(takeSnapshot({ session_id: Q, cwd: repo }, kind, { dir: snapshots, now: at, budgetMs: 60_000 }), `snapshot ${kind}`);
+    snapQ('start', T0 + 8 * H);
+    snapQ('stop', T0 + 8 * H + 30_000);
+    write('quiet.md', ['Quiet, by hand.']);
+    snapQ('prompt', T0 + 26 * H);
+    session(Q, [{ at: T0 + 8 * H + 10_000, prompt: ASK_TABLE, say: 'Looked.' }, { at: T0 + 26 * H + 500, prompt: ASK_NEXT, say: 'Next.' }]);
+
     mkdirSync(home, { recursive: true });
     writeFileSync(join(home, 'local.json'), JSON.stringify({ enabled: true }));
-    await indexAll({ home, env, now: T0 + 7 * H });
+    await indexAll({ home, env, now: T0 + 27 * H });
     app = serve();
 })();
 after(async () => {
@@ -226,6 +280,62 @@ test('the person\'s change between two sessions of it, or before a prompt that c
     assert.deepEqual([hand?.session, hand?.by, hand?.request], [C, 'person', null]);
     const late = await blame('late.md', 'Late, by hand.');
     assert.deepEqual([late.edit?.session, late.edit?.by, late.edit?.request], [G, 'person', null]);
+    // Made at some time in eighteen hours of quiet: the prompt that ended them is not why.
+    const quiet = await blame('quiet.md', 'Quiet, by hand.');
+    assert.deepEqual([quiet.edit?.session, quiet.edit?.by, quiet.edit?.request], [Q, 'person', null]);
+    // Not kept by the index; and an index that kept the prompt as its request (read before the change) is not told it.
+    const { db } = await openStore(dbPath(home));
+    try {
+        assert.equal(db.query("select request_cursor from tree_changes where path = 'quiet.md'").get().request_cursor, null);
+        db.query("update tree_changes set request_cursor = 0, request = ? where path = 'quiet.md'").run(ASK_NEXT);
+    } finally {
+        db.close();
+    }
+    assert.equal((await blame('quiet.md', 'Quiet, by hand.')).edit?.request, null);
+});
+
+test('a line of a tab-indented file an edit wrote: bound to it, though Claude Code\'s diff has its tabs as spaces', { timeout: 120_000 }, async () => {
+    await ready;
+    const { line, edit: wrote } = await blame('tabs.go', '\tprintln(x + 1)');
+    assert.deepEqual([wrote?.session, line.match], [T, 'text'], JSON.stringify(line));
+});
+
+test('a block an edit wrote, its longest run lying on a block like it a later edit wrote: still that edit\'s, at several places', { timeout: 120_000 }, async () => {
+    await ready;
+    const b = await app.ok('blame.file', { file: file('blocks.blade.php') });
+    const e = await app.ok('blame.edits', { ticket: b.ticket });
+    const at = (n) => ({ session: e.edits[e.lines[n - 1].edit]?.session ?? null, match: e.lines[n - 1].match ?? null, none: e.lines[n - 1].none ?? null });
+    // The first block (lines 3, 4): R's first edit; the copy (11, 12): its later one.
+    assert.deepEqual([at(3), at(4)].map((x) => [x.session, x.match]), [[R, 'repeated'], [R, 'repeated']], JSON.stringify(e.lines.slice(0, 8)));
+    assert.equal(e.edits[e.lines[2].edit].cursor < e.edits[e.lines[10].edit].cursor, true);
+    assert.deepEqual([at(11).session, at(11).match], [R, 'text']);
+});
+
+test('lines a shell command\'s Python wrote: that command\'s, not checked; the first that holds the text; a script it ran; not a common line', { timeout: 120_000 }, async () => {
+    await ready;
+    const b = await app.ok('blame.file', { file: file('calc.py') });
+    const e = await app.ok('blame.edits', { ticket: b.ticket });
+    const of = (text) => {
+        const i = b.lines.findIndex((l) => l.text === text);
+        return { line: e.lines[i], edit: e.edits[e.lines[i].edit] ?? null };
+    };
+    const record = of('    record_the_total(items, ledger)');
+    assert.deepEqual([record.line.match, record.edit?.basis, record.edit?.session, record.edit?.command?.writes], ['script', 'command', P, 'writes']);
+    // The heredoc that put it there, not the later one that found it to add after it.
+    assert.ok(!record.edit.command.command.includes('audit_the_ledger_now'), record.edit.command.command);
+    const audit = of('    audit_the_ledger_now(ledger, items)');
+    assert.deepEqual([audit.line.match, audit.edit?.command?.command.includes('audit_the_ledger_now')], ['script', true]);
+    // A script it wrote and then ran: that run, and the turn that wrote the script.
+    const emit = of('    emit_report_for(ledger, items)');
+    assert.deepEqual([emit.line.match, emit.edit?.command?.command, typeof emit.edit?.command?.script], ['script', 'python tools/patch_calc.py', 'number']);
+    // "return None": written in many places, not put to a command by its text.
+    assert.equal(of('    return None').line.none, 'not_in_edits');
+});
+
+test('a change seen by one session\'s snapshots, made by another\'s script that writes the file by its path from its folder: that command writes it', { timeout: 120_000 }, async () => {
+    await ready;
+    const { edit: seen } = await blame('io.md', 'By the script.');
+    assert.deepEqual([seen?.session, seen?.seen_in, seen?.command?.writes], [W, V, 'writes']);
 });
 
 test('a line past what is kept of the edit that wrote the file: not "the agent wrote something else here", though its kept part matches near it', { timeout: 120_000 }, async () => {
@@ -253,7 +363,10 @@ test('Earlier versions: no steps from a bracket alone, and none through another 
     // a's "return 2": B's one hunk changed b too, whose "return 10" B's earlier edit wrote: not a step of this place.
     assert.deepEqual((await ask('  return 2;')).map((v) => v.kind), ['commit', 'commit']);
     // b's "return 20": B wrote ten, then twenty there: two steps.
-    assert.deepEqual((await ask('  return 20;')).map((v) => [v.kind, v.step?.n ?? null]), [['step', 2], ['step', 1], ['commit', null]]);
+    const twenty = await ask('  return 20;');
+    assert.deepEqual(twenty.map((v) => [v.kind, v.step?.n ?? null]), [['step', 2], ['step', 1], ['commit', null]]);
+    // The time the steps go by, told: the later step's not before the earlier's.
+    assert.ok(twenty[0].step.began_at && twenty[1].step.began_at && twenty[0].step.began_at >= twenty[1].step.began_at, JSON.stringify(twenty.map((v) => v.step)));
     // c's "}", which the commit added: no chain from a bracket (its "return 3" has its two steps).
     assert.deepEqual((await ask('}', 'brace.ts')).map((v) => v.kind), ['commit']);
     assert.deepEqual((await ask('  return 3;', 'brace.ts')).map((v) => v.kind), ['step', 'step']);
@@ -279,6 +392,11 @@ test('blame.file on its edges: past the end, too many lines at once, a binary fi
     const past = await app.send('blame.file', { file: file('ab.ts'), from: 50, to: 60 });
     assert.deepEqual([past.error?.code, past.error?.data?.lines], [-32602, 7]);
     assert.equal((await app.send('blame.file', { file: file('ab.ts'), from: 1, to: 10_001 })).error?.code, -32602);
+    // Its first line there, its last past the end: more than a part may hold, the last is what is past, not "too many
+    // lines"; within what a part holds, the lines up to the end (as git gives them).
+    const tail = await app.send('blame.file', { file: file('ab.ts'), from: 1, to: 999_999 });
+    assert.deepEqual([tail.error?.code, tail.error?.data?.lines, /^to is past the file's end/.test(tail.error?.message ?? '')], [-32602, 7, true], JSON.stringify(tail.error));
+    assert.deepEqual((await app.ok('blame.file', { file: file('ab.ts'), from: 2, to: 60 })).lines.map((l) => l.n), [2, 3, 4, 5, 6, 7]);
     writeFileSync(file('blob.bin'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 1, 2, 3]));
     const blob = await app.send('blame.file', { file: file('blob.bin') });
     assert.deepEqual([blob.error?.code, blob.error?.data?.why], [-32006, 'binary']);
@@ -295,7 +413,8 @@ test('blame.file on its edges: past the end, too many lines at once, a binary fi
 test('blame --open: a line past the end, "C:5", this computer\'s share and Git Bash\'s /tmp as their Windows paths', { timeout: 120_000 }, async () => {
     await ready;
     await assert.rejects(openBlame(`${file('ab.ts')}:999999`, { print: true }), (e) => e.kind === 'past_end');
-    await assert.rejects(openBlame('C:5', { print: true, cwd: repo }), (e) => e.kind === 'not_found');
+    // A drive and a number: not there, said as given (not "C:\C:").
+    await assert.rejects(openBlame('C:5', { print: true, cwd: repo }), (e) => e.kind === 'not_found' && !/C:[\\/]C:/i.test(e.message));
     if (process.platform === 'win32') {
         const share = file('ab.ts').replace(/^([A-Za-z]):/, (_, d) => `\\\\localhost\\${d}$`);
         assert.equal((await openBlame(`${share}:2`, { print: true })).file.toLowerCase(), file('ab.ts').toLowerCase());

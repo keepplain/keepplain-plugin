@@ -43,7 +43,7 @@ import { sessionSubagents, subagentTurnCount, transcriptTurns, unplacedSubagents
 import { UsageCounter } from '../lib/usage.mjs';
 import { usageCount } from '../lib/usage-metrics.mjs';
 import { keepCutoff, keepDays } from './cli.mjs';
-import { changesOf, commandFolders, commandWrites, gitPath, isShellCall, requestBefore, shellCommand, subagentChanges } from './changes.mjs';
+import { changesOf, commandFolders, commandWrites, gitPath, isShellCall, QUIET_MS, requestBefore, shellCommand, subagentChanges } from './changes.mjs';
 import { snapshotDir, snapshotIntervals } from '../lib/snapshots.mjs';
 import { forgetTree, openTree, recordTree, treeFacts } from './tree-store.mjs';
 import { codexParent, linkSessions, readAppSessions, scratchpadOwner, StartCalls, startCursors, startedByUnnamed } from './children.mjs';
@@ -659,6 +659,10 @@ export async function indexSession(db, s, { stat = statSync(s.path), titles = ne
 
     // This reading of the session: the records' quotes bound to its turns say which reading they are counted in.
     const indexedAt = Date.now();
+    // Begun as a writer (immediate), not by its first read: a transaction that read first and then writes is refused at
+    // once, without the wait (busy_timeout), when another connection holds the write lock at that moment, and another
+    // reader takes it for an instant whenever it finds the WAL's header half written (SQLite, walIndexReadHdr). Sessions
+    // failed so, "database is locked", here and there in a rebuild while the app's server read Blame (finding 7).
     inStore('local.db', () => db.transaction(() => {
         // The link (parent, root) is the whole index's, made after the run (linkSessions): a session read again keeps it
         // meanwhile, so the lists do not lose it while a run goes.
@@ -701,7 +705,7 @@ export async function indexSession(db, s, { stat = statSync(s.path), titles = ne
         }
         insertUsage(db, s.id, read.usage.rows(stat.mtimeMs));
         insertUsage(db, s.id, read.subUsage.rows(stat.mtimeMs), 1);
-    })());
+    }).immediate());
     // The records' source quotes from this session, now that its text is read, are checked against it (plan, section 3),
     // and those checked before are bound to the turns of this reading.
     if (memory) {
@@ -1123,7 +1127,8 @@ export function readTree(id, turns, cwd, changes, dir = snapshotDir(), subagents
         // minute of the interval's end); the agent's, at its last turn. An interval that ends at a session's start is the
         // time between sessions: no prompt led to it, and the next one, maybe days later, is about something else
         // (changed 30.11.2026).
-        const lead = interval.by === 'human' && interval.to_kind !== 'start' ? timed.find(({ t }) => isPrompt(t) && t.at >= to - 2000 && t.at <= to + LEAD_MS) ?? null : null;
+        // Nor after a long quiet (QUIET_MS): when in it the person made the change is not known.
+        const lead = interval.by === 'human' && interval.to_kind !== 'start' && to - from <= QUIET_MS ? timed.find(({ t }) => isPrompt(t) && t.at >= to - 2000 && t.at <= to + LEAD_MS) ?? null : null;
         // The agent's: its own last turn before the prompt the interval ended at (the snapshot's time is cut to the second,
         // and the slack for it took that prompt, or the answer to it, for the agent's turn and its request for the edit's:
         // changed 30.11.2026).

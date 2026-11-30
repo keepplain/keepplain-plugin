@@ -121,6 +121,8 @@ export async function openTree(home, { readonly = false } = {}) {
  */
 export function recordTree(tree, session, got, scan) {
     const now = Date.now();
+    // Begun as a writer: it reads first, and a transaction that does so is refused at once when another connection holds
+    // the write lock (index.mjs, indexSession).
     tree.transaction(() => {
         // A clear holds (changed 30.11.2026, the owner's decision): what the snapshots saw up to it is not written again by
         // a reading, only what they saw after it, an interval that ended later (the session went on). restoreFacts brings
@@ -149,7 +151,7 @@ export function recordTree(tree, session, got, scan) {
                 file.run(row.id, c.path, c.op ?? null, c.from ?? null, c.additions ?? null, c.deletions ?? null, c.truncated ? 1 : 0, c.withheld ?? null, diff);
             }
         }
-    })();
+    }).immediate();
 }
 
 /**

@@ -13,6 +13,7 @@ import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { after, test } from 'node:test';
+import { takeSnapshot } from '../../scripts/lib/snapshots.mjs';
 import { indexAll } from '../../scripts/local/index.mjs';
 import { dbPath, openStore } from '../../scripts/local/store.mjs';
 
@@ -201,6 +202,48 @@ test('a run of everything whose end could not be written: the index stopped, Bla
     await indexAll({ home, env, now: T0 + 6 * H });
     assert.deepEqual((await app.ok('index.status')).index, { complete: true, why: null, sessions: 3, failed: null });
     assert.equal((await blame()).lines['// Payments.'].none, 'before_index');
+});
+
+test('another program that holds the index\'s write lock for moments while a run reads sessions: the run waits for it, no session fails', { timeout: 120_000 }, async () => {
+    await ready;
+    // Sessions to read: a prompt and an answer each.
+    const ids = Array.from({ length: 6 }, (_, k) => `cafe0000-0000-4000-8000-00000000010${k}`);
+    // With what their snapshots saw change, so each reading writes the snapshots' facts too (tree.db).
+    const notes = join(shop, 'TICKS.md');
+    ids.forEach((id, k) => {
+        const at = T0 + (7 + k) * H;
+        const snap = (kind, when) => assert.ok(takeSnapshot({ session_id: id, cwd: shop }, kind, { dir: join(home, 'snapshots'), now: when, budgetMs: 60_000 }), `snapshot ${kind}`);
+        snap('start', at - 1000);
+        write(notes, [`Tick ${k}.`]);
+        snap('stop', at + 60_000);
+        session(id, at, `Look at the fee once more, ${k}`, []);
+    });
+    // The neighbours: the write lock of the index, and of the snapshots' facts, taken most of the time, each in its own
+    // rhythm (an instant of a reader that checks the journal's header, a hook's run, the app's grouping, many times over).
+    const hold = (file, held, free) => spawn(process.execPath, ['-e', `
+        const { Database } = require('bun:sqlite');
+        const db = new Database(${JSON.stringify(file)});
+        db.exec('pragma busy_timeout = 5000');
+        const until = Date.now() + 20000;
+        let said = false;
+        while (Date.now() < until) {
+            db.exec('begin immediate');
+            if (!said) { console.log('holding'); said = true; }
+            Bun.sleepSync(${held});
+            db.exec('commit');
+            Bun.sleepSync(${free});
+        }`], { stdio: ['ignore', 'pipe', 'inherit'] });
+    const holders = [hold(dbPath(home), 200, 50), hold(join(home, 'tree.db'), 130, 70)];
+    try {
+        await Promise.all(holders.map((h) => new Promise((resolve) => createInterface({ input: h.stdout }).once('line', resolve))));
+        const run = await indexAll({ home, env, now: T0 + 14 * H, sessions: ids.map((id) => ({ agent: 'claude-code', id, path: sessionFile(id) })) });
+        assert.deepEqual([run.indexed, run.failed, run.failures], [6, 0, { disk_full: 0, locked: 0, other: 0 }]);
+    } finally {
+        for (const h of holders) {
+            h.kill();
+            await once(h, 'exit');
+        }
+    }
 });
 
 test('the run\'s state file not written: index.finished tells the run\'s end and what waits from the index', { timeout: 120_000 }, async () => {

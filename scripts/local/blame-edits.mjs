@@ -45,7 +45,7 @@
  * there (wrote), when its runs say where.
  */
 import { withinPlace } from '../lib/paths.mjs';
-import { commandFolders, commandWrites, gitPath, isShellCall, requestBefore, shellCommand } from './changes.mjs';
+import { commandFolders, commandWrites, gitPath, isShellCall, QUIET_MS, requestBefore, shellCommand } from './changes.mjs';
 import { REWORK_DAYS, subagentName, subagentOf, turnsOf } from './memory.mjs';
 import { readable } from './safety.mjs';
 import { unpackJson } from './store.mjs';
@@ -63,10 +63,25 @@ const SAID_CHARS = 400;
 /** A line too plain to tell one place from another: blank, brackets and the like. */
 const plain = (text) => /^[\s{}()[\];,]*$/.test(text) || text.trim().length <= 2;
 
+/**
+ * A line whose text a script that holds it is likely to have written here (match script): three words of two letters
+ * or more at least, not a "return false;", a "continue;", an "@endforeach", written in many places of many files.
+ */
+const telling = (text) => !plain(text) && (String(text).match(/[A-Za-z_Ѐ-ӿ][\wЀ-ӿ]+/g) ?? []).length >= 3;
+
+/** A script's text that writes a file: open for writing, a write call, PowerShell's Set-Content. */
+const WRITES_OUT = /\bopen\([^)\n]*,\s*['"][wax]|\.write(?:_text|_bytes)?\(|\b(?:writeFileSync|writeFile|appendFileSync|file_put_contents|WriteAllText)\(|\bSet-Content\b|\bOut-File\b/;
+
+/** A shell command that runs a script file: an interpreter and what it is given. */
+const INTERPRETED = /(?:^|[\s;&|(])(?:\S*[\\/])?(?:python3?|py|node|bun|deno|ruby|php|perl)(?:\.exe)?\s/i;
+
 // A line as compared: without the CR of a CRLF file. Measured on this computer's index (29.11.2026): blanks at the
-// end, tabs against spaces in the indent bound no line more; an indent left out bound mostly brackets at other places
-// and lines indented again after the agent, which it did not write so.
-const norm = (text) => String(text).replace(/\r$/, '');
+// end bound no line more; an indent left out bound mostly brackets at other places and lines indented again after the
+// agent, which it did not write so. A tab of the indent as two spaces: Claude Code's structuredPatch, the diff its
+// edits are kept by, writes each so (every one of 2 387 edits of tab-indented files on this computer, 30.11.2026; a
+// tab inside a line it keeps), and no line of a tab-indented file was bound to the edit that wrote it (N1: 289 lines
+// of one file told "the edits wrote other lines").
+const norm = (text) => String(text).replace(/\r$/, '').replace(/^\t+/, (tabs) => '  '.repeat(tabs.length));
 const seconds = (iso) => {
     const ms = Date.parse(iso ?? '');
     return Number.isFinite(ms) ? Math.floor(ms / 1000) : null;
@@ -121,6 +136,7 @@ export function hunksOf(diff) {
 export function placesOf(hunks, text, at) {
     const claims = new Map();
     const wrote = new Map();
+    const alts = new Map();
     const besides = [];
     hunks.forEach((h, k) => {
         const runs = new Map();
@@ -153,6 +169,12 @@ export function placesOf(hunks, text, at) {
             if (!covering.length) return;
             const best = Math.max(...covering.map((r) => r.len));
             const places = [...new Set(covering.filter((r) => r.len === best).map((r) => r.p0 + (j - r.j0)))];
+            // Its other places, by a run of two lines or more that is not the longest: where it wrote the line when its
+            // longest run lies on a block like it that a later edit wrote (blameEdits, N2).
+            for (const r of covering) {
+                const p = r.p0 + (j - r.j0);
+                if (r.len >= 2 && r.len < best && !places.includes(p)) alts.set(p, [...(alts.get(p) ?? []), { hunk: k, j, len: r.len, best: places }]);
+            }
             for (const p of places) {
                 const before = claims.get(p);
                 const claim = { hunk: k, j, len: best, several: places.length > 1 };
@@ -170,7 +192,7 @@ export function placesOf(hunks, text, at) {
         if (Array.from({ length: b.r.len }, (_, d) => at(d)).some((c, d) => c && c.hunk === b.k && !c.several && c.j === b.r.j0 + d)) wrote.set(b.p, b.text);
     }
 
-    return { claims: sure, wrote };
+    return { claims: sure, wrote, alts };
 }
 
 /**
@@ -259,6 +281,10 @@ function saidBefore(turns, from, to, show) {
  */
 function requestOf(row, turns, show, parent = null, titleOf = () => null) {
     if (row.request_cursor === null || row.request_cursor === undefined) return null;
+    // The person's change of a long quiet (an evening and a night between two turns): when in it they made it is not
+    // known, and the prompt that ended it tells nothing of why (index.mjs, QUIET_MS; changed 30.11.2026, read so from
+    // an index that kept the request).
+    if (row.tree && row.by === 'human' && (row.at ?? 0) - (row.from_at ?? 0) > QUIET_MS / 1000) return null;
     const asked = turns[row.request_cursor];
     let [n, m] = [0, 0];
     for (let i = 0; i <= row.request_cursor && i < turns.length; i++) {
@@ -345,28 +371,49 @@ export function blameEdits(db, result, context, { show = readable, keepFrom = nu
     // the file by its text (otherWrites: by the file's whole path, a name alone being maybe another file).
     const folder = slash(result.root).split('/').pop();
     const whoElse = new Map();
+    // What a session's turns give every interval asked of it, read once a call (changed 30.11.2026: read again for each
+    // interval, with 34 sessions at work beside 13 intervals a file's answer took half a second more): its turns of the
+    // agent with their times, its subagents' heads, the folder each shell call starts in (when one is asked).
+    const perSession = new Map();
+    const sessionOf = (id, cwd) => {
+        if (!perSession.has(id)) {
+            const turns = turnsOf(db, id);
+            let folders = null;
+            const low = new Map();
+            perSession.set(id, {
+                turns, acts: turns.map((t, cursor) => ({ t, cursor })).filter(({ t }) => t.role !== 'user' && typeof t.at === 'number'),
+                // A turn's text as its paths are compared: slashes, lower case (megabytes of tool output, once).
+                text: (cursor) => low.get(cursor) ?? low.set(cursor, String(turns[cursor]?.text ?? '').replace(/\\+/g, '/').toLowerCase()).get(cursor),
+                heads: db.query("select head from subagents where session = ? and kind = 'subagent'").all(id).map((r) => JSON.parse(r.head)),
+                folders: () => (folders ??= commandFolders(turns, cwd)),
+            });
+        }
+        return perSession.get(id);
+    };
     const othersOf = (row) => {
         if (whoElse.has(row.id)) return whoElse.get(row.id);
         const [from, to] = [(row.from_at ?? 0) * 1000, (row.at ?? 0) * 1000];
         const found = [];
-        for (const s of db.query('select id, agent, title, first_prompt, cwd from sessions where id != ? and coalesce(started_at, source_mtime) <= ? and coalesce(ended_at, started_at, source_mtime) >= ?').all(row.session, to, from)) {
-            const turns = turnsOf(db, s.id);
-            const active = turns.map((t, cursor) => ({ t, cursor })).filter(({ t }) => t.role !== 'user' && typeof t.at === 'number' && t.at >= from && t.at <= to);
-            const subActive = db.query("select head from subagents where session = ? and kind = 'subagent'").all(s.id)
-                .some((r) => during(JSON.parse(r.head), from, to));
+        // A session whose agent spent tokens in other hours only did nothing then: its turns are not opened (a long
+        // interval spans the start and end of dozens of sessions; 87 opened for one file's answer). One with no hours
+        // of usage at all (an agent whose tokens are not counted) is looked at by its turns.
+        const hour = Math.floor(from / 3_600_000) * 3_600_000;
+        for (const s of db.query(`select id, agent, title, first_prompt, cwd from sessions s where id != ? and coalesce(started_at, source_mtime) <= ? and coalesce(ended_at, started_at, source_mtime) >= ?
+            and (exists (select 1 from usage u where u.session = s.id and u.hour >= ? and u.hour <= ?) or not exists (select 1 from usage u where u.session = s.id))`).all(row.session, to, from, hour, to)) {
+            const kept = sessionOf(s.id, s.cwd);
+            const active = kept.acts.filter(({ t }) => t.at >= from && t.at <= to);
+            const subActive = kept.heads.some((head) => during(head, from, to));
             if (!active.length && !subActive) continue;
             // A path in a call's text, as typed or escaped in its JSON: one or two backslashes, or slashes. The file by its
             // folder and name ("server/hill.js", whole: not "throne-hill.js", not "./hill.js" of src/), its name alone
             // only at the repository's root (changed 30.11.2026: a name alone named another file of that name).
-            const text = (t) => String(t.text ?? '').replace(/\\+/g, '/').toLowerCase();
             const tail = String(row.value).split('/').slice(-2).join('/').toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
             const byPath = new RegExp(`(^|[^a-z0-9_.\\-])${tail}($|[^a-z0-9_\\-])`);
-            const names = active.some(({ t }) => byPath.test(text(t))) ? 'path'
-                : active.some(({ t }) => text(t).includes(folder.toLowerCase())) ? 'folder' : null;
+            const names = active.some(({ cursor }) => byPath.test(kept.text(cursor))) ? 'path'
+                : active.some(({ cursor }) => kept.text(cursor).includes(folder.toLowerCase())) ? 'folder' : null;
             // Each call from the folder it starts in (a cd of an earlier call carries).
-            const folders = commandFolders(turns, s.cwd);
-            const wrote = active.filter(({ t, cursor }) => isShellCall(t) && otherWrites(shellCommand(t), row.value, root, folders.get(cursor) ?? s.cwd) === 'writes').at(-1) ?? null;
-            found.push({ id: s.id, agent: s.agent, title: s.title || String(s.first_prompt ?? '').split('\n').find((l) => l.trim())?.trim().slice(0, 120) || null, names, writes: Boolean(wrote), command: wrote ? wrote.cursor : null });
+            const wrote = active.filter(({ t, cursor }) => isShellCall(t) && otherWrites(shellCommand(t), row.value, root, kept.folders().get(cursor) ?? s.cwd) === 'writes').at(-1) ?? null;
+            found.push({ id: s.id, agent: s.agent, title: s.title || String(s.first_prompt ?? '').split('\n').find((l) => l.trim())?.trim().slice(0, 120) || null, names, writes: Boolean(wrote), command: wrote ? wrote.cursor : null, cwd: s.cwd ?? null });
         }
         // Those whose turns name the file first, then the working tree's folder.
         const rank = { path: 0, folder: 1 };
@@ -399,7 +446,9 @@ export function blameEdits(db, result, context, { show = readable, keepFrom = nu
         const [requestCursor, request] = requestBefore(turns, writer.command);
         return {
             ...e, row: {
-                ...e.row, id: `${e.row.id}@${writer.id}`, session: writer.id, session_agent: writer.agent, title: writer.title, first_prompt: null, cwd: null,
+                // Its folder, the writer's: its command's paths are from there (commandOf; changed 30.11.2026: without it a
+                // command that writes the file by its path from the folder was told "unknown").
+                ...e.row, id: `${e.row.id}@${writer.id}`, session: writer.id, session_agent: writer.agent, title: writer.title, first_prompt: null, cwd: writer.cwd ?? null,
                 cursor: writer.command, request_cursor: requestCursor, request, by: 'agent', command: writer.command, command_agent: null, writes: 'writes', seen_in: e.row.session,
             },
         };
@@ -434,6 +483,89 @@ export function blameEdits(db, result, context, { show = readable, keepFrom = nu
         const scope = { first, then, all: [...first, ...then], snapshotsOnly, window };
         scopes.set(sha, scope);
         return scope;
+    };
+
+    // The shell commands of a scope's sessions in its time that write the file by their text, with the text they hold:
+    // the command's own (a heredoc, an inline script), or that of a script it runs which the session wrote before (a
+    // Write of patch.py, then "python patch.py"), read as a heredoc from the folder the command runs in.
+    // Each as an edit of no diff (basis command), the shell call its turn.
+    const scripted = new Map();
+    // A script's text that names the file (by its name, as a word) and writes some file.
+    const name = String(context.path ?? '').split('/').pop();
+    const namedHere = name ? new RegExp(`(^|[^A-Za-z0-9_.\\-])${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}($|[^A-Za-z0-9_\\-])`, 'i') : null;
+    const namesWrites = (body) => Boolean(namedHere?.test(body)) && WRITES_OUT.test(body);
+    const scriptsOf = (sha) => {
+        if (scripted.has(sha)) return scripted.get(sha);
+        const scope = scopeOf(sha);
+        const [from, to] = sha === UNCOMMITTED ? [lastCommit, Infinity] : scope.window ? [scope.window.from, scope.window.to] : [null, null];
+        const sessions = new Map(scope.all.filter((r) => !r.tree).map((r) => [r.session, r]));
+        const found = from === null ? [] : [...sessions].flatMap(([id, r]) => commandsOf(id, r).filter((c) => c.row.turn_at > from && c.row.turn_at <= to));
+        // The earliest first: a later script that holds the line's text holds it mostly to find it (the text it
+        // replaces, rep('''…''', '''…''')), which only one that ran before could have put there (measured 30.11.2026 on a
+        // sample of 24: the latest named the anchor's script in 5 of them).
+        found.sort((a, b) => a.row.turn_at - b.row.turn_at || a.row.cursor - b.row.cursor);
+        scripted.set(sha, found);
+        return found;
+    };
+    // A session's commands that write the file by their text, read once a call whatever commit asks (changed
+    // 30.11.2026: read again for each commit's time, a third of a second for a file of many commits), and only those
+    // that hold the text of a line that may be theirs (wanted: set before the lines are looked at).
+    let wanted = [];
+    const holds = (body) => wanted.some((w) => body.includes(w));
+    const commanded = new Map();
+    const commandsOf = (id, r) => {
+        if (commanded.has(id)) return commanded.get(id);
+        const found = [];
+        {
+            const kept = sessionOf(id, r.cwd);
+            const { turns } = kept;
+            // The files it wrote, by name: a script's text read only when a command runs a file of that name (changed
+            // 30.11.2026: read for every edit of the session, a third of a second for a file of many sessions' edits).
+            const written = new Map();
+            turns.forEach((t, cursor) => {
+                if (t.change?.path && !t.change.withheld) written.set(String(t.change.path).split('/').pop().toLowerCase(), { t, cursor });
+            });
+            // Its text as that Write or edit left it, when it wrote it whole (no line taken out), and whether it names the
+            // file and writes: worked out once.
+            const scriptOf = (w) => {
+                if (w.text === undefined) {
+                    const lines = String(w.t.text ?? '').split('\n');
+                    const whole = w.t.change.op === 'add' || !lines.some((l) => l.startsWith('-'));
+                    w.text = whole ? lines.filter((l) => l.startsWith('+')).map((l) => l.slice(1)).join('\n') : null;
+                    w.writes = w.text !== null && namesWrites(w.text);
+                }
+                return w.writes ? w : null;
+            };
+            turns.forEach((t, cursor) => {
+                const s = typeof t.at === 'number' ? Math.floor(t.at / 1000) : null;
+                if (s === null || !isShellCall(t)) return;
+                const typed = shellCommand(t);
+                // The script it runs, which the session wrote before (its own text may write another file: a heredoc
+                // that changes the script, then the script run).
+                const lower = typed.toLowerCase();
+                const ran = INTERPRETED.test(typed) ? [...written].find(([name, w]) => w.cursor < cursor && lower.includes(name) && scriptOf(w) && holds(w.text))?.[1] ?? null : null;
+                // Only a command that names the file and holds the text of a line that may be its is read further:
+                // most do not (a "bash e2e/run.sh" run fifty times names it and writes nothing of it).
+                const mentions = Boolean(namedHere?.test(typed)) && holds(typed);
+                if (!mentions && !ran) return;
+                const folder = kept.folders().get(cursor) ?? r.cwd;
+                // By its text: one that writes the file by its path (commandWrites), or one that names it and writes
+                // something (a function given the file's path from a folder of its own: open(ROOT + path, 'w')): with
+                // the line's text in it, likely the file.
+                const said = mentions ? otherWrites(typed, context.path, root, folder) : null;
+                const own = said === 'writes' || (said && namesWrites(typed)) ? typed : null;
+                if (!own && !ran) return;
+                const writes = said === 'writes' || (ran && otherWrites(`python - <<'EOF'\n${ran.text}\nEOF`, context.path, root, folder) === 'writes') ? 'writes' : 'unknown';
+                const [requestCursor, request] = requestBefore(turns, cursor);
+                const row = {
+                    id: `s${id}#${cursor}`, session: id, session_agent: r.session_agent, title: r.title, first_prompt: r.first_prompt, cwd: r.cwd, cursor, value: context.path, op: 'update',
+                    turn_at: s, order_at: s, own: 1, request_cursor: requestCursor, request, by: 'agent', basis: 'command', agent: null, script: ran ? ran.cursor : null, typed, writes,
+                };
+                found.push({ e: { row, hunks: [], claims: new Map(), wrote: new Map(), change: {} }, row, text: `${typed}\n${ran?.text ?? ''}` });
+            });
+        }
+        commanded.set(id, found);
+        return found;
     };
 
     // Each edit's diff and places, read once, for the edits some line's scope holds.
@@ -519,6 +651,32 @@ export function blameEdits(db, result, context, { show = readable, keepFrom = nu
         const snapshots = clearedIn(scopes, commit) ? 'cleared' : watched.length > 0;
 
         return { edit: null, none: 'not_in_edits', snapshots, by: byOf(wrote), ...(wrote ? { last: wrote, wrote: wrote.wrote.get(i) } : {}) };
+    });
+    // A line no edit holds, which an edit of its scope wrote here by a shorter run of its, the longest lying on a block
+    // like it that later edits wrote over (they hold those places): that edit's, at several places (match repeated).
+    // Without it the one place went to the copy, and the line the edit did write had nobody (N2, changed 30.11.2026).
+    out.forEach((o, i) => {
+        if (o.edit || o.none !== 'not_in_edits' || plain(text[i])) return;
+        const scope = scopeOf(result.lines[i].commit);
+        // Not a snapshot's change: who made it is judged by the lines it holds.
+        for (const e of scope.all.map(placed).filter((x) => !x.row.tree)) {
+            const alt = (e.alts?.get(i) ?? []).find((a) => a.best.every((p) => out[p]?.edit && out[p].edit !== e && (out[p].edit.row.order_at ?? 0) >= (e.row.order_at ?? 0)));
+            if (!alt) continue;
+            const by = result.lines[i].commit === UNCOMMITTED ? 'after_last_commit' : scope.then.includes(e.row) ? 'edits_before' : null;
+            out[i] = { edit: e, by, match: 'repeated', hunk: alt.hunk };
+            return;
+        }
+    });
+    // A line no edit wrote, whose text a shell command of its scope's sessions holds word for word, a command that
+    // writes the file by its text (a Python heredoc that replaces a block, a script the session wrote and then ran):
+    // the first such command's in its scope's time, not checked (match script; N1, changed 30.11.2026: told "the edits
+    // wrote other lines"). Not a text written in many places (fewer than three words: a "return false;", a
+    // "continue;"), nor one an edit is told to have written something else over after it.
+    wanted = [...new Set(out.map((o, i) => (!o.edit && o.none === 'not_in_edits' && telling(text[i]) ? text[i].trim() : null)).filter(Boolean))];
+    out.forEach((o, i) => {
+        if (o.edit || o.none !== 'not_in_edits' || !telling(text[i])) return;
+        const found = scriptsOf(result.lines[i].commit).find((s) => s.text.includes(text[i].trim()) && (!o.last || (o.last.row.turn_at ?? 0) <= s.row.turn_at));
+        if (found) out[i] = { edit: found.e, by: result.lines[i].commit === UNCOMMITTED ? 'after_last_commit' : null, match: 'script' };
     });
     // A blank line or a bracket between two lines of one edit, in one commit: that edit's.
     out.forEach((o, i) => {
@@ -644,7 +802,9 @@ function stepsOf(result, out, scopeOf, placed, keyOf, show, text) {
 
     const order = (e) => all.findIndex((x) => String(x.row.id) === String(e.row.id).split('@')[0]);
     return [...found.keys()].sort((a, b) => order(a) - order(b)).map((e) => ({
-        edit: keyOf(e, byOf(e)),
+        // The time the steps go by: a call's, or the start of the interval a snapshot's change was seen in (its edit's at
+        // is the interval's end, which may be after a later call's: changed 30.11.2026).
+        edit: keyOf(e, byOf(e)), began_at: iso(e.row.order_at),
         hunks: e.change?.withheld ? [] : [...found.get(e)].sort((a, b) => a - b).map((k) => ({ ...hunkNumbers(e.hunks[k]), lines: e.hunks[k].lines.map((l) => show(l)), focus: focusOf(e.hunks[k].lines, held.get(keyAt(e, k))?.size ? held.get(keyAt(e, k)) : over.get(keyAt(e, k))) })),
         ...(e.change?.truncated ? { truncated: true } : {}),
     }));
@@ -692,6 +852,8 @@ function describe(db, e, key, foundBy, show) {
         // What the git snapshots saw (tree_changes): who changed it, in which interval, and the command of the agent's
         // there that names the file, when one does.
         ...(row.tree ? { by: row.by === 'human' ? 'person' : 'agent', between: { from: iso(row.from_at), to: iso(row.at) }, ...(row.by === 'agent' ? { command: commandOf(db, turns, row, show) } : {}), subagents: subagentsDuring(db, row, show), ...(row.seen_in ? { seen_in: row.seen_in } : {}) } : {}),
+        // A shell command whose text writes the file (basis command): it, and the turn that wrote the script it runs.
+        ...(row.basis === 'command' ? { command: { cursor: row.cursor, text: show(String(turns[row.cursor]?.text ?? '').slice(0, 300)), command: show(row.typed.slice(0, 2000)), writes: row.writes, script: row.script } } : {}),
         // The hunks at the file's lines now with their lines; one none of the file holds, its header alone (a long edit
         // elsewhere in the file would make the answer heavy): sessions.turns has the whole diff.
         hunks: e.hunks.map((h, k) => {

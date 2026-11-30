@@ -172,6 +172,13 @@ export function shellCommand(turn) {
 const READERS = /^(grep|rg|egrep|cat|head|tail|less|more|wc|ls|stat|file|diff|sort|uniq|cut|tr|echo|printf|test|\[|find|cd|pwd|true|which|type|node --check|php -l|git (diff|log|show|status|blame|ls-files|grep|rev-parse)|sed -n|awk)\b/;
 const escape = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
+/**
+ * The person's interval (between the agent's stop and their next prompt) longer than this gives their change no
+ * request: they may have made it at any time in it, and the prompt that ended it says nothing of why (an evening and a
+ * night: changed 30.11.2026). Read so by the index (index.mjs, readTree) and by Blame from an index that kept one.
+ */
+export const QUIET_MS = 30 * 60_000;
+
 /** A program that runs a script: given inline (-c, -e), from a heredoc, or from a file. */
 const INTERPRETER = /^(?:\w+=\S*\s+)*(?:\S*[\\/])?(?:python3?|py|node|bun|deno|ruby|php|perl|bash|sh|zsh|pwsh|powershell)(?:\.exe)?(?=\s|$)/;
 /** What in a script writes a file: Python's open(…, "w"), write_text, Node's writeFileSync, PHP's file_put_contents. */
@@ -343,9 +350,22 @@ function workdirOf(turn) {
  * its folder from one call to the next (a cd carries, back to the session's folder, $cwd, when a call leaves it), or
  * start each in the session's folder, by its version and settings, which its turns do not tell: both, when they differ
  * (on this computer: a script after a carried cd wrote there, and one after another wrote from the session's folder).
- * A call whose input names its folder (Codex's workdir) runs there, and moves no other.
+ * A call whose input names its folder (Codex's workdir) runs there, and moves no other. Kept for the same turns (as
+ * memory.mjs turnsOf keeps them) and folder: Blame asks it of each session at work beside a file, and a session of
+ * seven thousand shell calls took a quarter of a second each time (changed 30.11.2026).
  */
+const foldersKept = new WeakMap();
 export function commandFolders(turns, cwd) {
+    if (!Array.isArray(turns)) return foldersOf(turns, cwd);
+    if (!foldersKept.has(turns)) foldersKept.set(turns, new Map());
+    const kept = foldersKept.get(turns);
+    const key = String(cwd ?? '');
+    if (!kept.has(key)) kept.set(key, foldersOf(turns, cwd));
+
+    return kept.get(key);
+}
+
+function foldersOf(turns, cwd) {
     const home = cwd ? slashed(cwd) : null;
     // Inside the session's folder as a place (lib/paths.mjs): a cd to F:/dev/x of a session in E:\dev\x stays in it.
     const inside = (d) => Boolean(home && d) && withinPlace(d, home);
@@ -439,8 +459,11 @@ export function commandWrites(command, target) {
             script = true;
             continue;
         }
-        // A redirection into it, or tee: outside the part's quoted texts (the quotes of a path kept).
-        const bare = p.replace(/'[^']*\s[^']*'|"(?:[^"\\]|\\.)*\s(?:[^"\\]|\\.)*"/g, '""');
+        // A redirection into it, or tee: outside the part's quoted texts (the quotes of a path kept). Each quoted text
+        // taken whole, left to right, then blanked when it holds a blank (changed 30.11.2026: one pattern with a blank
+        // inside took 300 ms on a heredoc of 8 000 characters, trying every quote to every later one, and could take the
+        // text between two quoted texts for one).
+        const bare = p.replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, (quoted) => (/\s/.test(quoted) ? '""' : quoted));
         const redirect = where ? new RegExp(`>>?\\s*["']?(?:${forms})(?=$|[\\s"'&|;)])`, 'i') : new RegExp(`>>?\\s*["']?[^\\s"'&|;]*${forms}`);
         if (redirect.test(bare) || (/^tee\b/.test(p) && spelled.test(bare))) return 'writes';
         // sed -i and perl -pi write the files after their expression, not what the expression says.

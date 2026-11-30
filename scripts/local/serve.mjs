@@ -707,7 +707,9 @@
  *   first, also outside git: changed 30.11.2026), folder, binary (new 30.11.2026: a zero byte in its first 8000 bytes,
  *   as git tells it), not_git (not in a git repository), not_in_repository, too_long (lines: how many it has; ask for a
  *   part). -32602 for a path that is not absolute, from and to apart or reversed, more than 10 000 lines at a time
- *   (changed 30.11.2026: a part too), or from past the file's end (data {lines}: it was -32603). file may be Git Bash's
+ *   (changed 30.11.2026: a part too), or from past the file's end (data {lines}: it was -32603); a part of more than
+ *   10 000 lines whose to is past the end of a shorter file says "to is past the file's end" (data {lines}), not "too
+ *   many" (changed 30.11.2026); within 10 000, to past the end gives the lines up to the end, as git does. file may be Git Bash's
  *   (/f/…, /cygdrive/f/…, /tmp/…) or this computer's own share (\\localhost\F$\…): taken as its Windows path. The usage report's actions.blame.
  * blame.edits {ticket} → {ticket, status: "ok", indexing: Run|null (an index run going on: sessions it has not read
  *   yet are missing from this answer; ask again once index.finished comes), index: IndexState, changed (new
@@ -755,7 +757,15 @@
  *     neighbors: a blank line or a bracket between two lines the edit holds so, in the same commit;
  *     repeated: the edit wrote this text, but at several places alike (a "return null;"): one of them is this one,
  *       near where its hunk lies for sure (changed 29.11.2026: within the hunk's length of its lines at one place; a
- *       blank line or a bracket never so, only in a run with its neighbours or as neighbors);
+ *       blank line or a bracket never so, only in a run with its neighbours or as neighbors); also (new 30.11.2026) a
+ *       line the edit holds by a shorter run of its diff, its longest lying on a block like it that a later edit wrote
+ *       over (that later edit holds those lines): the edit wrote it here or there, not checked;
+ *     script (new 30.11.2026): a line no edit holds, whose text the first shell command of its scope's sessions in its
+ *       time holds word for word, a command that writes the file by its text or names it and writes something (a Python
+ *       heredoc that replaces a block, a script the session wrote and then ran: command.script): likely that command's,
+ *       not checked (it may hold the text only to find it). Never a common text: three words of two letters or more at
+ *       least ("return false;", "continue;" stay not_in_edits). edit is then an Edit with basis "command" and no hunks;
+ *       say "written by a command of the agent's (not checked)" with its command;
  *     past_cut: the edit made the file (or wrote it over whole) and is the only such of the line's commit, but its
  *       diff is kept only in part and the line is past it: likely its, not checked (on this computer's index, eight
  *       lines in ten of a diff cut on purpose were the edit's; the others changed after it, none was another edit's).
@@ -806,7 +816,9 @@
  *   it was sent), from: person (prompt: its number among the person's) | session (message: its number; by: the sending
  *   session's name, by_id: its address (local_…), by_session: its id in the index; from the message's tag, else, for
  *   the first message of a session another one started, from that session: sessions.parent and its title; null where
- *   neither says) | null}|null (the request is one of 20 characters or more, as search takes it), then: {cursor,
+ *   neither says) | null}|null (the request is one of 20 characters or more, as search takes it; null for the
+ *   person's change of an interval longer than 30 minutes, changed 30.11.2026: when in it they made it is not known,
+ *   and the prompt that ended it says nothing of why), then: {cursor,
  *   prompt, text, at}|null (the person's last
  *   prompt between the request and the edit, a short one: "go on"), prompts (how many the session has: "prompt 3 of
  *   6"), said: the agent's last words before the edit (after the request; up to 400 characters)|null, hunks: [{header
@@ -818,7 +830,9 @@
  *   none of whose lines is in the file now at one place: the whole diff is the turn's text in sessions.turns)}], truncated? (the
  *   diff is cut at 300 lines or 20 000 characters), withheld?, before?: "unknown" (a file written over: only its new
  *   content), unconfirmed? (the tool's answer did not say it applied), basis?: "call" (read from the call, not from
- *   what the tool did) | "snapshot" (what the git snapshots saw), additions, deletions, lines (how many of the file's
+ *   what the tool did) | "snapshot" (what the git snapshots saw) | "command" (new 30.11.2026, match script: a shell
+ *   command of the agent's, no diff, hunks []; command: {cursor, text, command, writes: "writes" | "unknown", script:
+ *   the turn that wrote the script it ran | null}), additions, deletions, lines (how many of the file's
  *   lines it holds now)}; and from the snapshots: by: agent | person, between: {from, to} (the two snapshots, ISO),
  *   command (agent): {cursor, subagent?: {id, cursor} (a subagent's: its own turn), text (the call, cut short),
  *   command (as it was typed, up to 2000 characters), writes: "writes" (its text writes the file: a redirection or tee
@@ -850,7 +864,9 @@
  *   Version: {key, kind: "uncommitted" | "commit" | "step", commit: null (uncommitted) | {sha, short, subject, author,
  *   author_time, path (the file's name then), from_path? (the name it had before, when this commit renamed it),
  *   committed_at, agent_sessions, sessions: [CommitSession], closed, none, local, shown, diff? (with a step: the whole
- *   commit's hunk, as below)}, step?: {n (1: the first of the commit's edits at this place), of}, edit? (with a step:
+ *   commit's hunk, as below)}, step?: {n (1: the first of the commit's edits at this place), of, began_at (new 30.11.2026: the
+ *   time the steps go by, a call's, or the start of the interval a snapshot's change was seen in; that edit's at is the
+ *   interval's end and may come after the next step's: show the step's time as began_at, or the span to its at)}, edit? (with a step:
  *   the key of its edit, in edits), diff: {hunks: [{header (an edit's, null for git's), old_start, old_count,
  *   new_start, new_count (every hunk alike, a step's too, as git's: the file's lines then; a new file written whole
  *   0,0 and 1,n; null only for an edit that gave no line numbers: a subagent's, Cursor's), lines: [" kept" |
