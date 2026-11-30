@@ -169,6 +169,14 @@ export async function catalog(s, db) {
         const root = r.cwd ? String(r.cwd).replace(/[\\/]\.claude[\\/]worktrees[\\/].*$/, '') : null;
         projects.set(r.project, { key: r.project, name: named.get(r.project)?.name ?? (root ? basename(root) : null), root: root ?? null });
     }
+    // A repository no session ran in, whose files sessions edited from another folder (changes.project: one inside the
+    // session's folder, or outside it), at the folder they edited it in most.
+    for (const r of db.query("select project, dir, count(*) as n from changes where kind = 'file' and project is not null and dir is not null group by project, dir order by n").all()) {
+        if (projects.has(r.project) && !projects.get(r.project).fromChanges) continue;
+        const root = String(r.dir).replace(/[\\/]\.claude[\\/]worktrees[\\/].*$/, '');
+        projects.set(r.project, { key: r.project, name: named.get(r.project)?.name ?? basename(root), root, fromChanges: true });
+    }
+    for (const p of projects.values()) delete p.fromChanges;
     for (const p of projects.values()) p.here = Boolean(p.root && existsSync(p.root));
     const tasks = new Map(db.query('select id, title from tasks').all().map((t) => [t.id, t.title]));
     s.index.catalog = { version, projects, tasks, sent: sentStateOf(s) };

@@ -44,6 +44,7 @@
  * not_in_edits or cut, last: the edit of its scope that wrote at this place, and with not_in_edits what it wrote
  * there (wrote), when its runs say where.
  */
+import { withinPlace } from '../lib/paths.mjs';
 import { commandFolders, commandWrites, gitPath, isShellCall, requestBefore, shellCommand } from './changes.mjs';
 import { REWORK_DAYS, subagentName, subagentOf, turnsOf } from './memory.mjs';
 import { readable } from './safety.mjs';
@@ -195,12 +196,22 @@ function anchored(claims, hunks) {
 }
 
 /** The diff of an edit (a row of changes) and its change: the session's turn, or a subagent's k-th change of the file. */
+/**
+ * Whether a turn's change is of the file $value names: its path is from the session's folder (or a root's), the index's
+ * from the root of the file's repository (lib/places.mjs): the same file, the turn's one in a repository inside the
+ * folder ("shop/app/pay.ts" for "app/pay.ts"), or in a session run inside its repository ("y.ts" for "app/y.ts").
+ */
+const ofFile = (change, value) => {
+    const path = gitPath(change.path);
+    return path === value || path.endsWith(`/${value}`) || value.endsWith(`/${path}`);
+};
+
 function diffOf(db, row, rows) {
     // What the git snapshots saw: its diff kept with it (tree_changes).
     if (row.tree) return { text: row.data ? String(unpackJson(row.data)) : '', change: { additions: row.additions, deletions: row.deletions, ...(row.truncated ? { truncated: true } : {}), ...(row.withheld ? { withheld: row.withheld } : {}) } };
     if (row.agent) {
         const sub = subagentOf(db, row.session, row.agent);
-        const own = (sub?.turns ?? []).map((t, cursor) => ({ t, cursor })).filter(({ t }) => t.change && gitPath(t.change.path) === row.value);
+        const own = (sub?.turns ?? []).map((t, cursor) => ({ t, cursor })).filter(({ t }) => t.change && ofFile(t.change, row.value));
         // The rows of one subagent's changes of a file keep their order (changes.mjs, subagentChanges).
         const k = rows.filter((r) => r.session === row.session && r.agent === row.agent && r.value === row.value && r.id < row.id).length;
         const found = own[k];
@@ -209,7 +220,7 @@ function diffOf(db, row, rows) {
     }
     const t = turnsOf(db, row.session)[row.cursor];
 
-    return t?.change && gitPath(t.change.path) === row.value ? { text: String(t.text ?? ''), change: t.change } : { text: '', change: null };
+    return t?.change && ofFile(t.change, row.value) ? { text: String(t.text ?? ''), change: t.change } : { text: '', change: null };
 }
 
 /** The last thing the agent said in $turns after $from and before $to, cut short; null when it said nothing there. */
@@ -283,7 +294,8 @@ export function blameEdits(db, result, context, { show = readable, keepFrom = nu
     const { commits } = result;
     // Since when the index holds the project's sessions: its first one here, or the keeping time's start ($keepFrom,
     // cli.mjs keepCutoff), the later. A commit older than that was written before KeepPlain kept anything of it.
-    const firstSession = context.project ? db.query('select min(coalesce(started_at, source_mtime)) as at from sessions where project = ?').get(context.project)?.at ?? null : null;
+    // Its sessions are those of its folder and those that edited a file of it from another folder (changes.project).
+    const firstSession = context.project ? db.query('select min(coalesce(started_at, source_mtime)) as at from sessions where project = ?1 or id in (select session from changes where project = ?1)').get(context.project)?.at ?? null : null;
     const keptSince = firstSession === null && keepFrom === null ? null : Math.max(firstSession ?? 0, keepFrom ?? 0);
     const text = result.lines.map((l) => norm(l.text));
     const at = new Map();
@@ -294,18 +306,22 @@ export function blameEdits(db, result, context, { show = readable, keepFrom = nu
     // Every edit of the file a line may come from: by the commits' sessions, and by the project's (edits_before, the
     // lines not committed); the latest first.
     const binds = [...paths, ...(project ? [project] : []), ...ids];
-    const which = `in (${paths.map(() => '?').join(',')}) and (${project ? 's.project = ? or ' : ''}SESSION in (${[...ids].map(() => '?').join(',') || "''"}))`;
+    // An edit is the project's by the repository its file is in (changes.project: lib/places.mjs, a repository inside
+    // the session's folder or a worktree included); what the snapshots saw, by the session's own.
+    const which = (owner) => `in (${paths.map(() => '?').join(',')}) and (${project ? `${owner} = ? or ` : ''}SESSION in (${[...ids].map(() => '?').join(',') || "''"}))`;
     // The changes the git snapshots saw are read from tree_changes, with their diffs (those of changes with basis
     // snapshot are the same, once more). Ordered by when they began: an edit of the agent's inside an interval is later
     // than what the snapshot at its start held, and wins the lines it wrote.
     const editRows = db.query(`select c.*, c.turn_at as order_at, s.agent as session_agent, s.cwd, s.title, s.first_prompt, s.snapshots from changes c join sessions s on s.id = c.session
-        where c.kind = 'file' and (c.basis is null or c.basis != 'snapshot') and c.value ${which.replace('SESSION', 'c.session')}`).all(...binds);
+        where c.kind = 'file' and (c.basis is null or c.basis != 'snapshot') and c.value ${which('coalesce(c.project, s.project)').replace('SESSION', 'c.session')}`).all(...binds);
     const seen = db.query(`select t.*, s.agent as session_agent, s.cwd, s.title, s.first_prompt, s.snapshots from tree_changes t join sessions s on s.id = t.session
-        where t.path ${which.replace('SESSION', 't.session')}`).all(...binds)
+        where t.path ${which('s.project').replace('SESSION', 't.session')}`).all(...binds)
         .map((t) => ({ ...t, id: `t${t.id}`, value: t.path, own: t.by === 'agent' ? 1 : 0, turn_at: t.at, order_at: t.from_at, agent: null, basis: 'snapshot', before: null, unconfirmed: 0, tree: true }));
     const rows = [...editRows, ...seen].sort((a, b) => (b.order_at ?? 0) - (a.order_at ?? 0) || (b.cursor ?? 0) - (a.cursor ?? 0) || String(b.id).localeCompare(String(a.id)));
     const root = slash(result.root);
-    const here = (row) => row.cwd && (slash(row.cwd) === root || slash(row.cwd).startsWith(`${root}/`));
+    // Of this working tree: the folder an edit's file was in (changes.dir), else its session's, is this repository's
+    // root or inside it, as the same place on the disk (lib/paths.mjs: a junction, a share, the case of the letters).
+    const here = (row) => Boolean(row.dir ?? row.cwd) && withinPlace(row.dir ?? row.cwd, result.root);
     const lastCommit = seconds(context.last_commit_at) ?? 0;
     // Whether a session of this working tree after its last commit had snapshots: lines not committed that none saw.
     // Who else worked in a session's folder, and when: the person's change between a session's turns is theirs only when
@@ -660,7 +676,7 @@ function commandOf(db, turns, row, show) {
     if ((row.command === null || row.command === undefined) && !row.command_agent) return null;
     // The file by its path from the folder the call starts in (commandFolders); by its name where the session's folder
     // is not known.
-    const file = row.cwd ? `${slash(row.cwd)}/${row.value}` : null;
+    const file = row.dir ?? row.cwd ? `${slash(row.dir ?? row.cwd)}/${row.value}` : null;
     const of = (folders, cursor) => (file ? { file, cwd: folders.get(cursor) ?? row.cwd } : String(row.value).split('/').pop());
     const folders = commandFolders(turns, row.cwd);
     let t = turns[row.command];

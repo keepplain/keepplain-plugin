@@ -56,6 +56,45 @@ const lineOf = ({ n, edit, match, hunk, none, last, hand, snapshots }) => ({
 const commitOf = (c) => ({ committed_at: c.committed_at, agent_sessions: c.agent_sessions, sessions: c.sessions, closed: c.closed, none: c.none, local: c.local, shown: c.shown });
 const commitsOf = (commits) => Object.fromEntries(Object.entries(commits).map(([sha, c]) => [sha, commitOf(c)]));
 
+/**
+ * Whether the index holds this computer's sessions through (IndexState in serve.mjs): {complete, why, sessions}. Not
+ * complete while it has not read them since it was made (new), emptied in place (cleared: the app's "Clear the index";
+ * rebuild) or emptied by an update of the program (upgrade), until a run of everything read them all (store.mjs).
+ */
+function indexStateOf(db) {
+    const note = (key) => {
+        try {
+            const row = db.query('select value from index_meta where key = ?').get(key);
+            return row ? JSON.parse(row.value) : null;
+        } catch {
+            return null;
+        }
+    };
+    const unread = note('unread');
+    const why = unread ? unread.why ?? 'cleared' : note('upgrade') ? 'upgrade' : null;
+
+    return { complete: why === null, why, sessions: db.query('select count(*) as n from sessions').get().n };
+}
+
+/**
+ * What a line can say while the index has not read the sessions through: an edit found is one, but what rests on none
+ * being found (no session, before the index, not in the edits, not committed with no edit, by hand with nobody else at
+ * work, the session gone) cannot be told yet: not_read_yet, the change a snapshot saw kept (hand). A commit whose
+ * sessions were not found, the same.
+ */
+const ABSENT = new Set(['no_session', 'before_index', 'not_in_edits', 'uncommitted', 'by_hand', 'session_gone']);
+function readYet(line, state) {
+    if (state.complete || line.edit || !ABSENT.has(line.none)) return line;
+    const { snapshots, last, ...rest } = line;
+
+    return { ...rest, none: 'not_read_yet' };
+}
+function commitsYet(commits, state) {
+    if (state.complete) return commits;
+
+    return Object.fromEntries(Object.entries(commits).map(([sha, c]) => [sha, !c.sessions?.length && ['unknown', 'not_found', 'not_sent'].includes(c.none) ? { ...c, none: 'not_read_yet' } : c]));
+}
+
 /** The lookUp of a blame's ticket, once: blame.edits and blame.history read it again. */
 async function editsOf(s, kept) {
     kept.answer ??= (async () => {
@@ -227,7 +266,7 @@ export const BLAME_METHODS = {
             while (all.size > TICKETS) all.delete(all.keys().next().value);
             const { result } = read;
 
-            return { ticket, file: result.file, root: result.root, rev: result.rev, lines: result.lines, commits: result.commits };
+            return { ticket, file: result.file, root: result.root, rev: result.rev, lines: result.lines, commits: result.commits, ...(result.tracked === false ? { tracked: false, ignored: result.ignored } : {}) };
         },
     },
 
@@ -240,10 +279,11 @@ export const BLAME_METHODS = {
             // An index run going on: sessions not read yet are missing from the answer (indexing, its Run).
             const run = runView(s.home);
             const indexing = run && ['starting', 'listing', 'running'].includes(run.status) ? run : null;
+            const state = indexStateOf(await index(s));
 
             return {
-                ticket, status: r.status, indexing, project: kept.read.context.project, commits: commitsOf(r.commits),
-                lines: r.lines.map(lineOf), edits: r.edits ?? {}, kept_since: r.kept_since ?? null, summary: r.summary, sessions: r.sessions,
+                ticket, status: r.status, indexing, index: state, project: kept.read.context.project, commits: commitsYet(commitsOf(r.commits), state),
+                lines: r.lines.map((l) => readYet(lineOf(l), state)), edits: r.edits ?? {}, kept_since: r.kept_since ?? null, summary: r.summary, sessions: r.sessions,
             };
         },
     },
@@ -274,7 +314,7 @@ export const BLAME_METHODS = {
             kept.past ??= new Map();
             const block = `${from},${to}`;
             if (!kept.past.has(block)) {
-                const pending = rangeHistory({ root: result.root, path: result.file, from, to, text: (n) => text.get(n) });
+                const pending = rangeHistory({ root: result.root, path: result.file, from, to, text: (n) => text.get(n), tracked: result.tracked !== false });
                 pending.catch(() => {});
                 kept.past.set(block, pending);
             }
@@ -304,8 +344,10 @@ export const BLAME_METHODS = {
             }
             const run = runView(s.home);
             const indexing = run && ['starting', 'listing', 'running'].includes(run.status) ? run : null;
+            const state = indexStateOf(await index(s));
+            const told = state.complete ? versions : versions.map((v) => ({ ...v, lines: v.lines.map((l) => readYet(l, state)), ...(v.commit ? { commit: commitsYet({ x: v.commit }, state).x } : {}) }));
 
-            return { ticket, file: result.file, from, to, head: past.head, indexing, versions, next: i < past.commits.length ? (page.length ? page.at(-1).sha : 'uncommitted') : null };
+            return { ticket, file: result.file, from, to, head: past.head, indexing, index: state, versions: told, next: i < past.commits.length ? (page.length ? page.at(-1).sha : 'uncommitted') : null };
         },
     },
 
@@ -317,21 +359,29 @@ export const BLAME_METHODS = {
             if (key === '' || (key !== null && !cat.projects.has(key))) throw new RpcError(-32602, `The index has no project "${p.project}": take its key from sessions.projects.`);
             const limit = p.limit === undefined || p.limit === null ? RECENT_LIMIT : p.limit;
             if (!Number.isInteger(limit) || limit < 1 || limit > RECENT_MAX) throw new RpcError(-32602, `limit is a whole number from 1 to ${RECENT_MAX}.`);
-            const files = db.query(`select s.project, c.value as path, max(c.turn_at) as at, count(*) as edits, sum(c.additions) as additions, sum(c.deletions) as deletions, sum(c.basis = 'snapshot') as commands
-                from changes c join sessions s on s.id = c.session where c.kind = 'file' and s.project is not null${key ? ' and s.project = ?' : ''}
-                group by s.project, c.value order by at desc, c.value limit ?`).all(...(key ? [key] : []), limit);
+            // Each file by the repository it is in (changes.project, lib/places.mjs: a repository inside the session's folder
+            // or a worktree its own), at the folders on the disk its edits were made in (changes.dir), the latest first.
+            const owner = 'coalesce(c.project, s.project)';
+            const files = db.query(`select ${owner} as project, c.value as path, max(c.turn_at) as at, count(*) as edits, sum(c.additions) as additions, sum(c.deletions) as deletions, sum(c.basis = 'snapshot') as commands
+                from changes c join sessions s on s.id = c.session where c.kind = 'file' and ${owner} is not null${key ? ` and ${owner} = ?` : ''}
+                group by ${owner}, c.value order by at desc, c.value limit ?`).all(...(key ? [key] : []), limit);
             const sessionsOf = db.query(`select c.session as id, s.agent, s.title, s.first_prompt, max(c.turn_at) as at from changes c join sessions s on s.id = c.session
-                where c.kind = 'file' and c.value = ? and s.project = ? group by c.session order by at desc`);
+                where c.kind = 'file' and c.value = ? and ${owner} = ? group by c.session order by at desc`);
+            const dirsOf = db.query(`select coalesce(c.dir, s.cwd) as dir, max(c.turn_at) as at from changes c join sessions s on s.id = c.session
+                where c.kind = 'file' and c.value = ? and ${owner} = ? group by coalesce(c.dir, s.cwd) order by at desc`);
             const status = new Map();
             const out = [];
             for (const f of files) {
                 const project = cat.projects.get(f.project) ?? { key: f.project, name: null, root: null, here: false };
-                if (project.here && !status.has(project.root)) status.set(project.root, await uncommittedIn(project.root));
-                const changed = project.here ? status.get(project.root) : null;
-                const absolute = project.here ? join(project.root, f.path) : null;
+                // The file where its latest edit was made that has it on this disk (a worktree's own place, not its
+                // repository's main folder), else in the project's folder.
+                const dirs = [...dirsOf.all(f.path, f.project).map((r) => r.dir).filter(Boolean), ...(project.here ? [project.root] : [])];
+                const dir = dirs.find((d) => existsSync(join(d, f.path))) ?? null;
+                if (dir && !status.has(dir)) status.set(dir, await uncommittedIn(dir));
+                const changed = dir ? status.get(dir) : null;
                 const sessions = sessionsOf.all(f.path, f.project);
                 out.push({
-                    path: f.path, project, file: absolute && existsSync(absolute) ? absolute : null, at: iso(f.at), edits: f.edits, by_command: f.commands ?? 0, additions: f.additions ?? 0, deletions: f.deletions ?? 0,
+                    path: f.path, project, file: dir ? join(dir, f.path) : null, at: iso(f.at), edits: f.edits, by_command: f.commands ?? 0, additions: f.additions ?? 0, deletions: f.deletions ?? 0,
                     sessions: sessions.slice(0, RECENT_SESSIONS).map((r) => ({ id: r.id, agent: r.agent, agent_name: agentName(r.agent), title: visible(r.title || String(r.first_prompt ?? '').split('\n').find((l) => l.trim())?.trim().slice(0, 120) || '') || null, at: iso(r.at) })),
                     more: Math.max(0, sessions.length - RECENT_SESSIONS), agents: [...new Set(sessions.map((r) => r.agent))],
                     uncommitted: changed ? changed.has(f.path) : null,
@@ -352,8 +402,10 @@ export const BLAME_METHODS = {
             const { subagentName } = await load();
             const head = db.query("select head from subagents where session = ? and id = ? and kind = 'subagent'");
             const byPath = new Map();
-            for (const r of db.query("select value, op, cursor, agent, additions, deletions, turn_at, own, basis from changes where session = ? and kind = 'file' order by cursor, id").all(id)) {
-                const f = byPath.get(r.value) ?? { path: r.value, ops: [], edits: 0, additions: 0, deletions: 0, first_cursor: r.cursor, subagents: [], own: false };
+            for (const r of db.query("select value, dir, op, cursor, agent, additions, deletions, turn_at, own, basis from changes where session = ? and kind = 'file' order by cursor, id").all(id)) {
+                // A file by the folder it was edited in and its path from there (changes.dir, lib/places.mjs).
+                const where = `${r.dir ?? ''}\0${r.value}`;
+                const f = byPath.get(where) ?? { path: r.value, dir: r.dir ?? null, ops: [], edits: 0, additions: 0, deletions: 0, first_cursor: r.cursor, subagents: [], own: false };
                 f.op = r.op;
                 if (r.op && !f.ops.includes(r.op)) f.ops.push(r.op);
                 f.edits++;
@@ -367,10 +419,11 @@ export const BLAME_METHODS = {
                 f.by_session ||= !r.agent;
                 // Seen by the git snapshots only: the agent changed it by a command it ran.
                 f.by_command ||= r.basis === 'snapshot';
-                byPath.set(r.value, f);
+                byPath.set(where, f);
             }
-            const files = [...byPath.values()].map((f) => {
-                const absolute = session.cwd ? join(session.cwd, f.path) : null;
+            const files = [...byPath.values()].map(({ dir, ...f }) => {
+                const base = dir ?? session.cwd;
+                const absolute = base ? join(base, f.path) : null;
                 return { ...f, by_session: Boolean(f.by_session), by_command: Boolean(f.by_command), file: absolute && existsSync(absolute) ? absolute : null };
             });
 

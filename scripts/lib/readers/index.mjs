@@ -16,6 +16,7 @@
 import { closeSync, existsSync, openSync, readdirSync, readSync, rmSync, statSync, utimesSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { home, writePrivate } from '../credentials.mjs';
+import { samePlace } from '../paths.mjs';
 import cline from './cline.mjs';
 import copilot from './copilot.mjs';
 import crush from './crush.mjs';
@@ -39,7 +40,8 @@ const ID = /^[A-Za-z0-9_-]{8,100}$/;
 export const reads = (agent) => Object.hasOwn(READERS, agent);
 
 const dir = (agent, env) => join(home(env), 'readers', agent);
-const samePath = (a, b) => (process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b);
+// A session's folder against the folders asked about, as places (lib/paths.mjs: a junction, a share, the letters' case).
+const samePath = samePlace;
 const normal = (path) => resolve(path).replace(/[\\/]+$/, '');
 
 /** The start of a file of ours: {v, source} of its first line, or null. */

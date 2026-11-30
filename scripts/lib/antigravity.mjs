@@ -20,8 +20,10 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { home, writePrivate } from './credentials.mjs';
+import { samePlace, withinPlace } from './paths.mjs';
 
-const samePath = (a, b) => (process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b);
+// A conversation's folder against the folders asked about, as places (a junction, a share, the letters' case).
+const samePath = samePlace;
 const KEEP_MS = 30 * 86_400_000;
 const ID = /^[A-Za-z0-9-]{8,100}$/;
 /** The surfaces' folders in ~/.gemini, the CLI's first. */
@@ -246,11 +248,8 @@ export function currentAntigravitySession(cwd, env = process.env) {
     }
     if (!cwd) return null;
     const here = resolve(cwd);
-    const inside = (root) => {
-        const r = resolve(root);
-
-        return samePath(here, r) || samePath(here.slice(0, r.length + 1), `${r}${process.platform === 'win32' ? '\\' : '/'}`);
-    };
+    // The folder or one inside it, as places (lib/paths.mjs: a junction, a share, the letters' case).
+    const inside = (root) => withinPlace(here, root);
     const marked = names(join(dir(env), 'current'))
         .map((n) => readJson(join(dir(env), 'current', n)))
         .filter((m) => m && typeof m.cwd === 'string' && ID.test(m.id ?? '') && inside(m.cwd))

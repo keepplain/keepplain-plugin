@@ -7,7 +7,7 @@
  */
 import { execFile } from 'node:child_process';
 import { required } from './programs.mjs';
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { relativeTo } from './edits.mjs';
@@ -170,9 +170,13 @@ export async function readBlame({ file, cwd = process.cwd(), rev = null, lines =
     const absolute = isAbsolute(file) ? file : resolve(cwd, file);
     const here = rev === null && existsSync(absolute) && statSync(absolute).isFile();
     const [{ root, path }, early] = await Promise.all([locate(file, cwd, rev), here ? git(dirname(absolute), blameArgs(basename(absolute))).catch((e) => e) : null]);
-    if (early instanceof Error) throw early;
+    // A file git does not track (new and not added yet, one it ignores, or a repository with no commit): each line not
+    // committed, put to the edits after the last commit as any such line is.
+    const untracked = here && early instanceof Error && NOT_IN_HEAD.test(early.message);
+    if (early instanceof Error && !untracked) throw early;
     const history = fileHistory(root, path, rev);
-    const blamed = parsePorcelain(early ?? (await git(root, blameArgs(path))));
+    const blamed = untracked ? untrackedLines(absolute, lines) : parsePorcelain(early ?? (await git(root, blameArgs(path))));
+    const ignored = untracked ? await git(root, ['check-ignore', '-q', '--', path]).then(() => true, () => false) : false;
     if (blamed.lines.length > MAX_LINES && lines === null) {
         history.catch(() => {});
         throw new Failure(`${path} has ${blamed.lines.length} lines. Blame a part of it: -L <from>,<to>.`);
@@ -192,9 +196,34 @@ export async function readBlame({ file, cwd = process.cwd(), rev = null, lines =
     }
 
     return {
-        result: { file: path, root, rev: rev ?? 'HEAD', lines: blamed.lines, commits },
+        // tracked false: git does not track the file (ignored: because it ignores it), so it has no commit and no past.
+        result: { file: path, root, rev: rev ?? 'HEAD', lines: blamed.lines, commits, ...(untracked ? { tracked: false, ignored } : {}) },
         context: { project: null, projectKey, path, rev, pending },
     };
+}
+
+/** What git says of a file it has no HEAD version of: a new file not added yet, an ignored one, a repository with no commit. */
+const NOT_IN_HEAD = /no such path '.*' in HEAD|no such ref: HEAD|bad revision 'HEAD'/;
+
+/**
+ * A file git does not track, as git blame gives a file whose lines are none of them committed: its lines (CR before
+ * the line's end dropped, as git blame drops it), all UNCOMMITTED; $lines ("from,to", -L's) the part asked for.
+ */
+function untrackedLines(absolute, lines) {
+    const all = readFileSync(absolute, 'utf8').split('\n');
+    if (all.at(-1) === '') all.pop();
+    let [from, to] = [1, all.length];
+    if (lines) {
+        const [a, b] = lines.split(',');
+        from = Number(a);
+        to = b === undefined ? from : /^[+-]/.test(b) ? from + Number(b) - (Number(b) > 0 ? 1 : 0) : Number(b);
+        if (from > all.length) throw new Failure(`git: fatal: file ${absolute} has only ${all.length} lines`);
+        to = Math.min(to, all.length);
+    }
+    const out = [];
+    for (let n = from; n <= to; n++) out.push({ n, commit: UNCOMMITTED, text: all[n - 1].replace(/\r$/, '') });
+
+    return { lines: out, commits: { [UNCOMMITTED]: { author: 'Not Committed Yet', author_time: null, summary: 'Version of new file', filename: null, previous: null, boundary: false } } };
 }
 
 /**

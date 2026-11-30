@@ -9,6 +9,7 @@
  */
 
 import { posix } from 'node:path';
+import { placeFrom, withinPlace } from '../lib/paths.mjs';
 import { isRequest } from './viewer.mjs';
 
 /** SessionSlimmer::SHELL_TOOLS: the tools that run a shell command. */
@@ -82,7 +83,7 @@ export function changesOf(turns) {
 
     return changes.filter((c) => {
         if (c.kind === 'commit' && c.value.length < 40 && full.some((sha) => sha.startsWith(c.value))) return false;
-        const key = `${c.kind}\0${c.value}\0${c.kind === 'file' ? c.cursor : ''}`;
+        const key = `${c.kind}\0${c.root ?? ''}\0${c.value}\0${c.kind === 'file' ? c.cursor : ''}`;
         if (seen.has(key)) return false;
         seen.add(key);
         return true;
@@ -126,13 +127,14 @@ function changeOf(turn, committing, printed) {
     const change = turn.change;
     if (change && typeof change.path === 'string' && change.path) {
         const path = gitPath(change.path);
-        // Outside the session's folders, above them, or in another repository whose key this reading does not have.
-        if (change.outside || path.startsWith('…') || `/${path}`.includes('/../') || change.root) return null;
+        // Outside the session's folders and any repository, or above them. One in an added folder or another repository
+        // goes with the name of its folder (root): the index places it by its whole path (lib/places.mjs).
+        if (change.outside || path.startsWith('…') || `/${path}`.includes('/../')) return null;
         // Its marks as the site's FileChange has them: taken from the call's input (a subagent's), the old content not
         // known (a file written over), not confirmed by the tool's answer.
         const count = (n) => (Number.isInteger(n) && n >= 0 ? n : null);
         return {
-            kind: 'file', value: path, op: typeof change.op === 'string' ? change.op.slice(0, 16) : null, own: change.source !== 'git',
+            kind: 'file', value: path, ...(typeof change.root === 'string' && change.root ? { root: change.root } : {}), op: typeof change.op === 'string' ? change.op.slice(0, 16) : null, own: change.source !== 'git',
             // The lines it added and removed, as its diff counts them (lib/turns.mjs, changeTurn).
             additions: count(change.additions), deletions: count(change.deletions),
             ...(change.basis === 'call' ? { basis: 'call' } : {}), ...(change.before === 'unknown' ? { before: 'unknown' } : {}), ...(change.unconfirmed === true ? { unconfirmed: true } : {}),
@@ -296,9 +298,14 @@ const slashed = (path) => String(path ?? '').replace(/\\/g, '/').replace(/\/+$/,
  */
 function spellings(file, dirs) {
     const abs = slashed(file);
-    const forms = new Set([abs, abs.replace(/\//g, '\\'), abs.replace(/^([A-Za-z]):/, (_, d) => `/${d.toLowerCase()}`)]);
+    const whole = (p) => [p, p.replace(/\//g, '\\'), p.replace(/^([A-Za-z]):/, (_, d) => `/${d.toLowerCase()}`)];
+    const forms = new Set(whole(abs));
     for (const dir of [].concat(dirs ?? []).filter(Boolean)) {
-        const rel = posix.relative(slashed(dir).toLowerCase(), abs.toLowerCase());
+        // The file inside the folder as a place (lib/paths.mjs), however the two are spelt (a junction: E:\dev\x for git's
+        // F:/dev/x, a share, a link), and its whole path as the folder spells it; else from it by the text.
+        const real = placeFrom(dir, abs);
+        if (real) for (const f of whole(`${slashed(dir)}/${real}`)) forms.add(f);
+        const rel = real || posix.relative(slashed(dir).toLowerCase(), abs.toLowerCase());
         if (rel && !rel.includes(':')) for (const r of [rel, `./${rel}`]) forms.add(r).add(r.replace(/\//g, '\\'));
     }
 
@@ -340,7 +347,8 @@ function workdirOf(turn) {
  */
 export function commandFolders(turns, cwd) {
     const home = cwd ? slashed(cwd) : null;
-    const inside = (d) => Boolean(home && d) && (d.toLowerCase() === home.toLowerCase() || d.toLowerCase().startsWith(`${home.toLowerCase()}/`));
+    // Inside the session's folder as a place (lib/paths.mjs): a cd to F:/dev/x of a session in E:\dev\x stays in it.
+    const inside = (d) => Boolean(home && d) && withinPlace(d, home);
     const at = new Map();
     let dir = home;
     (turns ?? []).forEach((t, i) => {

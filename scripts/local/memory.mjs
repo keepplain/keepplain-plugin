@@ -303,10 +303,12 @@ function knowledgeSection(memory, cwd) {
  * of its sessions.
  */
 export function resolvePaths(db, paths, { tail = true, project = null } = {}) {
-    const inProject = project ? ' and session in (select id from sessions where project = ?)' : '';
+    // A change is its file's repository's (changes.project, lib/places.mjs), else its session's.
+    const of = (n) => ` and coalesce(project, (select s.project from sessions s where s.id = changes.session)) = ?${n}`;
+    const inProject = project ? of('') : '';
     const binds = project ? [project] : [];
     const exact = db.query(`select distinct value from changes where kind = 'file' and value = ?${inProject}`);
-    const ends = db.query(`select distinct value from changes where kind = 'file' and (substr(value, -length(?1) - 1) = '/' || ?1 or substr(?2, -length(value) - 1) = '/' || value)${project ? ' and session in (select id from sessions where project = ?3)' : ''} order by value`);
+    const ends = db.query(`select distinct value from changes where kind = 'file' and (substr(value, -length(?1) - 1) = '/' || ?1 or substr(?2, -length(value) - 1) = '/' || value)${project ? of('3') : ''} order by value`);
 
     return paths.map((given) => {
         const typed = String(given).trim().replace(/\\/g, '/').replace(/\/+/g, '/');
@@ -699,9 +701,9 @@ export function blameAnswer(db, body, { show = readable } = {}) {
 export const REWORK_DAYS = 7;
 
 /**
- * The sessions behind a commit by hand (the site's ChangeSearch::editsBefore): those of $project whose agent edited
- * one of its $paths after the file was last committed before it ($after; within REWORK_DAYS) and up to its time
- * ($committed_at, a minute's slack for the clocks). Unlike the site, which takes the last editor of each file, every
+ * The sessions behind a commit by hand (the site's ChangeSearch::editsBefore): those whose agent edited, in $project's
+ * repository (changes.project: lib/places.mjs, from any folder), one of its $paths after the file was last committed
+ * before it ($after; within REWORK_DAYS) and up to its time ($committed_at, a minute's slack for the clocks). Unlike the site, which takes the last editor of each file, every
  * such session, the one that edited last first: the lines tell which edit wrote what (blame-edits.mjs). Each at its
  * last edit in that time, found_by edits_before, own (its agent's work, whoever committed it). Nothing without the
  * commit's time: an edit after it would pass for its work.
@@ -713,7 +715,7 @@ function editsBefore(db, { committed_at: committedAt, after, project, paths }, b
     // An agent's edit, as the site's: not what the git snapshots saw (basis snapshot), which Blame finds in the same window
     // apart (blame-edits.mjs, snapshots_before).
     const rows = db.query(`select c.* from changes c join sessions s on s.id = c.session where c.kind = 'file' and c.own = 1 and (c.basis is null or c.basis != 'snapshot') and c.value in (${paths.map(() => '?').join(',')})
-        and c.turn_at > ? and c.turn_at <= ?${project ? ' and s.project = ?' : ''} order by c.turn_at, c.cursor`).all(...paths, since, at + 60, ...(project ? [project] : []));
+        and c.turn_at > ? and c.turn_at <= ?${project ? ' and coalesce(c.project, s.project) = ?' : ''} order by c.turn_at, c.cursor`).all(...paths, since, at + 60, ...(project ? [project] : []));
     const found = {};
     for (const row of rows) {
         if (!byId.has(row.session)) continue;

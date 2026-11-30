@@ -15,11 +15,12 @@
  * ~/.keepplain/sent.json (the send step; SENT_DAYS, then forgotten) and in auto mode's auto-sessions.json.
  */
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
-import { join, resolve, sep } from 'node:path';
+import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { autoSession, autoSessions } from './auto.mjs';
 import { home, writePrivate } from './credentials.mjs';
 import { projectOf, repositoryRoot, worktrees } from './git.mjs';
+import { samePlace, withinPlace } from './paths.mjs';
 import { antigravitySessions, describeAntigravity, findAntigravityTranscript, readAntigravityNotes, transcriptCwd } from './antigravity.mjs';
 import { cursorSessions, describeCursor, findCursorTranscript } from './cursor.mjs';
 import { describePi, findPiSession, piSessions } from './pi.mjs';
@@ -129,7 +130,8 @@ function claudeSessions(folders, dir, removed) {
 }
 
 function codexSessions(folders, dir, now, removed, days = CODEX_DAYS) {
-    const inRemoved = (cwd) => removed && normal(cwd).length > removed.length && samePath(normal(cwd).slice(0, removed.length + 1), `${removed}${sep}`);
+    // A rollout's folder is a path (not an encoded name, as Claude Code's projects are): compared as a place (lib/paths.mjs).
+    const inRemoved = (cwd) => Boolean(removed) && withinPlace(cwd, removed) && !samePlace(cwd, removed);
     const oldest = new Date(now - days * 86_400_000).toISOString().slice(0, 10);
     const found = [];
     const root = join(dir, 'sessions');
@@ -144,7 +146,7 @@ function codexSessions(folders, dir, now, removed, days = CODEX_DAYS) {
                     const id = name.match(ROLLOUT)?.[1];
                     const path = join(root, year, month, day, name);
                     const cwd = id ? rolloutCwd(path) : null;
-                    if (cwd && (folders === null || folders.some((f) => samePath(f, normal(cwd))) || inRemoved(cwd))) found.push({ agent: 'codex', id, path });
+                    if (cwd && (folders === null || folders.some((f) => samePlace(f, cwd)) || inRemoved(cwd))) found.push({ agent: 'codex', id, path });
                 }
             }
         }

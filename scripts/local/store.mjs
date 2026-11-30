@@ -23,7 +23,9 @@
  *     turns); agent: a subagent's passage, in its turns (null: the session's own); passage_words: its stems for search
  *     (words.mjs), contentless;
  *   - title_words: the stems of the name the agent gave it and its first prompt, by the session's rowid;
- *   - changes: the files it changed and the commits it made, at their turn (changes.mjs); agent: a subagent made it, at
+ *   - changes: the files it changed and the commits it made, at their turn (changes.mjs); a file by its path from the
+ *     root of the repository it is in (value), that repository's project and root folder (project, dir: lib/places.mjs;
+ *     a file in no repository, from the folder it was given from, with the session's project); agent: a subagent made it, at
  *     the session's turn that started that subagent (subagents.cursor); basis, before, unconfirmed: the change's own
  *     marks (lib/slim.mjs FileChange: basis "call", taken from the call's input, as a subagent's edits are; before
  *     "unknown", a file written over whose old content is not known; unconfirmed 1, the tool's answer did not say it
@@ -46,7 +48,8 @@
  *     the index: through a rebuild, a new schema and a clear of the index, after a snapshot goes (14 days). Only those
  *     facts are kept there; who changed it, the turn, the request, the command, edited are worked out here each time,
  *     so a reading by a newer rule answers by it for old lines too. An index of schema 21 or 22 carries its rows
- *     into tree.db before it is built again (openStore);
+ *     into tree.db before it is built again (openStore): from 22 on every reading writes tree.db first, so a later
+ *     index holds nothing tree.db lacks;
  *   - sessions.snapshots: how many snapshots the session had when it was read (null: none, the hooks took none);
  *   - tasks: the pieces of work sessions are grouped into (tasks.mjs);
  *   - usage: the tokens its model calls spent (lib/usage.mjs, as the site counts them), per hour and model: the app's
@@ -75,6 +78,10 @@
  *     through a change of schema;
  *   - index_meta: the note that an update of the program changed the schema and emptied the index (upgradeOf), until a
  *     run of everything read it all again; the processes that open the index start that run (index.mjs, startUpgrade);
+ *     and the note that the index has not read this computer's sessions through (unreadOf): made new, or emptied in
+ *     place (clearIndex: the app's "Clear the index", a rebuild), until a run of everything read them all without a
+ *     failure. Meanwhile what rests on no session being found (Blame's no_session, before_index, not_in_edits) cannot
+ *     be told (serve-blame.mjs, not_read_yet);
  *   - session_links: the sessions an agent attached to a task (attach_session_to_task). Nothing in the agents' files says
  *     so, so they are kept through everything that empties the index: a rebuild in place (clearIndex), the app's
  *     "Clear", and a change of schema (openStore carries them over).
@@ -151,8 +158,14 @@ import { dirname, join } from 'node:path';
  * (tree_changes.writes: writes | names | unknown, changes.mjs commandWrites; command_agent, a subagent's command):
  * changes with basis snapshot only for those; a subagent's turns count as the agent at work. tree_changes made from
  * tree.db, the snapshots' facts kept apart from the index (tree-store.mjs), into which an older index's rows are carried.
+ * 23: a change of a file is placed in the repository its file is in (lib/places.mjs): its path from that repository's
+ * root (value), the repository's project (changes.project; a worktree's is its repository's) and root folder as the
+ * session spelt it (changes.dir). A repository inside the session's folder (a project of several repositories, a
+ * worktree under .claude/worktrees) and one outside it are no longer the session's folder's or left out: Blame, the
+ * files changed lately and a session's files find them by the file's own repository and place on the disk. What the
+ * snapshots saw is kept by its path from the repository's root too (tree_changes.path, from tree_changes.dir).
  */
-export const SCHEMA = 22;
+export const SCHEMA = 23;
 
 /** contentless_delete, which the passages' index needs, came in SQLite 3.43 (macOS 14's own). */
 const OLDEST_SQLITE = [3, 43, 0];
@@ -252,6 +265,8 @@ create table if not exists changes (
     session text not null references sessions(id) on delete cascade,
     kind text not null,
     value text not null,
+    project text,
+    dir text,
     op text,
     own integer not null default 0,
     cursor integer,
@@ -266,12 +281,14 @@ create table if not exists changes (
     deletions integer
 );
 create index if not exists changes_value on changes(kind, value);
+create index if not exists changes_project on changes(project, kind, value);
 create index if not exists changes_session on changes(session);
 create table if not exists tree_changes (
     id integer primary key,
     session text not null references sessions(id) on delete cascade,
     seq integer not null,
     path text not null,
+    dir text,
     op text,
     by text not null,
     cursor integer,
@@ -380,7 +397,7 @@ export async function openStore(file, { readonly = false } = {}) {
         // outlives the index (tree-store.mjs) before this one is emptied. The snapshots of many of those sessions are
         // gone, and this was their one copy. Not from another program's newer index: its tables are not known here, and
         // it wrote the store itself.
-        if (version >= 21 && version < SCHEMA) {
+        if (version >= 21 && version <= 22) {
             const { carryTree, openTree } = await import('./tree-store.mjs');
             const tree = await openTree(dirname(file));
             try {
@@ -406,6 +423,8 @@ export async function openStore(file, { readonly = false } = {}) {
                 note.run('upgrade', JSON.stringify({ from: version, to: SCHEMA, at: Date.now(), sessions_before: before }));
             }
             db.exec(`pragma user_version = ${SCHEMA}`);
+            // A new index has read nothing yet.
+            if (version === 0) unread(db, 'new');
         })();
         rebuilt = version !== 0;
     } else {
@@ -414,6 +433,24 @@ export async function openStore(file, { readonly = false } = {}) {
 
     return { db, rebuilt };
 }
+
+/** Notes that the index has not read the sessions through ($why: new, cleared, rebuild): unreadOf, until readThrough. */
+function unread(db, why) {
+    db.query("insert or replace into index_meta (key, value) values ('unread', ?)").run(JSON.stringify({ why, at: Date.now() }));
+}
+
+/** Whether the index has not read this computer's sessions through: {why, at}, or null when it has. */
+export function unreadOf(db) {
+    try {
+        const row = db.query("select value from index_meta where key = 'unread'").get();
+        return row ? JSON.parse(row.value) : null;
+    } catch {
+        return null;
+    }
+}
+
+/** A run of everything read every session, none failing: the note goes. */
+export const readThrough = (db) => db.query("delete from index_meta where key = 'unread'").run();
 
 /** How many sessions an index of any schema holds (0 when it has no such table). */
 function sessionCount(db) {
@@ -483,10 +520,11 @@ const drop = (db, names) => {
  * links to tasks stay. The file is not removed, because other processes hold it open (each agent's `keepplain mcp`, the
  * app's `serve`) and Windows does not remove an open file; they read an index that fills again as the run goes on.
  */
-export function clearIndex(db) {
+export function clearIndex(db, why = 'cleared') {
     db.transaction(() => {
         drop(db, BUILT);
         db.exec(TABLES);
+        unread(db, why);
     }).immediate();
 }
 

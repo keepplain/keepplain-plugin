@@ -41,9 +41,12 @@ export const treePath = (home) => join(home, 'tree.db');
  * kept: it had snapshots, what they saw is gone (until it is read again from snapshots still there). 3 (30.11.2026):
  * intervals.commits, and the intervals of a commit alone: the send to the site reads them from here (tree-lines.mjs),
  * one source with the index; an interval written before has commits null until its session is read again while its
- * snapshots are still there.
+ * snapshots are still there. 4 (30.11.2026): an index of schema 21 or 22 carried its rows in with their times cut to
+ * the second, beside the same intervals read from the snapshots (to the millisecond), and they were kept twice (Blame
+ * and the send read both): the carried copies of intervals the store had go, and carryTree finds an interval by the
+ * second.
  */
-const TREE_SCHEMA = 3;
+const TREE_SCHEMA = 4;
 
 const TABLES = `
 create table if not exists sessions (
@@ -98,6 +101,10 @@ export async function openTree(home, { readonly = false } = {}) {
         if (!db.query('pragma table_info(sessions)').all().some((c) => c.name === 'cleared_at')) db.exec('alter table sessions add column cleared_at integer');
         // From 2: the commits of an interval, not known for those written before (null).
         if (!db.query('pragma table_info(intervals)').all().some((c) => c.name === 'commits')) db.exec('alter table intervals add column commits text');
+        // From 3: an interval an index carried in (carryTree: its times cut to the second) beside the same one read from
+        // the snapshots (to the millisecond) was the same facts twice: the carried copy goes, with its files.
+        db.exec(`delete from intervals where from_at % 1000 = 0 and to_at % 1000 = 0 and exists (select 1 from intervals o where o.session = intervals.session
+            and o.id != intervals.id and o.from_at / 1000 = intervals.from_at / 1000 and o.to_at / 1000 = intervals.to_at / 1000)`);
         db.exec(`pragma user_version = ${TREE_SCHEMA}`);
     }
 
@@ -223,13 +230,15 @@ export function carryTree(index, tree) {
     tree.transaction(() => {
         const session = tree.query('insert into sessions (session, snapshots, root, seen_at) values (?, ?, ?, ?) on conflict (session) do update set snapshots = max(coalesce(sessions.snapshots, 0), coalesce(excluded.snapshots, 0))');
         const add = tree.query('insert or ignore into intervals (session, base, from_at, from_kind, to_at, to_kind, seen_at) values (?, ?, ?, ?, ?, ?, ?)');
-        const id = tree.query('select id from intervals where session = ? and from_at = ? and to_at = ?');
+        // The index's times are cut to the second: an interval the store has from the snapshots (to the millisecond) is
+        // that one, not another.
+        const id = tree.query('select id from intervals where session = ? and from_at / 1000 = ? and to_at / 1000 = ? order by from_at % 1000 = 0, id');
         const file = tree.query('insert or ignore into files (interval, path, op, from_path, additions, deletions, truncated, withheld, diff) values (?, ?, ?, ?, ?, ?, ?, ?, ?)');
         for (const r of rows) {
             if (r.from_at === null || r.at === null) continue;
             session.run(r.session, r.count ?? null, null, now);
-            add.run(r.session, r.cwd ?? null, r.from_at * 1000, null, r.at * 1000, r.by === 'human' ? 'prompt' : 'stop', now);
-            const interval = id.get(r.session, r.from_at * 1000, r.at * 1000);
+            if (!id.get(r.session, r.from_at, r.at)) add.run(r.session, r.cwd ?? null, r.from_at * 1000, null, r.at * 1000, r.by === 'human' ? 'prompt' : 'stop', now);
+            const interval = id.get(r.session, r.from_at, r.at);
             carried += file.run(interval.id, r.path, r.op ?? null, null, r.additions ?? null, r.deletions ?? null, r.truncated ? 1 : 0, r.withheld ?? null, r.data ?? null).changes;
         }
     })();

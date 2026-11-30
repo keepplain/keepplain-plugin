@@ -670,7 +670,11 @@
  * second to half a second). The two answers together are the command's: commits[sha] of the first with the second's
  * fields, lines[i] of the first with the second's lines[i]. How a line is bound to an edit: scripts/local/blame-edits.mjs.
  * blame.file {file: absolute path, from?: n, to?: n} → {ticket, file (its path in the repository), root, rev: "HEAD",
- *   lines: [{n, commit: sha, text}], commits: {sha: Commit}}. from and to (together): only those lines, as git blame
+ *   lines: [{n, commit: sha, text}], commits: {sha: Commit}, tracked?: false, ignored?: boolean}. tracked false (new
+ *   30.11.2026): git does not track the file (new and not added yet, or, ignored true, one its .gitignore leaves out;
+ *   or a repository with no commit yet): every line is not committed (the sha of forty zeros), put to the edits after
+ *   the last commit as any such line, and it has no Earlier versions (blame.history gives the block as all new). It
+ *   was -32603 before. from and to (together): only those lines, as git blame
  *   -L; a file of more than 10 000 lines needs them. Commit: {short, subject (null for the lines not committed: sha of
  *   forty zeros), author, author_time, committed_at: null, path (the file's name in that commit), agent_sessions: [],
  *   sessions: [], closed: [], none: "unknown" | "uncommitted", local: null} (committed_at, agent_sessions and the
@@ -678,7 +682,7 @@
  *   folder, not_git (not in a git repository), not_in_repository, too_long (lines: how many it has; ask for a part).
  *   -32602 for a path that is not absolute, or from and to apart or reversed. The usage report's actions.blame.
  * blame.edits {ticket} → {ticket, status: "ok", indexing: Run|null (an index run going on: sessions it has not read
- *   yet are missing from this answer; ask again once index.finished comes), project: key|null, commits: {sha: {committed_at, agent_sessions (its
+ *   yet are missing from this answer; ask again once index.finished comes), index: IndexState, project: key|null, commits: {sha: {committed_at, agent_sessions (its
  *   Agent-Session trailers), sessions: [CommitSession], closed: [], none, local: null, shown}}, lines: [LineEdit],
  *   edits: {key: Edit}, kept_since: ISO|null, summary: [{kind, lines}], sessions: [CommitSession & {key, lines}]}. The
  *   second step of the blame.file that gave ticket; a ticket is kept 10 minutes (the last eight), for blame.edits
@@ -695,7 +699,15 @@
  *   only the git snapshots saw, which Edit.found_by snapshots_before tells apart) | path, at, cursor (its last edit of the
  *   file then), request: {cursor, text}|null (the person's request before that edit), subagent?, basis?, before?,
  *   unconfirmed?}. none: null (sessions found), not_found, not_sent (a trailer names a session the index does not
- *   have), uncommitted, not_asked (beyond the 300 newest commits). shown: {agent, mark, text, more}, the command's
+ *   have), uncommitted, not_asked (beyond the 300 newest commits), not_read_yet (see IndexState).
+ *   IndexState (new 30.11.2026): {complete, why, sessions}. complete false while the index has not read this
+ *   computer's sessions through: why new (made, its first run of everything not over), cleared (the app's "Clear the
+ *   index", not read back), rebuild (a rebuild going on, or stopped before its end), upgrade (emptied by an update of
+ *   the program); sessions, how many it holds now. A run of everything that read them all, none failing, makes it
+ *   complete. Meanwhile an edit found is still told, but no answer rests on none being found: a line that would be
+ *   no_session, before_index, not_in_edits, uncommitted, by_hand or session_gone is not_read_yet (its hand kept, its
+ *   snapshots and last left out), and so is a commit's none where no session was found: say the index has not read
+ *   the sessions of that time yet, never "by hand" or "no session". shown: {agent, mark, text, more}, the command's
  *   gutter for the commit.
  *   LineEdit, in the order of the lines: {n, edit: key, match, hunk}, {n, edit: null, none: "by_hand" | "between_turns",
  *   hand: key, match, hunk} or {n, edit: null, none, snapshots?, last?}. match, how sure
@@ -736,7 +748,8 @@
  *   kept_since: KeepPlain held no sessions of the project when it was written), no_session (no session behind its
  *   commit, in the time the index holds), session_gone (its trailer names a session not on this computer),
  *   not_indexed_yet (its trailer names a session whose file is on this computer and the index has not read yet: during
- *   the first build, or before the next run), not_asked,
+ *   the first build, or before the next run), not_read_yet (the index has not read the sessions through: IndexState),
+ *   not_asked,
  *   uncommitted (not committed, and no agent edit of the file since its last commit; snapshots as above, of the
  *   sessions of this working tree since that commit). last: {edit: key, wrote?: text}:
  *   with not_in_edits, the edit that wrote at this place and what it wrote there (the file has something else now:
@@ -781,7 +794,8 @@
  *   person's change the prompt it led to (request then is that prompt; said and then null). Its key names it for this
  *   answer only.
  * blame.history {ticket, from, to, limit?: 1..50 (default 10), before?: key} (new 30.11.2026) → {ticket, file, from, to,
- *   head: {from, to}|null, indexing: Run|null, versions: [Version], next: key|null}. Blame's Earlier versions: what the
+ *   head: {from, to}|null, indexing: Run|null, index: IndexState (its lines and commits told as blame.edits tells
+ *   them), versions: [Version], next: key|null}. Blame's Earlier versions: what the
  *   block of lines from..to of a blame.file's answer (its line numbers) was before, the newest version first. How it
  *   is worked out (scripts/lib/blame-history.mjs): the block mapped onto HEAD (git diff -U0 HEAD; head, where it is
  *   there, null when every line of it is new), then git log -L of that block, which follows the block through each
@@ -813,15 +827,21 @@
  *   them. -32602 for from or to not lines of that blame, reversed, or a before not of this block; -32603 when git
  *   could not read the past.
  * changes.recent {project?: key, limit?: 1..200 (default 30)} → {files: [{path, project: Project, file: absolute
- *   path|null (on this computer, in the project's folder), at (the last edit), edits, by_command (how many of them the
+ *   path|null (on this computer: changed 30.11.2026, where its edits were made, the latest first, that has the file,
+ *   else in the project's folder; a worktree's file in that worktree, not in its repository's main folder), at (the
+ *   last edit), edits, by_command (how many of them the
  *   git snapshots saw, by a command of the agent's; one an edit shows too is counted once, as the edit), additions,
  *   deletions (their lines, summed over the edits), sessions: [{id, agent, agent_name, title, at}] (the five latest), more, agents,
- *   uncommitted: true|false|null (git status of the project's folder; null when it is not here)}]}: the files agents
- *   edited, the latest first. -32602 for an unknown project.
+ *   uncommitted: true|false|null (git status of the folder file is in; null when it is not here)}]}: the files agents
+ *   edited, the latest first. A file is its repository's (changed 30.11.2026, schema 23): path from that repository's
+ *   root, project that repository's, also when the session ran in a folder around it (a project of several
+ *   repositories, a worktree under .claude/worktrees) or edited it from another folder; one in no repository, the
+ *   session's project's, by its path from the session's folder. -32602 for an unknown project.
  * sessions.files {id} → {session_id, files: [{path, op (its last edit's), ops, edits, additions, deletions, cursor
  *   (its last edit's turn), first_cursor, at, own, by_session (the session's agent edited it, not only its subagents),
  *   by_command (the git snapshots saw the agent change it by a command, no edit of its showing it), subagents: [{id,
- *   name}], file: absolute path|null}]}: the files the session changed, in the order it first did.
+ *   name}], file: absolute path|null}]}: the files the session changed, in the order it first did; path from the root
+ *   of the repository the file is in (changed 30.11.2026, as changes.recent), file where it was edited.
  *   -32002 for an unknown id.
  *
  * ── Notifications ────────────────────────────────────────────────────────────────────────────────────────────────────

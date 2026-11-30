@@ -14,8 +14,9 @@ import { closeSync, createReadStream, existsSync, openSync, readdirSync, readFil
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { samePlace } from './paths.mjs';
 
-const NAME = /^\d{4}-\d{2}-\d{2}T[\d-]+Z_(.+)\.jsonl$/;
+const NAME =/^\d{4}-\d{2}-\d{2}T[\d-]+Z_(.+)\.jsonl$/;
 const samePath = (a, b) => (process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b);
 const expand = (path) => (path === '~' ? homedir() : path.startsWith('~/') || path.startsWith('~\\') ? join(homedir(), path.slice(2)) : path);
 
@@ -116,7 +117,8 @@ export function piSessions(folders, env = process.env) {
         if (NAME.test(name)) {
             // A flat folder: the header says where it ran.
             const cwd = piHeader(path)?.cwd;
-            if (folders === null || (typeof cwd === 'string' && folders.some((f) => samePath(f, cwd.replace(/[\\/]+$/, ''))))) found.push({ agent: 'pi', id: piIdOf(name), path });
+            // Its folder as a place (lib/paths.mjs: a junction, a share, the letters' case).
+            if (folders === null || (typeof cwd === 'string' && folders.some((f) => samePlace(f, cwd)))) found.push({ agent: 'pi', id: piIdOf(name), path });
             continue;
         }
         if (folders !== null && !wanted.some((w) => samePath(w, name))) continue;

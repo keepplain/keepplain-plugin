@@ -20,7 +20,9 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { home, writePrivate } from './credentials.mjs';
+import { withinPlace } from './paths.mjs';
 
+// Of the names Cursor gives its folders (slugs), not paths: compared as text.
 const samePath = (a, b) => (process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b);
 const KEEP_MS = 30 * 86_400_000;
 const MAX_TURNS = 2000;
@@ -285,11 +287,8 @@ export function noteCursorEvent(kind, event, { env = process.env, now = Date.now
 export function currentCursorSession(cwd, env = process.env) {
     if (!cwd) return null;
     const here = resolve(cwd);
-    const inside = (root) => {
-        const r = resolve(root);
-
-        return samePath(here, r) || samePath(here.slice(0, r.length + 1), `${r}${process.platform === 'win32' ? '\\' : '/'}`);
-    };
+    // The folder or one inside it, as places (lib/paths.mjs: a junction, a share, the letters' case).
+    const inside = (root) => withinPlace(here, root);
     const markers = names(join(dir(env), 'current'))
         .map((n) => readJson(join(dir(env), 'current', n)))
         .filter((m) => m && typeof m.cwd === 'string' && typeof m.id === 'string' && inside(m.cwd))

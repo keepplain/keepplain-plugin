@@ -27,7 +27,9 @@ import { appendFileSync, closeSync, createReadStream, existsSync, mkdirSync, ope
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { createZstdDecompress } from 'node:zlib';
-import { projectOf } from '../lib/git.mjs';
+import { fileRepository, projectOf } from '../lib/git.mjs';
+import { placeFrom, realPlace } from '../lib/paths.mjs';
+import { foldersOf, placeOf } from '../lib/places.mjs';
 import { gitLate } from '../lib/programs.mjs';
 import { privacyScan } from '../lib/privacy-settings.mjs';
 import { extractTaskKeys } from '../lib/grouping.mjs';
@@ -46,7 +48,7 @@ import { snapshotDir, snapshotIntervals } from '../lib/snapshots.mjs';
 import { forgetTree, openTree, recordTree, treeFacts } from './tree-store.mjs';
 import { codexParent, linkSessions, readAppSessions, scratchpadOwner, StartCalls, startCursors, startedByUnnamed } from './children.mjs';
 import { agentOf, chainSubagents, countSubagents, readSubagentLines, slimmedSubagents, subagentFiles, subagentIds, subagentMessages } from '../lib/subagents.mjs';
-import { clearIndex, dbPath, openStore, packJson, packTurns, unpackJson, unpackTurns, upgraded, upgradeOf } from './store.mjs';
+import { clearIndex, dbPath, openStore, packJson, packTurns, readThrough, unpackJson, unpackTurns, upgraded, upgradeOf } from './store.mjs';
 import { groupTasks, taskChoices } from './tasks.mjs';
 import { priceTable } from './pricing.mjs';
 import { HourlyUsage, KEYS as USAGE_KEYS, LONG_KEYS, recountDue } from './usage-hours.mjs';
@@ -221,7 +223,7 @@ export async function indexAll({ home, env = process.env, now = Date.now(), sess
     // a session are counted by.
     const prices = priceTable(home).models;
     try {
-        if (rebuild) clearIndex(db);
+        if (rebuild) clearIndex(db, 'rebuild');
         if (cutoff !== null) counts.removed = pruneIndex(db, cutoff, tree);
         const known = new Map(db.query('select id, source_mtime, source_size, subagents, sub_bytes from sessions').all().map((r) => [r.id, r]));
         // The index emptied by an update of the program (store.mjs, upgradeOf): this run of everything reads it all
@@ -305,6 +307,8 @@ export async function indexAll({ home, env = process.env, now = Date.now(), sess
         // Sessions taken out for their age: their space given back.
         if (counts.removed) compact(db);
         if (upgrade && limit === Infinity) upgraded(db);
+        // Every session read, none failing (one that did is read by the next run): the index holds them all again.
+        if (!sessions && limit === Infinity && counts.failed === 0) readThrough(db);
         say({ ...state, status: 'done', finished_at: Date.now() });
     } catch (e) {
         say({ status: 'failed', pid: process.pid, scope, rebuild, started_at: started, error: String(e?.message ?? e), finished_at: Date.now() });
@@ -559,13 +563,15 @@ export async function indexSession(db, s, { stat = statSync(s.path), titles = ne
     // Its times, what it changed and what it asked are its own: the version an edit went back on (rewound) at its start
     // is the earlier session's, shown here only.
     const times = read.turns.filter((t) => !t.rewound).map((t) => t.at).filter((at) => typeof at === 'number');
-    const changes = changesOf(read.turns);
+    const raw = changesOf(read.turns);
+    // Each file change placed: in the repository its file is in, from that repository's root (lib/places.mjs).
+    const changes = placeChanges(raw, read.folders, project);
     // What the grouping into tasks reads (TaskMatcher::signals): task numbers in the first requests (the person's, or
     // another session's that ran this one; not a subagent's report nor the app's event), files, branch, the commit it
     // started from, the agent's name for it.
     const prompts = read.turns.filter(isRequest).slice(0, 3).map((t) => String(t.text ?? '').slice(0, 2000));
     const signals = {
-        keys: extractTaskKeys(prompts), files: [...new Set(changes.filter((c) => c.kind === 'file').map((c) => c.value))].slice(0, 200),
+        keys: extractTaskKeys(prompts), files: [...new Set(raw.filter((c) => c.kind === 'file').map((c) => c.value))].slice(0, 200),
         branch: read.branch, head_start: read.headStart, title,
     };
 
@@ -582,11 +588,11 @@ export async function indexSession(db, s, { stat = statSync(s.path), titles = ne
     // after the session's, what they changed among its changes at that turn, and the viewer's numbers with them.
     const subs = subagentRows(read.subagents, read.turns);
     const subPassages = subs.rows.flatMap((r) => (r.view ? passagesOf(r.view.turns).map((p) => ({ ...p, agent: r.id })) : []));
-    const subChanges = subs.rows.flatMap((r) => (r.view ? subagentChanges(r.view.turns, read.turns, r.cursor, r.id) : []));
+    const subChanges = placeChanges(subs.rows.flatMap((r) => (r.view ? subagentChanges(r.view.turns, read.turns, r.cursor, r.id) : [])), read.folders, project);
     const subStats = subs.views.length ? (({ calls, files, subagents: n, subagent_calls, subagent_files }) => ({ calls, files, subagents: n, subagent_calls, subagent_files }))(transcriptStats(read.turns, subs.views)) : null;
     // What the plugin's git snapshots saw change between its turns (readTree): from the store that keeps their facts for
     // good (tree-store.mjs), the snapshots themselves gone after 14 days.
-    const seen = readTree(s.id, read.turns, cwd, [...changes, ...subChanges], snapshots, subs.rows.filter((r) => r.view).map((r) => ({ id: r.id, cursor: r.cursor, turns: r.view.turns })), tree);
+    const seen = readTree(s.id, read.turns, cwd, [...changes, ...subChanges], snapshots, subs.rows.filter((r) => r.view).map((r) => ({ id: r.id, cursor: r.cursor, turns: r.view.turns })), tree, project);
 
     // This reading of the session: the records' quotes bound to its turns say which reading they are counted in.
     const indexedAt = Date.now();
@@ -616,18 +622,18 @@ export async function indexSession(db, s, { stat = statSync(s.path), titles = ne
         });
         const sub = db.query('insert into subagents (session, id, kind, position, cursor, head, turns, data) values (?, ?, ?, ?, ?, ?, ?, ?)');
         subs.rows.forEach((r, i) => sub.run(s.id, r.id, r.kind, i, r.cursor, JSON.stringify(r.head), r.view?.turns.length ?? 0, r.view ? packTurns(r.view.turns) : null));
-        const change = db.query('insert into changes (session, kind, value, op, own, cursor, request_cursor, request, turn_at, agent, basis, before, unconfirmed, additions, deletions) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)');
-        for (const c of [...changes, ...subChanges]) change.run(s.id, c.kind, c.value, c.op ?? null, c.own ? 1 : 0, c.cursor ?? null, c.request_cursor ?? null, c.request ?? null, c.turn_at ?? null, c.agent ?? null, c.basis ?? null, c.before ?? null, c.unconfirmed ? 1 : 0, c.additions ?? null, c.deletions ?? null);
+        const change = db.query('insert into changes (session, kind, value, project, dir, op, own, cursor, request_cursor, request, turn_at, agent, basis, before, unconfirmed, additions, deletions) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)');
+        for (const c of [...changes, ...subChanges]) change.run(s.id, c.kind, c.value, c.project ?? null, c.dir ?? null, c.op ?? null, c.own ? 1 : 0, c.cursor ?? null, c.request_cursor ?? null, c.request ?? null, c.turn_at ?? null, c.agent ?? null, c.basis ?? null, c.before ?? null, c.unconfirmed ? 1 : 0, c.additions ?? null, c.deletions ?? null);
         if (kept) {
             db.query('update sessions set snapshots = ? where id = ?').run(kept.snapshots ?? null, s.id);
-            const treeRow = db.query('insert into tree_changes (session, seq, path, op, by, cursor, request_cursor, request, from_at, at, additions, deletions, edited, command, command_agent, writes, truncated, withheld, data) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)');
+            const treeRow = db.query('insert into tree_changes (session, seq, path, dir, op, by, cursor, request_cursor, request, from_at, at, additions, deletions, edited, command, command_agent, writes, truncated, withheld, data) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)');
             for (const r of kept.rows) {
-                treeRow.run(s.id, r.seq, r.path, r.op ?? null, r.by, r.cursor ?? null, r.request_cursor ?? null, r.request ?? null, r.from_at ?? null, r.at ?? null, r.additions ?? null, r.deletions ?? null, r.edited ? 1 : 0, r.command ?? null, r.command_agent ?? null, r.writes ?? null, r.truncated ? 1 : 0, r.withheld ?? null, r.data ?? null);
+                treeRow.run(s.id, r.seq, r.path, r.dir ?? null, r.op ?? null, r.by, r.cursor ?? null, r.request_cursor ?? null, r.request ?? null, r.from_at ?? null, r.at ?? null, r.additions ?? null, r.deletions ?? null, r.edited ? 1 : 0, r.command ?? null, r.command_agent ?? null, r.writes ?? null, r.truncated ? 1 : 0, r.withheld ?? null, r.data ?? null);
                 // The agent's work no edit of its shows, by a command of its (or of a subagent's) that writes the file by its
                 // text: among the session's changes too, once, at that command's turn (a subagent no call of the session is
                 // known to have started: at the interval's last turn).
                 const turn = r.command ?? (r.command_agent ? r.cursor : null) ?? null;
-                if (r.by === 'agent' && !r.edited && r.writes === 'writes' && turn !== null) change.run(s.id, 'file', r.path, r.op ?? null, 1, turn, r.request_cursor ?? null, r.request ?? null, r.at ?? null, null, 'snapshot', null, 0, r.additions ?? null, r.deletions ?? null);
+                if (r.by === 'agent' && !r.edited && r.writes === 'writes' && turn !== null) change.run(s.id, 'file', r.path, project, r.dir ?? null, r.op ?? null, 1, turn, r.request_cursor ?? null, r.request ?? null, r.at ?? null, null, 'snapshot', null, 0, r.additions ?? null, r.deletions ?? null);
             }
         }
         insertUsage(db, s.id, read.usage.rows(stat.mtimeMs));
@@ -781,7 +787,9 @@ export async function readSession({ agent, id, path }, { earlier = () => [], pri
     const uuids = [];
     // Each uuid's line time, beside it: which of two sessions sharing lines came first.
     const stamps = [];
-    const ctx = {};
+    // A file the agent edited in another git repository goes from that repository's root, under its name (root), as the
+    // send has it (lib/slim.mjs, repositoryOf): its change is kept, and placed by its whole path (indexSession, placeChange).
+    const ctx = { repositoryOf: fileRepository };
     let title = null;
     // Cursor's transcript says no folder: its hooks' notes, or the folder its transcripts' folder is named after
     // (lib/cursor.mjs, cursorFolder). Given to the slimming as the session's folder, so its edits have paths in it.
@@ -935,6 +943,8 @@ export async function readSession({ agent, id, path }, { earlier = () => [], pri
         redacted: Object.values(found).reduce((n, c) => n + c, 0), homePaths: paths, usage, subUsage, subFiles, subagents,
         // A start a continuation copied was the earlier session's.
         starts: startCalls.found.filter((x) => !x.uuid || !inherited.has(x.uuid)).map((x) => x.ref), launcher, program: Boolean(program),
+        // The folders its changes' paths are from, by their root's name ('' the session's own): lib/places.mjs, foldersOf.
+        folders: foldersOf({ ...ctx, cwd: ctx.cwd ?? cwd }),
     };
 }
 
@@ -1007,7 +1017,7 @@ function streamOf(path) {
  * before that turn (changes.mjs), whether an edit of the agent's ($changes, the session's and its subagents') changed
  * the file in the interval too (edited), and its diff checked for secrets as the session's text is, packed.
  */
-export function readTree(id, turns, cwd, changes, dir = snapshotDir(), subagents = [], tree = null) {
+export function readTree(id, turns, cwd, changes, dir = snapshotDir(), subagents = [], tree = null, project = undefined) {
     // The agent at work: its words, and its calls with their answers (as lib/snapshots.mjs agentTimes reads the lines
     // with the agent's tool_use, the send's way), and its subagents' ($subagents: [{id, cursor, turns}]), which go on
     // after its stop when they run in the background.
@@ -1027,9 +1037,11 @@ export function readTree(id, turns, cwd, changes, dir = snapshotDir(), subagents
     const same = (a, b) => (process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b);
     const here = slash(cwd ?? facts.root);
     // The session's folder within the folder an interval's paths start at: its files are kept by their path from there.
+    // The same place however spelt (lib/paths.mjs): git gives the snapshots' root as F:/dev/x, a session ran in E:\dev\x
+    // through a junction.
     const prefixOf = (start) => {
-        const base = slash(start ?? facts.root ?? here);
-        return same(base, here) ? '' : same(here.slice(0, base.length + 1), `${base}/`) ? `${here.slice(base.length + 1)}/` : null;
+        const rest = placeFrom(slash(start ?? facts.root ?? here), here);
+        return rest === null ? null : rest === '' ? '' : `${rest}/`;
     };
     const timed = turns.map((t, cursor) => ({ t, cursor })).filter(({ t }) => !t.rewound && typeof t.at === 'number');
     // The folder each shell call starts in, the session's and each subagent's (changes.mjs, commandFolders).
@@ -1047,11 +1059,15 @@ export function readTree(id, turns, cwd, changes, dir = snapshotDir(), subagents
         // The person's edits are before the prompt they led to (the hook runs as it is sent); the agent's, at its last turn.
         const cursor = interval.by === 'human'
             ? (timed.find(({ t }) => isPrompt(t) && t.at >= to - 2000) ?? timed.filter(({ t }) => t.at <= to).at(-1))?.cursor ?? null
-            : timed.filter(({ t }) => t.at <= to + 2000).at(-1)?.cursor ?? null;
+            // Its own last turn, not a prompt typed just after the interval: the snapshot's time is cut to the second, and
+            // the slack for it took the next prompt for the agent's turn, and its request for the edit's.
+            : timed.filter(({ t }) => t.role !== 'user' && t.at <= to + 2000).at(-1)?.cursor ?? null;
         const [requestCursor, request] = cursor === null ? [null, null] : requestBefore(turns, cursor);
         for (const change of interval.changes) {
             const kept = gitPath(change.path);
             if (prefix && !same(kept.slice(0, prefix.length), prefix)) continue;
+            // Kept by its path from the repository's root (the snapshots' root), as every change of the index is
+            // (lib/places.mjs); from the session's folder for the commands that name it.
             const path = kept.slice(prefix.length);
             // The agent's shell call in the interval that names the file, its own or a subagent's: one that writes it by its
             // text first (changes.mjs, commandWrites), the last of them. What makes the change the agent's: a snapshot sees the
@@ -1064,9 +1080,9 @@ export function readTree(id, turns, cwd, changes, dir = snapshotDir(), subagents
                 ...subagents.flatMap((s) => s.turns.map((t, k) => ({ t, k })).filter(({ t }) => typeof t.at === 'number' && t.at >= from - 2000 && t.at <= to + 2000 && isShellCall(t)).map(({ t, k }) => ({ t, cursor: s.cursor, agent: s.id, dir: subFolders.get(s.id)?.get(k) ?? here }))),
             ].map((c) => ({ ...c, writes: commandWrites(shellCommand(c.t), { file, cwd: c.dir }) })).filter((c) => c.writes);
             const call = calls.filter((c) => c.writes === 'writes').at(-1) ?? calls.at(-1) ?? null;
-            const edited = interval.by === 'agent' && changes.some((c) => c.kind === 'file' && c.value === path && c.turn_at !== null && c.turn_at * 1000 > from - 1000 && c.turn_at * 1000 <= to + 1000);
+            const edited = interval.by === 'agent' && changes.some((c) => c.kind === 'file' && c.value === kept && (project === undefined || c.project === undefined || c.project === project) && c.turn_at !== null && c.turn_at * 1000 > from - 1000 && c.turn_at * 1000 <= to + 1000);
             rows.push({
-                seq: rows.length, path, op: change.op, by: interval.by, cursor, request_cursor: requestCursor, request,
+                seq: rows.length, path: kept, dir: slash(realPlace(slash(interval.base ?? facts.root ?? here))), op: change.op, by: interval.by, cursor, request_cursor: requestCursor, request,
                 from_at: Math.floor(from / 1000), at: Math.floor(to / 1000), additions: change.additions ?? null, deletions: change.deletions ?? null,
                 edited, command: call?.cursor ?? null, command_agent: call?.agent ?? null, writes: call?.writes ?? null, truncated: Boolean(change.truncated), withheld: change.withheld ?? null,
                 data: !change.withheld && typeof change.diff === 'string' && change.diff ? packJson(scan.text(change.diff)) : null,
@@ -1075,6 +1091,27 @@ export function readTree(id, turns, cwd, changes, dir = snapshotDir(), subagents
     });
 
     return { snapshots: facts.snapshots, readable: true, rows };
+}
+
+/**
+ * A session's file changes ($changes, changesOf) placed by lib/places.mjs: each in the repository its file is in, by
+ * its path from that repository's root, with that repository's project and root folder (dir, as the session spelt
+ * it); a file in no repository, from the folder it was given from (dir), with the session's $project. $folders: the
+ * folders the paths are from, by their root's name (readSession, folders; '' the session's own).
+ */
+export function placeChanges(changes, folders, project) {
+    return changes.map((c) => {
+        if (c.kind !== 'file') return c;
+        const { root, ...change } = c;
+        const dir = folders?.get(root ?? '') ?? null;
+        const found = dir ? placeOf(`${dir}/${c.value}`) : null;
+        // The folder by its real path (lib/paths.mjs): where the file is on this disk, whatever way the session reached
+        // it (a junction, a share).
+        const real = (d) => (d ? realPlace(d).replace(/\\/g, '/') : null);
+        if (found) return { ...change, value: found.path, project: found.project, dir: real(found.dir) };
+
+        return { ...change, project: root ? null : project, dir: real(dir) };
+    });
 }
 
 /**

@@ -16,6 +16,7 @@ import { execFileSync } from 'node:child_process';
 import { chmodSync, copyFileSync, existsSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { samePlace } from './paths.mjs';
 import { privateDir, writePrivate } from './credentials.mjs';
 import { gitRanOutOfTime, gitSkipped, gitTimeout, required } from './programs.mjs';
 import { SESSION_ID } from './session.mjs';
@@ -103,8 +104,9 @@ export function takeSnapshot(event, kind, { dir = snapshotDir(), now = Date.now(
     const run = (cwd, args, options = {}) => (late ? null : git(cwd, args, { ...options, timeout: budgetMs, onTimeout: () => (late = true) }));
     const root = run(event.cwd, ['rev-parse', '--show-toplevel']);
     const gitDir = root && run(event.cwd, ['rev-parse', '--absolute-git-dir']);
-    // Not a repository, or the session moved into another one: its snapshots would not compare.
-    if (!root || !gitDir || (state.root && state.root !== root)) return null;
+    // Not a repository, or the session moved into another one: its snapshots would not compare. The same one spelt
+    // another way (a junction, a share, the letters' case: lib/paths.mjs) is the same.
+    if (!root || !gitDir || (state.root && !samePlace(state.root, root))) return null;
 
     privateDir(dir);
     const index = join(dir, `${id}.index`);

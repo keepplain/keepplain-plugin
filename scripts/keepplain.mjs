@@ -119,6 +119,7 @@ import { siteUrl } from './lib/config.mjs';
 import { clearPendingLogin, forgetToken, home as credentialsHome, pendingLogin, savedToken, savedUsername, savePendingLogin, saveToken, writePrivate } from './lib/credentials.mjs';
 import { Failure } from './lib/failure.mjs';
 import { fileRepository, folderGitContexts, gitContext, normalizeRemote, projectOf, repositoryRoot, worktrees } from './lib/git.mjs';
+import { placeNested } from './lib/places.mjs';
 import { AGENT_IDS, AGENTS, agentArgs, agentId, commandIn, hasPluginOptions } from './lib/agent.mjs';
 import { detectAgents } from './lib/detect.mjs';
 import { program } from './lib/programs.mjs';
@@ -715,7 +716,9 @@ async function readSession(path, id, inherited = null, cursorNotes = null, befor
             }
             title.add(d);
             links?.add(d);
-            const slim = slimLine(d, ctx);
+            // A file in another repository inside the session's folder (a repository of its own, a worktree) goes from that
+            // repository's root with its project's key, as one outside the folder does (lib/places.mjs).
+            const slim = placeNested(slimLine(d, ctx), ctx);
             if (slim) {
                 lines.push(JSON.stringify(slim));
                 countChanges(slim, code);
@@ -747,6 +750,8 @@ async function readSession(path, id, inherited = null, cursorNotes = null, befor
             return counter.result();
         };
         subagents = slimmedSubagents(given, links, { journals: subs.journals, live, ctx, usage: own });
+        // Their edits placed as the session's are (lib/places.mjs).
+        for (const [sub, list] of Object.entries(subagents.lines)) subagents.lines[sub] = list.map((line) => JSON.stringify(placeNested(JSON.parse(line), ctx)));
         for (const list of Object.values(subagents.lines)) for (const line of list) countChanges(JSON.parse(line), code);
     }
     // What the hooks noted of a Cursor conversation: the times of its turns, and its tokens (input net of the cache).

@@ -7,7 +7,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -35,6 +35,9 @@ for (const name of ['CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_SESSION_ID',
 const project = join(claude, 'projects', '-home-you-harbor');
 mkdirSync(project, { recursive: true });
 copyFileSync(fixture('claude-code-subagents.jsonl'), join(project, `${ID}.jsonl`));
+// A session of the last day, whatever the fixture's own time (a copy keeps it): only such a session waits for its
+// subagents' new lines (index.mjs, unchanged). It failed by itself a day after the fixture was checked out.
+utimesSync(join(project, `${ID}.jsonl`), new Date(), new Date());
 const given = JSON.parse(readFileSync(fixture('claude-code-subagents.files.json'), 'utf8'));
 for (const f of given.files) {
     const path = join(project, ID, f.path);

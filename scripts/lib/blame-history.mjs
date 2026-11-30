@@ -97,8 +97,16 @@ export function parseLineLog(text) {
     return commits;
 }
 
-/** The past of the block from..to of $path (from $root) as above. $text(n): the working tree's line n. */
-export async function rangeHistory({ root, path, from, to, text }) {
+/**
+ * The past of the block from..to of $path (from $root) as above. $text(n): the working tree's line n. A file git does
+ * not track ($tracked false: new, not added yet, or one it ignores) has no past: the block all new, not committed.
+ */
+export async function rangeHistory({ root, path, from, to, text, tracked = true }) {
+    if (!tracked) {
+        const lines = [];
+        for (let n = from; n <= to; n++) lines.push(`+${text(n) ?? ''}`);
+        return { head: null, uncommitted: { old_start: 0, old_count: 0, new_start: from, new_count: lines.length, lines }, commits: [] };
+    }
     const changes = hunks(await git(root, ['diff', '-U0', '--no-color', '--no-ext-diff', 'HEAD', '--', path]));
     const { head, uncommitted } = mapToHead(changes, from, to, text);
     const commits = head ? parseLineLog(await git(root, ['log', '--no-color', '-M', `-L${head.from},${head.to}:${path}`, '--format=%x01%H%x09%P%x09%cI%x09%aI%x09%an%x09%s'])) : [];

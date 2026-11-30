@@ -23,7 +23,7 @@
  * hooks are not put there, and enable prints the lines to add instead.
  */
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { agentArgs } from './agent.mjs';
 import { inBackground, sessionAutoMode } from './auto.mjs';
@@ -35,6 +35,7 @@ import { shCommand } from './plugin.mjs';
 import { agentOfSession, rolloutCwd, sentAt } from './sessions.mjs';
 import { pruneSnapshots, readSnapshots, snapshotDir } from './snapshots.mjs';
 import { SESSION_ID, transcriptStat } from './session.mjs';
+import { samePlace } from './paths.mjs';
 
 export const TRAILER = 'Agent-Session';
 export const GIT_HOOKS = ['prepare-commit-msg', 'pre-push'];
@@ -352,15 +353,9 @@ export function sessionsBehindPush(root, remote, input, { dir = snapshotDir() } 
     return [...ids].map((id) => ({ id, agent: agentOfSession(id) })).filter((s) => s.agent);
 }
 
-// Through symlinks: git names a repository by its real path (macOS's /var is /private/var), a caller may not.
-const realPath = (path) => {
-    try {
-        return realpathSync.native(path);
-    } catch {
-        return resolve(path);
-    }
-};
-const samePath = (a, b) => (process.platform === 'win32' ? realPath(a).toLowerCase() === realPath(b).toLowerCase() : realPath(a) === realPath(b));
+// Through symlinks and junctions: git names a repository by its real path (macOS's /var is /private/var), a caller may
+// not (lib/paths.mjs).
+const samePath = samePlace;
 const lines = (text, separator = '\n') => (text ?? '').split(separator).map((l) => l.trim()).filter(Boolean);
 
 function read(path) {
