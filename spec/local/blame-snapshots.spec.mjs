@@ -234,9 +234,11 @@ after(async () => {
 function serve() {
     const child = spawn(process.execPath, [KEEPPLAIN, 'serve', '--stdio'], { cwd: temp, env, stdio: ['pipe', 'pipe', 'pipe'] });
     const answers = new Map();
+    const notes = [];
     createInterface({ input: child.stdout }).on('line', (line) => {
         const m = JSON.parse(line);
         if (m.id !== undefined && m.id !== null) answers.get(m.id)?.(m);
+        else notes.push({ ...m, at: Date.now() });
     });
     let next = 1;
     const send = (method, params) => new Promise((resolve) => {
@@ -249,6 +251,15 @@ function serve() {
             const a = await send(method, params);
             assert.equal(a.error, undefined, `${method}: ${JSON.stringify(a.error)}`);
             return a.result;
+        },
+        /** The first notification $method since $since that $fits, waited for (a minute at most). */
+        note: async (method, fits, since) => {
+            for (let i = 0; i < 600; i++) {
+                const found = notes.find((m) => m.method === method && m.at >= since && fits(m));
+                if (found) return found;
+                await new Promise((r) => setTimeout(r, 100));
+            }
+            throw new Error(`no ${method} in a minute`);
         },
         close: async () => {
             child.stdin.end();
@@ -467,7 +478,7 @@ const treeCounts = async () => {
     }
 };
 
-test('what the snapshots saw cleared by the person: said apart from no snapshots, through a rebuild; back when read again from snapshots still there', { timeout: 180_000 }, async () => {
+test('what the snapshots saw cleared by the person: said apart from no snapshots, held through a rebuild; back only by storage.restore, from snapshots still there', { timeout: 180_000 }, async () => {
     await ready;
     // The store as it is, put back at the end for the tests after this one.
     const keep = `${join(home, 'tree.db')}.keep`;
@@ -480,6 +491,7 @@ test('what the snapshots saw cleared by the person: said apart from no snapshots
         assert.equal(was.at('// reviewed').snapshots, true);
         const other = (await blame('other.ts'));
         assert.equal(other.edits[other.at('export const OTHER = 2;').edit]?.basis, 'snapshot');
+        const before = (await verdicts())['other.ts'];
         const cleared = await app.ok('storage.clear', { parts: ['worktree'] });
         assert.ok(cleared.usage.parts.worktree.cleared > 0, 'its sessions kept, as cleared');
         assert.equal(cleared.usage.parts.worktree.intervals, 0);
@@ -491,13 +503,19 @@ test('what the snapshots saw cleared by the person: said apart from no snapshots
         // A commit no session made: the snapshots of its window cleared, said beside no_session.
         const hand = (await blame('hand.ts')).at('export const HAND = 2;');
         assert.deepEqual([hand.none, hand.snapshots], ['no_session', 'cleared']);
-        // A rebuild of the index: A's snapshots are gone (a test above took them), so A is still cleared; B's are there
-        // (younger than 14 days), so what they saw is read again and back.
+        // A rebuild of the index reads both again: the clear holds, also for B, whose snapshots are still there.
         await indexAll({ home, env, now: T0 + 3 * H, rebuild: true });
         assert.equal((await blame('pay.ts')).at('// reviewed').snapshots, 'cleared', 'its snapshots gone: still cleared');
-        const back = await blame('other.ts');
-        assert.deepEqual([back.edits[back.at('export const OTHER = 2;').edit]?.session, back.edits[back.at('export const OTHER = 2;').edit]?.basis], [B, 'snapshot']);
-        assert.equal((await app.ok('storage.usage')).parts.worktree.cleared, 1, 'B no longer cleared, A still');
+        const held = await blame('other.ts');
+        assert.notEqual(held.edits[held.at('export const OTHER = 2;').edit]?.basis, 'snapshot', 'B not back by a reading');
+        assert.deepEqual(((({ cleared: c, restorable }) => ({ c, restorable }))((await app.ok('storage.usage')).parts.worktree)), { c: 2, restorable: 1 });
+        // Brought back at the person's asking: B from its snapshots, A not (gone), counted; the index reads B again.
+        const since = Date.now();
+        const restored = (await app.ok('storage.restore', { parts: ['worktree'] })).restored[0];
+        assert.deepEqual([restored.sessions, restored.gone, restored.intervals > 0], [1, 1, true]);
+        await app.note('index.finished', (m) => m.params.run.pid === restored.run.pid, since);
+        assert.deepEqual((await verdicts())['other.ts'], before, 'what B saw, line by line as before the clear');
+        assert.deepEqual(((({ cleared: c, restorable }) => ({ c, restorable }))((await app.ok('storage.usage')).parts.worktree)), { c: 1, restorable: 0 });
     } finally {
         for (const x of ['', '-wal', '-shm']) rmSync(join(home, `tree.db${x}`), { force: true });
         renameSync(keep, join(home, 'tree.db'));

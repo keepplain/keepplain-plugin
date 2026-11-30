@@ -35,6 +35,8 @@ const main = join(temp, 'main');
 const tree = join(main, '.claude', 'worktrees', 'wt');
 const real = join(temp, 'engine');
 const alias = join(temp, 'alias');
+// A folder added to B's session (Claude Code's /add-dir), in no repository: an agent's notes.
+const notesDir = join(temp, 'notes');
 
 const H = 3_600_000;
 const T0 = Date.parse('2026-11-20T09:00:00Z');
@@ -64,6 +66,7 @@ function session(id, cwd, steps) {
     let n = 0;
     for (const step of steps) {
         const base = () => ({ sessionId: id, cwd, uuid: `${id}-${n++}`, timestamp: new Date(step.at + n).toISOString() });
+        if (step.added) lines.push({ ...base(), type: 'attachment', attachment: { type: 'environment', snapshot: { workingDirectory: cwd, additionalWorkingDirectories: step.added } } });
         lines.push({ ...base(), type: 'user', message: { role: 'user', content: step.prompt } });
         lines.push({ ...base(), type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'On it.' }] } });
         for (const call of step.calls ?? []) {
@@ -121,7 +124,8 @@ const ready = (async () => {
     const named = edit(join(tree, 'app', 'x.ts'), 2, 'export const NAME = "wt";');
     const helper = create(join(main, 'app', 'helper.ts'), ['// Helper, new.', 'export const HELP = true;']);
     const local = create(join(main, 'app', 'keys.local'), ['MODE=dev']);
-    session(B, main, [{ at: T0 + 2 * H, prompt: ASK_TREE, calls: [named, helper, local] }]);
+    const plan = create(join(notesDir, 'plan.md'), ['# Plan', 'Name the worktree.']);
+    session(B, main, [{ at: T0 + 2 * H, prompt: ASK_TREE, added: [notesDir], calls: [named, helper, local, plan] }]);
     git(tree, ['commit', '-q', '-am', 'Name it'], T0 + 2.5 * H);
 
     // The engine, reached through a junction: C runs in alias, git names its root by the real path. A command of C's
@@ -234,6 +238,15 @@ test('a session that ran through a junction: of the working tree git names by it
     // The same through the junction's path.
     const via = await blame(join(alias, 'run.cpp'), '// Run, counted.');
     assert.equal(via.edit?.session, C);
+});
+
+test('a file in no git repository, in a folder added to the session: not among the files changed lately (Blame has nothing to tell of it), among the session\'s, marked', { timeout: 120_000 }, async () => {
+    await ready;
+    const recent = await app.ok('changes.recent', { limit: 200 });
+    assert.equal(recent.files.find((f) => f.path.endsWith('plan.md')), undefined, JSON.stringify(recent.files.map((f) => f.path)));
+    const files = (await app.ok('sessions.files', { id: B })).files;
+    assert.deepEqual(files.filter((f) => f.path.endsWith('plan.md')).map((f) => [f.file && f.file.toLowerCase(), f.repository]), [[join(notesDir, 'plan.md').toLowerCase(), false]]);
+    assert.ok(files.filter((f) => !f.path.endsWith('plan.md')).every((f) => f.repository === true), JSON.stringify(files));
 });
 
 test('a session in a folder inside its repository, and a file in no repository: by the repository\'s root, and where it was edited', { timeout: 120_000 }, async () => {

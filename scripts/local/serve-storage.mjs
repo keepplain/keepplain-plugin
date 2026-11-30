@@ -17,10 +17,11 @@
  *              agent keeps it.
  *   worktree   tree.db: what the git snapshots saw change between a session's turns (tree-store.mjs), kept after the
  *              snapshots go (14 days) and through every rebuild and clear of the index, for Blame's lines an agent wrote
- *              by a command or the person by hand. Not read back from anywhere once the snapshots are gone: a clear of it
- *              takes those answers for good (and what the index made of it with them), each session kept with its count
- *              of snapshots and when it was cleared, so Blame tells cleared from none; cleared with the index, the file
- *              goes whole. The index's keeping time takes a session's facts with it.
+ *              by a command or the person by hand. A clear of it holds: no reading of the index and no send writes back
+ *              what the snapshots saw up to it (what they see after it is kept as any), each session kept with its count
+ *              of snapshots and when it was cleared, so Blame tells cleared from none. Only storage.restore brings it
+ *              back, from the snapshots still there (they stay 14 days, untouched by the clear). Cleared with the index,
+ *              the file goes whole. The index's keeping time takes a session's facts with it.
  *   other      the program itself (bin, plugin), settings and sign-in, logs, and small files the hooks keep. Not cleared.
  */
 import { existsSync, lstatSync, readdirSync, rmSync, statSync } from 'node:fs';
@@ -29,9 +30,9 @@ import { KEEP_DAYS, keepDays, setKeepDays } from './cli.mjs';
 import { memoryPath } from './memory-store.mjs';
 import { modelName, PRICES_PATH, priceEntry, priceKey, priceOf, priceTable, pricesOnline, refreshPrices, setPricesOnline, usageCost } from './pricing.mjs';
 import { RpcError } from './rpc.mjs';
-import { agentName, catalog, closeIndex, heldIndex, index as builtIndex, program, runUnderway, runView, watchRuns } from './serve-index.mjs';
+import { agentName, catalog, closeIndex, heldIndex, index as builtIndex, program, runUnderway, runView, startRun, watchRuns } from './serve-index.mjs';
 import { clearIndex, dbPath, openStore } from './store.mjs';
-import { clearFacts, openTree, treePath, treeUsage } from './tree-store.mjs';
+import { clearedTimes, clearFacts, openTree, restoreFacts, treePath, treeUsage } from './tree-store.mjs';
 import { countsOf, KEYS as USAGE_KEYS, LONG_KEYS, recountDue } from './usage-hours.mjs';
 
 const HOUR = 3_600_000;
@@ -242,6 +243,55 @@ function emptyFolder(dir) {
  * agent's command by them, and the sessions' counts of snapshots. Gone for good: the snapshots of all but the last 14
  * days are gone too. -32004 while an index run holds the index.
  */
+/**
+ * Brings back what the git snapshots saw of the sessions whose facts the person cleared, from their snapshots still
+ * there (14 days): each such session's facts written again and its mark taken away (tree-store.mjs, restoreFacts); one
+ * whose snapshots are gone stays cleared. The index reads those sessions again in a run of its own, started at once
+ * (they are marked changed): Blame's answers come back as that run reads them. -32004 while an index run holds the
+ * index. {sessions (brought back), gone (cleared, their snapshots gone: not to be brought back), intervals, run}.
+ */
+async function restoreTheTree(s) {
+    const t0 = performance.now();
+    const { takeLock, releaseLock } = await import('./index.mjs');
+    if (!takeLock(s.home)) throw new RpcError(-32004, 'An index run is going on: bring this back once it is over.', { why: 'indexing', run: runView(s.home) });
+    const back = [];
+    let [gone, intervals] = [0, 0];
+    try {
+        if (!existsSync(treePath(s.home))) return { sessions: 0, gone: 0, intervals: 0, run: null, ms: 0 };
+        const [{ snapshotIntervals }, { privacyScan }] = await Promise.all([import('../lib/snapshots.mjs'), import('../lib/privacy-settings.mjs')]);
+        const dir = join(s.home, 'snapshots');
+        const tree = await openTree(s.home);
+        try {
+            const scan = privacyScan();
+            for (const id of clearedTimes(tree).keys()) {
+                const got = existsSync(join(dir, `${id}.json`)) ? snapshotIntervals(id, [], dir) : null;
+                if (!got?.readable) {
+                    gone++;
+                    continue;
+                }
+                restoreFacts(tree, id, got, scan);
+                intervals += tree.query('select count(*) as n from intervals where session = ?').get(id).n;
+                back.push(id);
+            }
+        } finally {
+            tree.close();
+        }
+        // The index reads them again (index.mjs, unchanged: a time that is not the file's).
+        const db = back.length && existsSync(dbPath(s.home)) ? await heldIndex(s) : null;
+        if (db) {
+            const mark = db.query('update sessions set source_mtime = -1 where id = ?');
+            db.transaction(() => {
+                for (const id of back) mark.run(id);
+            })();
+        }
+    } finally {
+        releaseLock(s.home);
+    }
+    const run = back.length && existsSync(dbPath(s.home)) ? startRun(s) : null;
+
+    return { sessions: back.length, gone, intervals, run: run ? { pid: run.pid ?? null } : null, ms: Math.round(performance.now() - t0) };
+}
+
 async function clearTheTree(s, { all = false } = {}) {
     const file = treePath(s.home);
     const done = { bytes: 0, files: 0, failed: 0 };
@@ -640,6 +690,17 @@ export const STORAGE_METHODS = {
             }
 
             return { cleared, usage: await storageUsage(s) };
+        },
+    },
+
+    'storage.restore': {
+        decision: true,
+        run: async (s, p) => {
+            const parts = p.parts;
+            if (!Array.isArray(parts) || parts.length !== 1 || parts[0] !== 'worktree') throw new RpcError(-32602, 'parts is ["worktree"]: what the snapshots saw is the part that can be brought back.');
+            const done = await restoreTheTree(s);
+
+            return { restored: [{ part: 'worktree', ...done }], usage: await storageUsage(s) };
         },
     },
 

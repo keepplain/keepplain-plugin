@@ -16,7 +16,10 @@
  * facts and the session's file whenever it reads the session (index.mjs, readTree), so a better rule applies to what
  * was seen long ago as well.
  *
- *   sessions:  session, snapshots (how many it had, the last time they were read), root (its repository), seen_at.
+ *   sessions:  session, snapshots (how many it had, the last time they were read), root (its repository), seen_at,
+ *              cleared_at (when the person cleared what its snapshots saw: up to then it is gone and stays gone, a
+ *              reading of the session or its send writes only what they saw after; restoreFacts, at the person's
+ *              asking, brings it back from snapshots still there and takes the mark away: changed 30.11.2026).
  *   intervals: id, session, base (the folder its files' paths start at: the repository's root; for what came from an
  *              index of schema 21, the session's folder), from_at, from_kind, to_at, to_kind (the snapshots, ms; a kind
  *              not known is null), commits (JSON [{sha, subject}], the commits made between the two snapshots, as the
@@ -119,8 +122,11 @@ export async function openTree(home, { readonly = false } = {}) {
 export function recordTree(tree, session, got, scan) {
     const now = Date.now();
     tree.transaction(() => {
-        // Read from its snapshots again: what a clear took is back.
-        tree.query('insert into sessions (session, snapshots, root, seen_at) values (?, ?, ?, ?) on conflict (session) do update set snapshots = max(coalesce(sessions.snapshots, 0), excluded.snapshots), root = excluded.root, seen_at = excluded.seen_at, cleared_at = null')
+        // A clear holds (changed 30.11.2026, the owner's decision): what the snapshots saw up to it is not written again by
+        // a reading, only what they saw after it, an interval that ended later (the session went on). restoreFacts brings
+        // it back, at the person's asking.
+        const clearedAt = tree.query('select cleared_at from sessions where session = ?').get(session)?.cleared_at ?? null;
+        tree.query('insert into sessions (session, snapshots, root, seen_at) values (?, ?, ?, ?) on conflict (session) do update set snapshots = max(coalesce(sessions.snapshots, 0), excluded.snapshots), root = excluded.root, seen_at = excluded.seen_at')
             .run(session, got.snapshots ?? null, got.root ?? null, now);
         const add = tree.query('insert or ignore into intervals (session, base, from_at, from_kind, to_at, to_kind, commits, seen_at) values (?, ?, ?, ?, ?, ?, ?, ?)');
         // Commits not known of an interval here: filled in.
@@ -131,6 +137,7 @@ export function recordTree(tree, session, got, scan) {
         const file = tree.query('insert or ignore into files (interval, path, op, from_path, additions, deletions, truncated, withheld, diff) values (?, ?, ?, ?, ?, ?, ?, ?, ?)');
         for (const interval of got.intervals ?? []) {
             const [from, to] = [Date.parse(interval.from), Date.parse(interval.to)];
+            if (clearedAt !== null && to <= clearedAt) continue;
             // Their subjects checked as the diffs are.
             const commits = Array.isArray(interval.commits) ? JSON.stringify(interval.commits.map((c) => ({ sha: c.sha, subject: scan.text(String(c.subject ?? '')) }))) : null;
             if (commits !== null) known.run(commits, session, from, to, Math.floor(from / 1000), Math.floor(to / 1000));
@@ -157,7 +164,7 @@ export function treeFacts(tree, session) {
     const files = tree.query('select * from files where interval = ? order by rowid');
 
     return {
-        snapshots: s?.snapshots ?? null, root: s?.root ?? null, ...(s?.cleared_at ? { cleared: true } : {}),
+        snapshots: s?.snapshots ?? null, root: s?.root ?? null, ...(s?.cleared_at ? { cleared: true, cleared_at: s.cleared_at } : {}),
         intervals: intervals.map((i) => ({
             base: i.base, from: i.from_at, from_kind: i.from_kind, to: i.to_at, to_kind: i.to_kind, commits: i.commits === null || i.commits === undefined ? null : JSON.parse(i.commits),
             changes: files.all(i.id).map((f) => ({
@@ -199,11 +206,28 @@ export function clearFacts(tree, now = Date.now()) {
     return gone;
 }
 
-/** The sessions whose facts the person cleared and no reading brought back: a Set of ids. */
+/** The sessions whose facts the person cleared and did not bring back: a Set of ids. */
 export function clearedSessions(tree) {
-    if (!tree || !tree.query('pragma table_info(sessions)').all().some((c) => c.name === 'cleared_at')) return new Set();
+    return new Set(clearedTimes(tree).keys());
+}
 
-    return new Set(tree.query('select session from sessions where cleared_at is not null').all().map((r) => r.session));
+/**
+ * When each such session was cleared: Map(id → ms). What its snapshots saw up to then is gone; an interval that ended
+ * later is kept as any (recordTree).
+ */
+export function clearedTimes(tree) {
+    if (!tree || !tree.query('pragma table_info(sessions)').all().some((c) => c.name === 'cleared_at')) return new Map();
+
+    return new Map(tree.query('select session, cleared_at from sessions where cleared_at is not null').all().map((r) => [r.session, r.cleared_at]));
+}
+
+/**
+ * Brings a cleared session's facts back from its snapshots, at the person's asking (serve-storage.mjs, storage.restore):
+ * the mark goes, and what they saw is written again (recordTree). $got: lib/snapshots.mjs, snapshotIntervals.
+ */
+export function restoreFacts(tree, session, got, scan) {
+    tree.query('update sessions set cleared_at = null where session = ?').run(session);
+    recordTree(tree, session, got, scan);
 }
 
 /** The file made small, so the Storage screen's worktree part is what is left (as the index, compact). */
@@ -234,8 +258,11 @@ export function carryTree(index, tree) {
         // that one, not another.
         const id = tree.query('select id from intervals where session = ? and from_at / 1000 = ? and to_at / 1000 = ? order by from_at % 1000 = 0, id');
         const file = tree.query('insert or ignore into files (interval, path, op, from_path, additions, deletions, truncated, withheld, diff) values (?, ?, ?, ?, ?, ?, ?, ?, ?)');
+        // What a clear took stays taken (recordTree): an index's rows of before it are not carried back either.
+        const cleared = clearedTimes(tree);
         for (const r of rows) {
             if (r.from_at === null || r.at === null) continue;
+            if (cleared.has(r.session) && r.at * 1000 <= cleared.get(r.session)) continue;
             session.run(r.session, r.count ?? null, null, now);
             if (!id.get(r.session, r.from_at, r.at)) add.run(r.session, r.cwd ?? null, r.from_at * 1000, null, r.at * 1000, r.by === 'human' ? 'prompt' : 'stop', now);
             const interval = id.get(r.session, r.from_at, r.at);
@@ -252,11 +279,13 @@ export function carryTree(index, tree) {
  */
 export async function treeUsage(home) {
     const bytes = ['', '-wal', '-shm'].reduce((n, x) => n + (statSync(`${treePath(home)}${x}`, { throwIfNoEntry: false })?.size ?? 0), 0);
-    if (!bytes) return { bytes: 0, sessions: 0, intervals: 0, cleared: 0 };
+    if (!bytes) return { bytes: 0, sessions: 0, intervals: 0, cleared: 0, restorable: 0 };
     const tree = await openTree(home, { readonly: true });
     try {
-        const cleared = clearedSessions(tree).size;
-        return { bytes, sessions: tree.query('select count(*) as n from sessions').get().n - cleared, intervals: tree.query('select count(*) as n from intervals').get().n, cleared };
+        const cleared = clearedSessions(tree);
+        // Of those, how many could be brought back: their snapshots are still there (14 days).
+        const restorable = [...cleared].filter((id) => existsSync(join(home, 'snapshots', `${id}.json`))).length;
+        return { bytes, sessions: tree.query('select count(*) as n from sessions').get().n - cleared.size, intervals: tree.query('select count(*) as n from intervals').get().n, cleared: cleared.size, restorable };
     } finally {
         tree.close();
     }

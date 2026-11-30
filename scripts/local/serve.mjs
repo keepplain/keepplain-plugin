@@ -33,6 +33,8 @@
  *           not_answered (tasks.withdraw: data {why, session}), indexing
  *           (storage.clear of the index while an index run holds it: data {why, run}; clear once it is over)
  *   -32006  the file cannot be blamed (blame.file); data: {why, file, lines?}
+ *   -32007  the file changed on the disk since blame.file read it (blame.history: new 30.11.2026); data: {why: "changed",
+ *           file}: ask blame.file again
  *   -32005  the index of this computer's sessions is not built yet; data: {built: false}. Every method of search,
  *           sessions, tasks and stats answers it until the first index.run is done; index.status says how far it is.
  *
@@ -486,14 +488,18 @@
  *   its turns as kept (compressed) and its lines' ids: attributed in all; shared, the rest of the file (the words for
  *   search, the grouping, free pages), which is not any one session's.
  *   memory: {bytes, records}.
- *   worktree (new 29.11.2026): {bytes, sessions, intervals, cleared}: what the git snapshots saw change between
- *   sessions' turns (tree.db), kept for good beside the index: it lives on after the snapshots go (14 days) and through
- *   every rebuild and clear of the index, and is what Blame's lines by an agent's command or by hand come from, and
- *   (new 30.11.2026) what a send to the site puts of the working tree's changes into a session (local/tree-lines.mjs),
- *   so one sent after its snapshots went still has them. Its own line on the Storage screen; a clear of it loses those
- *   answers for good, and a session sent after it goes without its working tree's changes (cleared: the sessions whose part was
- *   cleared, each kept as having had snapshots, so Blame says snapshots "cleared", not false; a session read again
- *   while its snapshots are still there has its part back). The keeping time takes a session's part with it.
+ *   worktree (new 29.11.2026): {bytes, sessions, intervals, cleared, restorable}: what the git snapshots saw change
+ *   between sessions' turns (tree.db), kept for good beside the index: it lives on after the snapshots go (14 days) and
+ *   through every rebuild and clear of the index, and is what Blame's lines by an agent's command or by hand come from,
+ *   and (new 30.11.2026) what a send to the site puts of the working tree's changes into a session (local/tree-lines.mjs),
+ *   so one sent after its snapshots went still has them. Its own line on the Storage screen. A clear of it holds
+ *   (changed 30.11.2026, it was undone by the next reading): a session cleared stays cleared through every reading of the
+ *   index (a run, a rebuild, a new schema) and every send; Blame says snapshots "cleared" for what it saw up to the
+ *   clear, and a session sent goes without those changes of its working tree. What its snapshots see after the clear (it
+ *   went on) is kept as any. The snapshots themselves are not touched by it: they stay in the person's repository's
+ *   folder for 14 days, so storage.restore can bring what they saw back, and only it. cleared: the sessions cleared;
+ *   restorable: of those, the ones whose snapshots are still there (the button's count). The keeping time takes a
+ *   session's part with it.
  *   snapshots, readers: {bytes, files, sessions, agents: PartAgents, projects: PartProjects, not_indexed: {sessions,
  *   files, bytes}}: each file is its session's (by its name); agent and project as the index has that session. A
  *   reader's files are by agent always (their folder says), a snapshot's only when its session is in the index; what the
@@ -514,11 +520,19 @@
  *   those parts of KeepPlain's copies (above: what comes back and what does not), and answers with storage.usage as it
  *   is after. bytes: what it gave back (the index is emptied in place and made small: other programs hold it open);
  *   failed: files that could not be removed (held open by a session writing them now). "worktree" alone empties
- *   tree.db of what the snapshots saw and keeps which sessions had snapshots (usage.parts.worktree.cleared); with
- *   "index" too (everything), tree.db goes whole. The one answer here that takes
+ *   tree.db of what the snapshots saw and keeps which sessions had snapshots and when they were cleared
+ *   (usage.parts.worktree.cleared); it holds until storage.restore (above). With "index" too (everything), tree.db goes
+ *   whole. The one answer here that takes
  *   seconds (3.5 s for a 480 MB index): show the person it is going on. "memory", or anything else, is
  *   refused (-32602). The index is not cleared while an index run holds it: -32004 why indexing. Show storage.usage first:
  *   index.gone is what a clear of the index loses for good.
+ * storage.restore {parts: ["worktree"]} (new 30.11.2026) → {restored: [{part: "worktree", sessions, gone, intervals,
+ *   run: {pid}|null, ms}], usage}. Brings back what the git snapshots saw of the cleared sessions whose snapshots are
+ *   still there (14 days): their facts written again from the snapshots and their mark taken away. sessions: how many
+ *   came back; gone: cleared, their snapshots gone, not to be brought back (they stay cleared); intervals: the stretches
+ *   written. The index reads those sessions again in a run of its own started at once (run; index.progress and
+ *   index.finished follow): Blame's answers by a command or by hand come back as it reads them (about half a second a
+ *   session). -32004 why indexing while an index run holds the index; -32602 for any other part.
  * storage.keep {days: null | 30 | 90 | 365} → as storage.keep {}. Sets the keeping time. A shorter one is applied at
  *   once, in a process of its own (`keepplain index prune`; storage.pruned when it is done), or by the run this server
  *   has on its way (storage.pruned {by_run} after it), and again at every index run and every start of this server.
@@ -678,13 +692,21 @@
  *   -L; a file of more than 10 000 lines needs them. Commit: {short, subject (null for the lines not committed: sha of
  *   forty zeros), author, author_time, committed_at: null, path (the file's name in that commit), agent_sessions: [],
  *   sessions: [], closed: [], none: "unknown" | "uncommitted", local: null} (committed_at, agent_sessions and the
- *   sessions come with blame.edits). -32006 the file cannot be blamed: data {why, file, lines?}; why: not_found,
- *   folder, not_git (not in a git repository), not_in_repository, too_long (lines: how many it has; ask for a part).
- *   -32602 for a path that is not absolute, or from and to apart or reversed. The usage report's actions.blame.
+ *   sessions come with blame.edits). -32006 the file cannot be blamed: data {why, file, lines?}; why: not_found (said
+ *   first, also outside git: changed 30.11.2026), folder, binary (new 30.11.2026: a zero byte in its first 8000 bytes,
+ *   as git tells it), not_git (not in a git repository), not_in_repository, too_long (lines: how many it has; ask for a
+ *   part). -32602 for a path that is not absolute, from and to apart or reversed, more than 10 000 lines at a time
+ *   (changed 30.11.2026: a part too), or from past the file's end (data {lines}: it was -32603). file may be Git Bash's
+ *   (/f/…, /cygdrive/f/…, /tmp/…) or this computer's own share (\\localhost\F$\…): taken as its Windows path. The usage report's actions.blame.
  * blame.edits {ticket} → {ticket, status: "ok", indexing: Run|null (an index run going on: sessions it has not read
- *   yet are missing from this answer; ask again once index.finished comes), index: IndexState, project: key|null, commits: {sha: {committed_at, agent_sessions (its
+ *   yet are missing from this answer; ask again once index.finished comes), index: IndexState, changed (new
+ *   30.11.2026: true when the file changed on the disk since blame.file read it; this answer is of the ticket's lines,
+ *   as shown: say so and offer blame.file again), project: key|null, commits: {sha: {committed_at, agent_sessions (its
  *   Agent-Session trailers), sessions: [CommitSession], closed: [], none, local: null, shown}}, lines: [LineEdit],
- *   edits: {key: Edit}, kept_since: ISO|null, summary: [{kind, lines}], sessions: [CommitSession & {key, lines}]}. The
+ *   edits: {key: Edit}, kept_since: ISO|null, summary: [{kind, lines}], sessions: [CommitSession & {key, lines, closed,
+ *   local}]} (closed, local: booleans, the summary's own marks, unlike commits[sha].closed, a list: closed true for a
+ *   teammate's private session, key its url; local true for a session of this computer the site does not have, key
+ *   "local:<id>"; here, from the local index, both always false). The
  *   second step of the blame.file that gave ticket; a ticket is kept 10 minutes (the last eight), for blame.edits
  *   (asked again, the same answer: changed 30.11.2026, it was taken once) and blame.history: -32002 otherwise (ask
  *   blame.file again). -32005 without an index. kept_since: since when the index holds this
@@ -825,7 +847,8 @@
  *   numbered as the file was then; a step's, those its edit holds, the newest with those no step holds), edits: {key:
  *   Edit} (those the lines name, and a step's edit)}. A version that only removed lines has lines []: its diff shows
  *   them. -32602 for from or to not lines of that blame, reversed, or a before not of this block; -32603 when git
- *   could not read the past.
+ *   could not read the past; -32007 when the file changed on the disk since blame.file read it (changed 30.11.2026:
+ *   the past was read from the file as it is now with the ticket's line numbers, two texts mixed): ask blame.file again.
  * changes.recent {project?: key, limit?: 1..200 (default 30)} → {files: [{path, project: Project, file: absolute
  *   path|null (on this computer: changed 30.11.2026, where its edits were made, the latest first, that has the file,
  *   else in the project's folder; a worktree's file in that worktree, not in its repository's main folder), at (the
@@ -835,13 +858,16 @@
  *   uncommitted: true|false|null (git status of the folder file is in; null when it is not here)}]}: the files agents
  *   edited, the latest first. A file is its repository's (changed 30.11.2026, schema 23): path from that repository's
  *   root, project that repository's, also when the session ran in a folder around it (a project of several
- *   repositories, a worktree under .claude/worktrees) or edited it from another folder; one in no repository, the
- *   session's project's, by its path from the session's folder. -32602 for an unknown project.
+ *   repositories, a worktree under .claude/worktrees) or edited it from another folder. A file on this disk in no git
+ *   repository (an agent's notes in a folder added to its session) is not listed (changed 30.11.2026: Blame answered
+ *   "not in a git repository" on a click): sessions.files has it, repository false. -32602 for an unknown project.
  * sessions.files {id} → {session_id, files: [{path, op (its last edit's), ops, edits, additions, deletions, cursor
  *   (its last edit's turn), first_cursor, at, own, by_session (the session's agent edited it, not only its subagents),
  *   by_command (the git snapshots saw the agent change it by a command, no edit of its showing it), subagents: [{id,
- *   name}], file: absolute path|null}]}: the files the session changed, in the order it first did; path from the root
- *   of the repository the file is in (changed 30.11.2026, as changes.recent), file where it was edited.
+ *   name}], file: absolute path|null, repository: true|false|null}]}: the files the session changed, in the order it
+ *   first did; path from the root of the repository the file is in (changed 30.11.2026, as changes.recent), file where
+ *   it was edited; repository (new 30.11.2026), whether that file is in a git repository (false: Blame cannot tell of
+ *   it, show it without the way into Blame; null: not on this disk).
  *   -32002 for an unknown id.
  *
  * ── Notifications ────────────────────────────────────────────────────────────────────────────────────────────────────

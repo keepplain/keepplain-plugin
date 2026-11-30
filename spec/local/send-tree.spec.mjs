@@ -144,3 +144,23 @@ test('what the person cleared, or the keeping time took: nothing of it goes, not
         if (existsSync(away)) renameSync(away, snapshots);
     }
 });
+
+test('a clear holds with the snapshots still there: nothing of it goes, read again or not; what they saw after it (the session went on) goes', { timeout: 120_000 }, async () => {
+    const home = homes('held');
+    const all = (await treeChangeLines([A], times, { home, indexOn: true, dir: snapshots })).lines;
+    assert.equal(all.length, 3);
+    // Cleared after the second interval's end and before the third's: the third was seen after the clear.
+    let tree = await openTree(home);
+    clearFacts(tree, T0 + 2.1 * H);
+    tree.close();
+    const after = (await treeChangeLines([A], times, { home, indexOn: true, dir: snapshots })).lines;
+    assert.deepEqual(after, all.slice(2), 'only what came after the clear');
+    // The index off reads the snapshots themselves: the same.
+    assert.deepEqual((await treeChangeLines([A], times, { home, indexOn: false, dir: snapshots })).lines, all.slice(2));
+    // Cleared after all of it: nothing goes, though the snapshots are there.
+    tree = await openTree(home);
+    clearFacts(tree, T0 + 3 * H);
+    tree.close();
+    assert.deepEqual((await treeChangeLines([A], times, { home, indexOn: true, dir: snapshots })).lines, []);
+    assert.deepEqual((await treeChangeLines([A], times, { home, indexOn: false, dir: snapshots })).lines, []);
+});

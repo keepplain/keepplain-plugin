@@ -7,7 +7,7 @@
  */
 import { execFile } from 'node:child_process';
 import { required } from './programs.mjs';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { relativeTo } from './edits.mjs';
@@ -97,14 +97,40 @@ export async function locate(file, cwd, rev = null) {
     let folder = existsSync(absolute) && statSync(absolute).isDirectory() ? absolute : dirname(absolute);
     while (!existsSync(folder) && dirname(folder) !== folder) folder = dirname(folder);
     if (existsSync(absolute) && statSync(absolute).isDirectory()) throw new Failure(`${file} is a folder: blame takes a file.`);
+    // Not there is said first, wherever it would have been (changed 30.11.2026: outside git it was "not in a git
+    // repository"); a binary file, before git reads it (git's own test: a zero byte in its first 8000).
+    if (!rev && !existsSync(absolute)) throw new Failure(`${file} does not exist. To blame it as it was in a commit, give --rev=<commit>.`);
+    if (!rev && binary(absolute)) throw new Failure(`${file} is a binary file: blame reads text files.`);
     const root = (await git(folder, ['rev-parse', '--show-toplevel']).catch(() => '')).trim();
     if (!root) throw new Failure(`${file} is not in a git repository.`);
     // Not relative(): git names the root by its long, real path, the file may come by a short name (C:\Users\RUNNER~1).
     const path = relativeTo(root, absolute);
     if (!path) throw new Failure(`${file} is not in the repository at ${root}.`);
-    if (!rev && !existsSync(absolute)) throw new Failure(`${file} does not exist. To blame it as it was in a commit, give --rev=<commit>.`);
 
     return { root, path };
+}
+
+/** Whether the file is binary, as git tells it: a zero byte in its first 8000 bytes. */
+export function binary(file) {
+    let fd;
+    try {
+        fd = openSync(file, 'r');
+        const head = Buffer.alloc(8000);
+        return head.subarray(0, readSync(fd, head, 0, head.length, 0)).includes(0);
+    } catch {
+        return false;
+    } finally {
+        if (fd !== undefined) closeSync(fd);
+    }
+}
+
+/** How many lines the file has, as git blame counts them (a last line without its end counts). */
+export function lineCount(file) {
+    const text = readFileSync(file, 'utf8');
+    if (!text) return 0;
+    const n = text.split('\n').length;
+
+    return text.endsWith('\n') ? n - 1 : n;
 }
 
 /** When each commit was made and the sessions its Agent-Session trailer names, a few hundred commits a call. */

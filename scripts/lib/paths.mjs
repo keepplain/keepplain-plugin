@@ -7,21 +7,32 @@
  * folder is spelt E:\dev\x by one session and F:/dev/x by git.
  */
 import { realpathSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 
 const WINDOWS = process.platform === 'win32';
 /** \\localhost\f$\dev, \\127.0.0.1\F$\dev, \\?\UNC\localhost\f$\dev: this computer's own drive. */
 const SHARE = /^(?:\\\\\?\\UNC\\|\\\\|\/\/)(?:localhost|127\.0\.0\.1|\[?::1\]?)[\\/]([a-z])\$(?=[\\/]|$)/i;
 
-/** A path as this computer's own: an administrative share of it as its drive, \\?\ dropped; resolved from $cwd. */
-function local(path, cwd) {
+/**
+ * A path as this computer's own, not resolved: an administrative share of it as its drive, \\?\ dropped, Git Bash's
+ * /f/dev and /cygdrive/f/dev as F:/dev and its /tmp as the user's temporary folder (where Git for Windows mounts it).
+ */
+export function localPath(path) {
     let p = String(path);
     if (WINDOWS) {
         p = p.replace(SHARE, (_, drive) => `${drive.toUpperCase()}:`);
         p = p.replace(/^\\\\\?\\(?=[a-z]:)/i, '');
-        // Git Bash's /f/dev and /cygdrive/f/dev.
         p = p.replace(/^\/(?:cygdrive\/)?([a-z])(?=\/|$)/i, (_, drive) => `${drive.toUpperCase()}:`);
+        p = p.replace(/^\/tmp(?=\/|$)/, () => tmpdir());
     }
+
+    return p;
+}
+
+/** A path as this computer's own (localPath), resolved from $cwd. */
+function local(path, cwd) {
+    const p = localPath(path);
 
     return cwd ? resolve(cwd, p) : resolve(p);
 }

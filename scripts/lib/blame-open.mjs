@@ -12,13 +12,16 @@
  * the address as its own); macOS, open; Linux, xdg-open. Whether anything answers keepplain:// is asked first where the
  * system can say (Windows: the registry; Linux: xdg-mime), and said (a sentence, exit code 1; with --json, code
  * app_not_installed), not left to a silent dialog. A file blame.file would refuse: its reason as code (not_found,
- * folder, not_git, not_in_repository), before anything is started.
+ * folder, binary, not_git, not_in_repository), and a line past the file's end (past_end), before anything is started.
+ * A target "C:5" is a path (a drive's), never a file "C" at line 5; this computer's own share (\\localhost\F$\…) and
+ * Git Bash's /tmp/… are taken as their Windows paths; another Git Bash path (/usr/…) is not there.
  */
 import { execFile } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
 import { promisify } from 'node:util';
-import { locate } from './blame.mjs';
+import { lineCount, locate } from './blame.mjs';
+import { localPath } from './paths.mjs';
 import { Failure } from './failure.mjs';
 
 const run = promisify(execFile);
@@ -59,7 +62,10 @@ export function parseTarget(arg) {
  */
 export function longPath(file, cwd = process.cwd(), platform = process.platform) {
     let path = String(file);
-    if (platform === 'win32') path = path.replace(/^\/(?:cygdrive\/)?([A-Za-z])(?=\/|$)/, (_, d) => `${d.toUpperCase()}:`);
+    // Git Bash's /f/…, /cygdrive/f/… and /tmp/…, and this computer's own share (\\localhost\F$\…): lib/paths.mjs.
+    if (platform === 'win32') path = localPath(path);
+    // Another Git Bash path (/usr/…) names no Windows folder this can tell: as not there, not "not in git".
+    if (platform === 'win32' && /^[\\/](?![\\/])/.test(path)) return path;
     path = isAbsolute(path) ? path : resolve(cwd, path);
     try {
         return realpathSync.native(path);
@@ -98,8 +104,13 @@ export async function openBlame(arg, { cwd = process.cwd(), platform = process.p
         await locate(file, cwd);
     } catch (e) {
         const said = String(e?.message ?? e);
-        const why = /does not exist/.test(said) ? 'not_found' : /is a folder/.test(said) ? 'folder' : /is not in a git repository/.test(said) ? 'not_git' : /is not in the repository at/.test(said) ? 'not_in_repository' : null;
+        const why = /does not exist/.test(said) ? 'not_found' : /is a folder/.test(said) ? 'folder' : /is a binary file/.test(said) ? 'binary' : /is not in a git repository/.test(said) ? 'not_git' : /is not in the repository at/.test(said) ? 'not_in_repository' : null;
         throw why ? failure(said, why) : e;
+    }
+    // A line past the file's end: said, not an address the app opens at nothing (changed 30.11.2026).
+    if (target.line !== null) {
+        const lines = lineCount(file);
+        if (target.line > lines) throw failure(`${file} has ${lines} lines: there is no line ${target.line}.`, 'past_end');
     }
     const url = blameAddress(file, target.line, target.to);
     const { check, open } = launcher(url, platform);

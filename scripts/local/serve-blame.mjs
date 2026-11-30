@@ -10,11 +10,12 @@
  */
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
-import { UNCOMMITTED, details, fileHistory, lookUp, readAt, readBlame } from '../lib/blame.mjs';
-import { projectOf } from '../lib/git.mjs';
+import { MAX_LINES, UNCOMMITTED, details, fileHistory, lookUp, readAt, readBlame } from '../lib/blame.mjs';
+import { localPath } from '../lib/paths.mjs';
+import { fileRepository, projectOf } from '../lib/git.mjs';
 import { required } from '../lib/programs.mjs';
 import { keepCutoff } from './cli.mjs';
 import { RpcError } from './rpc.mjs';
@@ -94,6 +95,15 @@ function commitsYet(commits, state) {
 
     return Object.fromEntries(Object.entries(commits).map(([sha, c]) => [sha, !c.sessions?.length && ['unknown', 'not_found', 'not_sent'].includes(c.none) ? { ...c, none: 'not_read_yet' } : c]));
 }
+
+/** A file's time and size, to tell it changed since a ticket was given (null: it is gone). */
+function stampOf(file) {
+    const st = statSync(file, { throwIfNoEntry: false });
+    return st ? `${st.mtimeMs}:${st.size}` : null;
+}
+
+/** Whether the ticket's file changed on the disk since blame.file read it. */
+const changedSince = (kept) => Boolean(kept.file) && stampOf(kept.file) !== kept.stamp;
 
 /** The lookUp of a blame's ticket, once: blame.edits and blame.history read it again. */
 async function editsOf(s, kept) {
@@ -185,12 +195,12 @@ async function commitVersions(s, db, { blameAnswer, blameEdits, cleared }, kept,
     });
 }
 
-/** The sessions whose facts of the snapshots the person cleared (tree-store.mjs): a Set, empty without a store. */
+/** When the person cleared what each session's snapshots saw (tree-store.mjs, clearedTimes): a Map, empty without a store. */
 async function clearedOf(home) {
-    const { clearedSessions, openTree } = await import('./tree-store.mjs');
+    const { clearedTimes, openTree } = await import('./tree-store.mjs');
     const tree = await openTree(home, { readonly: true });
     try {
-        return clearedSessions(tree);
+        return clearedTimes(tree);
     } finally {
         tree?.close();
     }
@@ -210,8 +220,11 @@ function lineNumber(p, name) {
  */
 function blameError(e, file) {
     const said = String(e?.message ?? e);
-    const why = /does not exist/.test(said) ? 'not_found' : /is a folder/.test(said) ? 'folder' : /is not in a git repository/.test(said) ? 'not_git'
+    const why = /does not exist/.test(said) ? 'not_found' : /is a folder/.test(said) ? 'folder' : /is a binary file/.test(said) ? 'binary' : /is not in a git repository/.test(said) ? 'not_git'
         : /is not in the repository at/.test(said) ? 'not_in_repository' : /has \d+ lines\. Blame a part/.test(said) ? 'too_long' : null;
+    // A part asked past the file's end (git: "file … has only N lines"): the request's, not KeepPlain's.
+    const only = /has only (\d+) lines?/.exec(said);
+    if (only) return new RpcError(-32602, `from is past the file's end: it has ${only[1]} lines.`, { lines: Number(only[1]) });
     if (!why) return new RpcError(-32603, `KeepPlain could not blame ${file}: ${said}`);
     const lines = why === 'too_long' ? Number(/has (\d+) lines/.exec(said)[1]) : undefined;
 
@@ -249,11 +262,15 @@ async function uncommittedIn(root) {
 export const BLAME_METHODS = {
     'blame.file': {
         run: async (s, p) => {
-            const file = typeof p.file === 'string' && p.file && p.file.length <= 4000 ? p.file : null;
-            if (!file || !isAbsolute(file)) throw new RpcError(-32602, 'file is the absolute path of a file on this computer.');
+            // A Git Bash path (/f/…, /tmp/…) and this computer's own share (\\localhost\F$\…) as its Windows path
+            // (lib/paths.mjs); another path from a drive's root without its drive (/usr/…) names no file this can tell.
+            const file = typeof p.file === 'string' && p.file && p.file.length <= 4000 ? localPath(p.file) : null;
+            if (!file || !isAbsolute(file) || (process.platform === 'win32' && /^[\\/](?![\\/])/.test(file))) throw new RpcError(-32602, 'file is the absolute path of a file on this computer.');
             const from = lineNumber(p, 'from');
             const to = lineNumber(p, 'to');
             if ((from === null) !== (to === null) || (from !== null && to < from)) throw new RpcError(-32602, 'from and to go together: the first and the last line, to not before from.');
+            // A part as a whole file: at most MAX_LINES lines at a time (changed 30.11.2026: a part was not held to it).
+            if (from !== null && to - from + 1 > MAX_LINES) throw new RpcError(-32602, `from and to take at most ${MAX_LINES} lines at a time.`);
             let read;
             try {
                 read = await readBlame({ file, cwd: process.cwd(), lines: from === null ? null : `${from},${to}`, projectKey: (root) => projectOf(root)?.key ?? null });
@@ -262,7 +279,8 @@ export const BLAME_METHODS = {
             }
             const all = tickets(s);
             const ticket = randomUUID();
-            all.set(ticket, { read, at: Date.now() });
+            // The file as it was read (its time and size): a later answer on this ticket knows when it changed since.
+            all.set(ticket, { read, at: Date.now(), file, stamp: stampOf(file) });
             while (all.size > TICKETS) all.delete(all.keys().next().value);
             const { result } = read;
 
@@ -282,7 +300,8 @@ export const BLAME_METHODS = {
             const state = indexStateOf(await index(s));
 
             return {
-                ticket, status: r.status, indexing, index: state, project: kept.read.context.project, commits: commitsYet(commitsOf(r.commits), state),
+                // changed: the file is no longer what this answer's lines are (the ticket's text): ask blame.file again.
+                ticket, status: r.status, indexing, index: state, changed: changedSince(kept), project: kept.read.context.project, commits: commitsYet(commitsOf(r.commits), state),
                 lines: r.lines.map((l) => readYet(lineOf(l), state)), edits: r.edits ?? {}, kept_since: r.kept_since ?? null, summary: r.summary, sessions: r.sessions,
             };
         },
@@ -294,6 +313,9 @@ export const BLAME_METHODS = {
             const kept = ticket ? tickets(s).get(ticket) : null;
             if (!kept) throw new RpcError(-32002, 'That blame is no longer kept: ask blame.file again.', { id: ticket });
             const { result } = kept.read;
+            // The past is read from the file as it is now (git diff HEAD): of another text than the ticket's lines, it
+            // would mix the two (changed 30.11.2026).
+            if (changedSince(kept)) throw new RpcError(-32007, 'The file changed since blame.file read it: ask blame.file again.', { why: 'changed', file: kept.file });
             const from = lineNumber(p, 'from');
             const to = lineNumber(p, 'to');
             const text = new Map(result.lines.map((l) => [l.n, l.text]));
@@ -364,7 +386,7 @@ export const BLAME_METHODS = {
             const owner = 'coalesce(c.project, s.project)';
             const files = db.query(`select ${owner} as project, c.value as path, max(c.turn_at) as at, count(*) as edits, sum(c.additions) as additions, sum(c.deletions) as deletions, sum(c.basis = 'snapshot') as commands
                 from changes c join sessions s on s.id = c.session where c.kind = 'file' and ${owner} is not null${key ? ` and ${owner} = ?` : ''}
-                group by ${owner}, c.value order by at desc, c.value limit ?`).all(...(key ? [key] : []), limit);
+                group by ${owner}, c.value order by at desc, c.value limit ?`).all(...(key ? [key] : []), limit * 3);
             const sessionsOf = db.query(`select c.session as id, s.agent, s.title, s.first_prompt, max(c.turn_at) as at from changes c join sessions s on s.id = c.session
                 where c.kind = 'file' and c.value = ? and ${owner} = ? group by c.session order by at desc`);
             const dirsOf = db.query(`select coalesce(c.dir, s.cwd) as dir, max(c.turn_at) as at from changes c join sessions s on s.id = c.session
@@ -372,11 +394,15 @@ export const BLAME_METHODS = {
             const status = new Map();
             const out = [];
             for (const f of files) {
+                if (out.length >= limit) break;
                 const project = cat.projects.get(f.project) ?? { key: f.project, name: null, root: null, here: false };
                 // The file where its latest edit was made that has it on this disk (a worktree's own place, not its
                 // repository's main folder), else in the project's folder.
                 const dirs = [...dirsOf.all(f.path, f.project).map((r) => r.dir).filter(Boolean), ...(project.here ? [project.root] : [])];
                 const dir = dirs.find((d) => existsSync(join(d, f.path))) ?? null;
+                // A file on this disk in no git repository (an agent's notes in a folder of their own) is not listed:
+                // Blame has nothing to say of it (changed 30.11.2026; sessions.files lists it, repository false).
+                if (dir && !fileRepository(join(dir, f.path))) continue;
                 if (dir && !status.has(dir)) status.set(dir, await uncommittedIn(dir));
                 const changed = dir ? status.get(dir) : null;
                 const sessions = sessionsOf.all(f.path, f.project);
@@ -424,7 +450,9 @@ export const BLAME_METHODS = {
             const files = [...byPath.values()].map(({ dir, ...f }) => {
                 const base = dir ?? session.cwd;
                 const absolute = base ? join(base, f.path) : null;
-                return { ...f, by_session: Boolean(f.by_session), by_command: Boolean(f.by_command), file: absolute && existsSync(absolute) ? absolute : null };
+                const there = absolute && existsSync(absolute) ? absolute : null;
+                // Whether the file is in a git repository (Blame can tell of it); null where it is not on this disk.
+                return { ...f, by_session: Boolean(f.by_session), by_command: Boolean(f.by_command), file: there, repository: there ? Boolean(fileRepository(there)) : null };
             });
 
             return { session_id: id, files };

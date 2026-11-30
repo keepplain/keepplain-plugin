@@ -121,6 +121,7 @@ export function hunksOf(diff) {
 export function placesOf(hunks, text, at) {
     const claims = new Map();
     const wrote = new Map();
+    const besides = [];
     hunks.forEach((h, k) => {
         const runs = new Map();
         h.side.forEach((e, j) => {
@@ -143,7 +144,7 @@ export function placesOf(hunks, text, at) {
             // run of the hunk holds: then a line came in between, and the place is not where the edit wrote it.
             for (const j of [r.j0 - 2, r.j0 - 1, r.j1 + 1, r.j1 + 2]) {
                 const p = r.p0 + (j - r.j0);
-                if (j >= 0 && j < h.side.length && h.side[j].added && !held.has(j) && p >= 0 && p < text.length && text[p] !== h.side[j].text) wrote.set(p, h.side[j].text);
+                if (j >= 0 && j < h.side.length && h.side[j].added && !held.has(j) && p >= 0 && p < text.length && text[p] !== h.side[j].text) besides.push({ k, r, p, text: h.side[j].text });
             }
         }
         h.side.forEach((e, j) => {
@@ -160,7 +161,16 @@ export function placesOf(hunks, text, at) {
         });
     });
 
-    return { claims: anchored(claims, hunks), wrote };
+    // Only beside a run that is where the edit wrote it: one holding a line of the file at one place. A run that matches
+    // by a repeat alone (ten "event.preventDefault();" in a file) says nothing of its neighbours (changed 30.11.2026: it
+    // told "the agent wrote X here" of a line 150 lines from the edit).
+    const sure = anchored(claims, hunks);
+    for (const b of besides) {
+        const at = (d) => sure.get(b.r.p0 + d);
+        if (Array.from({ length: b.r.len }, (_, d) => at(d)).some((c, d) => c && c.hunk === b.k && !c.several && c.j === b.r.j0 + d)) wrote.set(b.p, b.text);
+    }
+
+    return { claims: sure, wrote };
 }
 
 /**
@@ -244,9 +254,10 @@ function saidBefore(turns, from, to, show) {
  * The request an edit answered: {cursor, text, at, from: person|session, prompt (its number among the person's) or
  * message}. A message of another session's says whose: by (its name), by_id (its address, local_…), by_session (its
  * id in the index): from the message's own tag, else, for the first message of a session another one started (which
- * names no one), from that session ($parent: sessions.parent with its title).
+ * names no one), from that session ($parent: sessions.parent with its title). A sender the tag names by its id alone:
+ * its title in the index ($titleOf, changed 30.11.2026). by null only where none of these knows it.
  */
-function requestOf(row, turns, show, parent = null) {
+function requestOf(row, turns, show, parent = null, titleOf = () => null) {
     if (row.request_cursor === null || row.request_cursor === undefined) return null;
     const asked = turns[row.request_cursor];
     let [n, m] = [0, 0];
@@ -256,9 +267,11 @@ function requestOf(row, turns, show, parent = null) {
     }
     const o = asked?.origin ?? {};
     const first = m === 1 && !o.name && !o.id && !o.session;
+    const line = (text) => String(text ?? '').split('\n').find((l) => l.trim())?.trim().slice(0, 120) ?? '';
+    const session = o.session ?? (first ? parent?.id ?? null : null);
     const sender = {
-        by: show(o.name ?? (first ? String(parent?.title ?? '').split('\n').find((l) => l.trim())?.trim().slice(0, 120) ?? '' : '')) || null, by_id: o.id ?? null,
-        by_session: o.session ?? (first ? parent?.id ?? null : null),
+        by: show(o.name ?? (first && parent?.title ? line(parent.title) : session ? line(titleOf(session)) : '')) || null, by_id: o.id ?? null,
+        by_session: session,
     };
 
     return {
@@ -290,7 +303,7 @@ function thenOf(row, turns, show) {
  * $context the file's names, its commits' times before them and its last commit (readBlame). $show: what the texts go
  * through (readable for an agent, visible for the person).
  */
-export function blameEdits(db, result, context, { show = readable, keepFrom = null, cleared = new Set(), steps = false } = {}) {
+export function blameEdits(db, result, context, { show = readable, keepFrom = null, cleared = new Map(), steps = false } = {}) {
     const { commits } = result;
     // Since when the index holds the project's sessions: its first one here, or the keeping time's start ($keepFrom,
     // cli.mjs keepCutoff), the later. A commit older than that was written before KeepPlain kept anything of it.
@@ -335,7 +348,6 @@ export function blameEdits(db, result, context, { show = readable, keepFrom = nu
     const othersOf = (row) => {
         if (whoElse.has(row.id)) return whoElse.get(row.id);
         const [from, to] = [(row.from_at ?? 0) * 1000, (row.at ?? 0) * 1000];
-        const name = String(row.value).split('/').pop();
         const found = [];
         for (const s of db.query('select id, agent, title, first_prompt, cwd from sessions where id != ? and coalesce(started_at, source_mtime) <= ? and coalesce(ended_at, started_at, source_mtime) >= ?').all(row.session, to, from)) {
             const turns = turnsOf(db, s.id);
@@ -343,9 +355,13 @@ export function blameEdits(db, result, context, { show = readable, keepFrom = nu
             const subActive = db.query("select head from subagents where session = ? and kind = 'subagent'").all(s.id)
                 .some((r) => during(JSON.parse(r.head), from, to));
             if (!active.length && !subActive) continue;
-            // A path in a call's text, as typed or escaped in its JSON: one or two backslashes, or slashes.
+            // A path in a call's text, as typed or escaped in its JSON: one or two backslashes, or slashes. The file by its
+            // folder and name ("server/hill.js", whole: not "throne-hill.js", not "./hill.js" of src/), its name alone
+            // only at the repository's root (changed 30.11.2026: a name alone named another file of that name).
             const text = (t) => String(t.text ?? '').replace(/\\+/g, '/').toLowerCase();
-            const names = active.some(({ t }) => text(t).includes(String(row.value).toLowerCase()) || text(t).includes(name.toLowerCase())) ? 'path'
+            const tail = String(row.value).split('/').slice(-2).join('/').toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const byPath = new RegExp(`(^|[^a-z0-9_.\\-])${tail}($|[^a-z0-9_\\-])`);
+            const names = active.some(({ t }) => byPath.test(text(t))) ? 'path'
                 : active.some(({ t }) => text(t).includes(folder.toLowerCase())) ? 'folder' : null;
             // Each call from the folder it starts in (a cd of an earlier call carries).
             const folders = commandFolders(turns, s.cwd);
@@ -361,12 +377,17 @@ export function blameEdits(db, result, context, { show = readable, keepFrom = nu
     // Whether the sessions of this working tree after its last commit had snapshots: true, false, or cleared (they had,
     // and what they saw the person cleared: not known whether it holds a line).
     const hereWatched = project ? db.query('select id, cwd, snapshots, coalesce(ended_at, started_at, source_mtime) as at from sessions where project = ? and snapshots > 0').all(project).filter((r) => here(r) && r.at > lastCommit * 1000) : [];
-    const hereSnapshots = hereWatched.some((r) => cleared.has(r.id)) ? 'cleared' : hereWatched.length > 0;
+    // $cleared: Map(session → when the person cleared what its snapshots saw: tree-store.mjs, clearedTimes). What they saw
+    // up to then is gone; what they saw after (the session went on) is kept as any (changed 30.11.2026).
+    const clearedAfter = (id, t) => cleared.has(id) && cleared.get(id) > t;
+    const hereSnapshots = hereWatched.some((r) => clearedAfter(r.id, lastCommit * 1000)) ? 'cleared' : hereWatched.length > 0;
     // Of a commit's lines: whether what the snapshots saw of a session that may have written them was cleared, the
     // commit's own sessions, its scope's, or the project's at work in its window.
     const clearedOfProject = cleared.size && project ? db.query('select id, coalesce(started_at, source_mtime) as began, coalesce(ended_at, started_at, source_mtime) as ended from sessions where project = ? and snapshots > 0').all(project).filter((r) => cleared.has(r.id)) : [];
-    const clearedIn = (scope, commit) => cleared.size > 0 && ([...scope.all.map((r) => r.session), ...(commit?.sessions ?? []).map((x) => x.id)].some((id) => cleared.has(id))
-        || (scope.window !== null && clearedOfProject.some((r) => r.began <= scope.window.to * 1000 && r.ended >= scope.window.from * 1000)));
+    // Its part of the commit's window cleared: a session cleared after the window began (what it saw there before the
+    // clear is gone).
+    const clearedIn = (scope, commit) => cleared.size > 0 && ([...scope.all.map((r) => r.session), ...(commit?.sessions ?? []).map((x) => x.id)].some((id) => clearedAfter(id, (scope.window?.from ?? 0) * 1000))
+        || (scope.window !== null && clearedOfProject.some((r) => r.began <= scope.window.to * 1000 && Math.min(r.ended, cleared.get(r.id)) >= scope.window.from * 1000)));
 
     // The scope of each commit's lines, and of the lines not committed: {first, then}. A line is looked for in the
     // edits of its commit's sessions first; one none of them wrote, in the other edits of the file in the commit's time
@@ -478,7 +499,10 @@ export function blameEdits(db, result, context, { show = readable, keepFrom = nu
             return { edit: null, none, ...(none === 'uncommitted' ? { snapshots: hereSnapshots } : none === 'not_in_edits' ? { snapshots: gone ? 'cleared' : false } : gone ? { snapshots: 'cleared' } : {}) };
         }
         if (scope.some((e) => e.change?.withheld)) return { edit: null, none: 'withheld' };
-        const wrote = scope.find((e) => e.wrote.has(i));
+        // What an edit wrote beside its runs where the file has another line now: told only of an edit whose diff is kept
+        // whole (one cut short may have written this very line past what is kept, its kept part matching here by a
+        // repeat: changed 30.11.2026), and never of a blank line or a bracket ("the agent wrote X, the file has }").
+        const wrote = plain(text[i]) ? null : scope.find((e) => e.wrote.has(i) && !e.change?.truncated);
         const cut = scope.find((e) => e.change?.truncated);
         // Past the kept part of the one edit of its scope that wrote the whole file (made it, or wrote over it): that
         // edit's, not checked (match past_cut). With two such edits, which of them is not known.
@@ -562,8 +586,11 @@ function stepsOf(result, out, scopeOf, placed, keyOf, show, text) {
         if (!into.has(keyAt(e, k))) into.set(keyAt(e, k), new Set());
         if (Number.isInteger(line)) into.get(keyAt(e, k)).add(line);
     };
-    // The edits holding the commit's lines, and the hunks of theirs that hold them: the place, the lines they hold.
+    // The edits holding the commit's lines, and the hunks of theirs that hold them: the place, the lines they hold. Not
+    // a blank line or a bracket alone: one is anywhere, and a chain from it went through other places (changed
+    // 30.11.2026: a line "}" had eight steps of an edit's other code).
     for (const i of added) {
+        if (plain(text[i])) continue;
         const e = out[i]?.edit;
         const hunk = out[i]?.hunk;
         if (!e || !Number.isInteger(hunk)) continue;
@@ -581,7 +608,19 @@ function stepsOf(result, out, scopeOf, placed, keyOf, show, text) {
     const queue = [...found.keys()];
     while (queue.length) {
         const later = queue.shift();
-        const removed = new Set([...found.get(later)].flatMap((k) => later.hunks[k]?.lines ?? []).filter((l) => l.startsWith('-')).map((l) => norm(l.slice(1))).filter((t) => !plain(t)));
+        // What it removed at this place: the removed lines of the change its part of the hunk is in (focusOf, and the
+        // lines added and removed on end with it: a block written over whole has its removed lines all before the
+        // added), not of the whole hunk, whose other changes, between lines kept, are other places (changed 30.11.2026).
+        const removed = new Set([...found.get(later)].flatMap((k) => {
+            const lines = later.hunks[k]?.lines ?? [];
+            const marks = held.get(keyAt(later, k))?.size ? held.get(keyAt(later, k)) : over.get(keyAt(later, k));
+            const part = focusOf(lines, marks);
+            if (!part) return [];
+            let [lo, hi] = [part.from, part.to];
+            while (lo > 0 && /^[+-]/.test(lines[lo - 1])) lo--;
+            while (hi + 1 < lines.length && /^[+-]/.test(lines[hi + 1])) hi++;
+            return lines.slice(lo, hi + 1);
+        }).filter((l) => l.startsWith('-')).map((l) => norm(l.slice(1))).filter((t) => !plain(t)));
         if (!removed.size) continue;
         // Older than it in the scope (the scope is the latest first), a call, writing what it removed.
         // A line put to another session's command (asOther) is its snapshot's change, where it stands in the scope.
@@ -648,7 +687,8 @@ function describe(db, e, key, foundBy, show) {
         cursor: row.cursor, ...(row.agent ? { subagent: { id: row.agent, name: show(subagentName(e.head ?? {})), cursor: e.subCursor ?? null } } : {}),
         path: row.value, op: row.op, at: row.turn_at === null ? null : new Date(row.turn_at * 1000).toISOString(), own: Boolean(row.own),
         found_by: foundBy,
-        request: requestOf(row, turns, show, db.query("select p.id, coalesce(p.title, p.first_prompt) as title from sessions s join sessions p on p.id = s.parent where s.id = ?").get(row.session)), then: row.by === 'human' ? null : thenOf(row, turns, show), prompts: turns.filter(isPrompt).length, said,
+        request: requestOf(row, turns, show, db.query("select p.id, coalesce(p.title, p.first_prompt) as title from sessions s join sessions p on p.id = s.parent where s.id = ?").get(row.session),
+            (id) => db.query('select coalesce(title, first_prompt) as title from sessions where id = ?').get(id)?.title ?? null), then: row.by === 'human' ? null : thenOf(row, turns, show), prompts: turns.filter(isPrompt).length, said,
         // What the git snapshots saw (tree_changes): who changed it, in which interval, and the command of the agent's
         // there that names the file, when one does.
         ...(row.tree ? { by: row.by === 'human' ? 'person' : 'agent', between: { from: iso(row.from_at), to: iso(row.at) }, ...(row.by === 'agent' ? { command: commandOf(db, turns, row, show) } : {}), subagents: subagentsDuring(db, row, show), ...(row.seen_in ? { seen_in: row.seen_in } : {}) } : {}),

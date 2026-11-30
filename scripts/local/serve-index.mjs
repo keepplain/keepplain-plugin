@@ -16,6 +16,7 @@ import { existsSync, statSync } from 'node:fs';
 import { basename } from 'node:path';
 import { AGENTS } from '../lib/agent.mjs';
 import { selfCommand } from '../lib/runtime.mjs';
+import { startDetached } from '../lib/detached.mjs';
 import { keepDays, localOn, setLocal } from './cli.mjs';
 import { RpcError, WAY } from './rpc.mjs';
 import { visible } from './safety.mjs';
@@ -121,7 +122,7 @@ async function readAgainAfterUpdate(s, db) {
 }
 
 /** An index run in a process of its own (index.run), watched: its child process. */
-function startRun(s, { rebuild = false, upgrade = null } = {}) {
+export function startRun(s, { rebuild = false, upgrade = null } = {}) {
     // It waits a minute for a hook's run of one session to end, rather than give up on the person's run.
     const child = program(s, ['index', '--json', '--wait=60', ...(rebuild ? ['--rebuild'] : [])], { detached: true });
     child.startedAt = Date.now();
@@ -310,13 +311,15 @@ function starting(s) {
     return { status: 'starting', pid: child.pid ?? null, scope: 'all', rebuild: child.rebuild, started_at: iso(child.startedAt), finished_at: null, total: 0, done: 0, indexed: 0, failed: 0, recounted: 0, error: null, upgrade: child.upgrade ?? null };
 }
 
-/** `keepplain <args>` as a process of its own, as the agents' hooks start one: it outlives this server ($detached). */
+/**
+ * `keepplain <args>` as a process of its own, as the agents' hooks start one: it outlives this server ($detached), and
+ * then gets none of its handles (lib/detached.mjs: on Windows it held the app window's socket after the window closed).
+ */
 export function program(s, args, { detached }) {
     const [command, argv] = selfCommand(args);
-    const child = spawn(command, argv, { detached, stdio: ['ignore', detached ? 'ignore' : 'pipe', 'ignore'], windowsHide: true, env: s.env });
-    if (detached) child.unref();
+    if (detached) return startDetached(command, argv, s.env);
 
-    return child;
+    return spawn(command, argv, { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, env: s.env });
 }
 
 /**
@@ -360,7 +363,8 @@ export function watchRuns(s, started = null) {
             }
             const ok = w.child.exitCode === 0;
             // Its own last word; or, when a later run wrote over it meanwhile, what it was last seen doing. Ended without
-            // a word: it waited for another run in vain (busy), or failed before it began.
+            // a word: it waited for another run in vain (busy), or failed before it began. On Windows, started through the
+            // shell (lib/detached.mjs), its exit code is not known: ended without a word is told busy.
             if (w.own) return finish(run?.pid === w.child.pid ? run : { ...w.own, status: ok ? 'done' : 'failed' });
             return finish({ ...(run ?? {}), status: ok ? 'busy' : 'failed', pid: w.child.pid });
         }

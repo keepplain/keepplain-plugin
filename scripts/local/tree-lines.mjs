@@ -15,12 +15,13 @@
  * secrets when it was written (the send checks it again; a value the person would have kept in the preview is already
  * replaced), cut as the snapshots' own; an interval written before tree.db's schema 3 has no commits known: its line
  * goes without commits (the site reads none), not with commits made up. An interval with neither changes nor commits
- * is not sent.
+ * is not sent. What the person cleared (Storage) does not go: tree.db keeps none of it (recordTree), and with the
+ * index off the snapshots' lines up to the clear are left out.
  */
 import { existsSync } from 'node:fs';
 import { gitChangeLines, snapshotDir, snapshotIntervals } from '../lib/snapshots.mjs';
 import { privacyScan } from '../lib/privacy-settings.mjs';
-import { clearedSessions, openTree, recordTree, treeFacts, treePath } from './tree-store.mjs';
+import { clearedTimes, openTree, recordTree, treeFacts, treePath } from './tree-store.mjs';
 
 /** A fact's change in the order and form gitFileChange gives one. */
 function changeOf(c) {
@@ -55,18 +56,20 @@ export async function treeChangeLines(ids, times, { home, indexOn, dir = snapsho
     const tree = indexOn ? await openTree(home) : existsSync(treePath(home)) ? await openTree(home, { readonly: true }) : null;
     try {
         const scan = indexOn ? privacyScan() : null;
+        // What the person cleared (Storage) stays gone (changed 30.11.2026): tree.db keeps only what the snapshots saw
+        // after the clear (recordTree), and the snapshots read with the index off go only from then on.
+        const cleared = clearedTimes(tree);
         for (const id of ids) {
             const got = snapshotIntervals(id, times, dir);
             if (indexOn) {
                 if (got?.readable) recordTree(tree, id, got, scan);
             } else if (got?.readable) {
                 // The index off: nothing written; the snapshots there are read as before.
-                lines.push(...gitChangeLines(id, times, dir));
+                lines.push(...gitChangeLines(id, times, dir).filter((l) => !cleared.has(id) || Date.parse(l.timestamp) > cleared.get(id)));
                 from.add('snapshots');
                 continue;
             }
-            // What the person cleared (Storage) is gone: nothing of it goes.
-            if (!tree || clearedSessions(tree).has(id)) continue;
+            if (!tree) continue;
             const facts = treeFacts(tree, id);
             if (!facts) continue;
             lines.push(...linesOfFacts(facts, times));

@@ -73,6 +73,8 @@ const STALE_LOCK_MS = 10 * 60_000;
 /** The state is written every this many sessions, or sooner when a second has gone by: the app shows it as progress. */
 const STATE_EVERY = 25;
 const STATE_MS = 1000;
+/** How long after the person's interval ends the prompt it led to is: the hook's snapshot is taken as it is sent. */
+const LEAD_MS = 60_000;
 
 const lockFile = (home) => join(home, 'local.lock');
 const stateFile = (home) => join(home, 'index-state.json');
@@ -136,11 +138,12 @@ export async function startUpgrade(home, { env = process.env } = {}) {
     const note = await upgradeOf(file);
     if (!note || note.at === null) return false;
     if (upgradeGoing(home)) return false;
-    const { spawn } = await import('node:child_process');
+    const { startDetached } = await import('../lib/detached.mjs');
     const { selfCommand } = await import('../lib/runtime.mjs');
     const [command, argv] = selfCommand(['index', '--json', '--wait=60']);
-    const child = spawn(command, argv, { detached: true, stdio: 'ignore', windowsHide: true, env: { ...env, KEEPPLAIN_HOME: home } });
-    child.unref();
+    // With none of this process's handles (lib/detached.mjs): it outlives an app's server or an agent's MCP server.
+    const child = startDetached(command, argv, { ...env, KEEPPLAIN_HOME: home });
+    if (!child.pid) return false;
     upgradeStarted(home, child.pid);
 
     return true;
@@ -592,11 +595,13 @@ export async function indexSession(db, s, { stat = statSync(s.path), titles = ne
     const subStats = subs.views.length ? (({ calls, files, subagents: n, subagent_calls, subagent_files }) => ({ calls, files, subagents: n, subagent_calls, subagent_files }))(transcriptStats(read.turns, subs.views)) : null;
     // What the plugin's git snapshots saw change between its turns (readTree): from the store that keeps their facts for
     // good (tree-store.mjs), the snapshots themselves gone after 14 days.
-    const seen = readTree(s.id, read.turns, cwd, [...changes, ...subChanges], snapshots, subs.rows.filter((r) => r.view).map((r) => ({ id: r.id, cursor: r.cursor, turns: r.view.turns })), tree, project);
+    // Which store a failure is of (finding 7 of 30.11.2026: "database is locked" for 16 sessions, not reproduced since):
+    // tree.db here, local.db below.
+    const seen = inStore('tree.db', () => readTree(s.id, read.turns, cwd, [...changes, ...subChanges], snapshots, subs.rows.filter((r) => r.view).map((r) => ({ id: r.id, cursor: r.cursor, turns: r.view.turns })), tree, project));
 
     // This reading of the session: the records' quotes bound to its turns say which reading they are counted in.
     const indexedAt = Date.now();
-    db.transaction(() => {
+    inStore('local.db', () => db.transaction(() => {
         // The link (parent, root) is the whole index's, made after the run (linkSessions): a session read again keeps it
         // meanwhile, so the lists do not lose it while a run goes.
         const link = db.query('select parent, parent_kind, parent_cursor, root from sessions where id = ?').get(s.id);
@@ -638,7 +643,7 @@ export async function indexSession(db, s, { stat = statSync(s.path), titles = ne
         }
         insertUsage(db, s.id, read.usage.rows(stat.mtimeMs));
         insertUsage(db, s.id, read.subUsage.rows(stat.mtimeMs), 1);
-    })();
+    })());
     // The records' source quotes from this session, now that its text is read, are checked against it (plan, section 3),
     // and those checked before are bound to the turns of this reading.
     if (memory) {
@@ -1056,13 +1061,20 @@ export function readTree(id, turns, cwd, changes, dir = snapshotDir(), subagents
         // stop, or when it was at work in between; up to a prompt or a start, the person.
         const agentWrote = agentTimes.some((t) => t > from && t <= to);
         interval = { ...interval, by: (interval.to_kind === 'prompt' || interval.to_kind === 'start') && !agentWrote ? 'human' : 'agent' };
-        // The person's edits are before the prompt they led to (the hook runs as it is sent); the agent's, at its last turn.
+        // The person's edits are before the prompt they led to (the hook takes the snapshot as it is sent: within a
+        // minute of the interval's end); the agent's, at its last turn. An interval that ends at a session's start is the
+        // time between sessions: no prompt led to it, and the next one, maybe days later, is about something else
+        // (changed 30.11.2026).
+        const lead = interval.by === 'human' && interval.to_kind !== 'start' ? timed.find(({ t }) => isPrompt(t) && t.at >= to - 2000 && t.at <= to + LEAD_MS) ?? null : null;
+        // The agent's: its own last turn before the prompt the interval ended at (the snapshot's time is cut to the second,
+        // and the slack for it took that prompt, or the answer to it, for the agent's turn and its request for the edit's:
+        // changed 30.11.2026).
+        const ending = interval.to_kind === 'prompt' ? timed.find(({ t }) => isPrompt(t) && t.at > from && t.at >= to - 2000)?.cursor ?? Infinity : Infinity;
         const cursor = interval.by === 'human'
-            ? (timed.find(({ t }) => isPrompt(t) && t.at >= to - 2000) ?? timed.filter(({ t }) => t.at <= to).at(-1))?.cursor ?? null
-            // Its own last turn, not a prompt typed just after the interval: the snapshot's time is cut to the second, and
-            // the slack for it took the next prompt for the agent's turn, and its request for the edit's.
-            : timed.filter(({ t }) => t.role !== 'user' && t.at <= to + 2000).at(-1)?.cursor ?? null;
-        const [requestCursor, request] = cursor === null ? [null, null] : requestBefore(turns, cursor);
+            ? (lead ?? timed.filter(({ t }) => t.at <= to).at(-1))?.cursor ?? null
+            : timed.filter(({ t, cursor: c }) => t.role !== 'user' && t.at <= to + 2000 && c < ending).at(-1)?.cursor ?? null;
+        // The person's change has a request only when a prompt led to it.
+        const [requestCursor, request] = cursor === null || (interval.by === 'human' && !lead) ? [null, null] : requestBefore(turns, cursor);
         for (const change of interval.changes) {
             const kept = gitPath(change.path);
             if (prefix && !same(kept.slice(0, prefix.length), prefix)) continue;
@@ -1091,6 +1103,16 @@ export function readTree(id, turns, cwd, changes, dir = snapshotDir(), subagents
     });
 
     return { snapshots: facts.snapshots, readable: true, rows };
+}
+
+/** $work, its failure told with the store it is of ($name): which of the two a "database is locked" is. */
+function inStore(name, work) {
+    try {
+        return work();
+    } catch (e) {
+        if (e && typeof e.message === 'string' && /locked|busy|full|corrupt|readonly/i.test(e.message)) e.message = `${name}: ${e.message}`;
+        throw e;
+    }
 }
 
 /**
