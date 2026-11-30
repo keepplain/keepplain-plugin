@@ -92,12 +92,15 @@ function editsNamed(lines, edits, more = []) {
     return Object.fromEntries([...keys].filter((k) => edits[k]).map((k) => [k, edits[k]]));
 }
 
+/** A hunk git gave of the block alone (git log -L, or the change not committed, cut to the block): all of it is the place. */
+const whole = (lines) => (lines.length ? { from: 0, to: lines.length - 1 } : null);
+
 /** The block's change not committed yet: its lines added as blame.edits put them. */
 async function uncommittedVersion(s, kept, hunk, from, to) {
     const r = await editsOf(s, kept);
     const lines = r.lines.filter((l) => l.n >= from && l.n <= to && l.commit === UNCOMMITTED).map((l) => ({ ...lineOf(l), text: l.text }));
 
-    return { key: 'uncommitted', kind: 'uncommitted', commit: null, diff: { hunks: [{ header: null, ...hunk }] }, lines, edits: editsNamed(lines, r.edits ?? {}) };
+    return { key: 'uncommitted', kind: 'uncommitted', commit: null, diff: { hunks: [{ header: null, ...hunk, focus: whole(hunk.lines) }] }, lines, edits: editsNamed(lines, r.edits ?? {}) };
 }
 
 /**
@@ -127,7 +130,7 @@ async function commitVersions(s, db, { blameAnswer, blameEdits, cleared }, kept,
     });
     const own = r.lines.filter((l) => l.added).map((l) => ({ ...lineOf(l), text: l.text }));
     const commit = { sha: c.sha, short: c.sha.slice(0, 7), subject: c.subject, author: c.author, author_time: c.author_time, path: c.path, ...(c.from_path ? { from_path: c.from_path } : {}), ...commitOf(r.commits[c.sha]) };
-    const gitDiff = { hunks: [{ header: null, old_start: c.hunk.old_start, old_count: c.hunk.old_count, new_start: c.hunk.new_start, new_count: c.hunk.new_count, lines: c.hunk.lines.map((l) => visible(l)) }] };
+    const gitDiff = { hunks: [{ header: null, old_start: c.hunk.old_start, old_count: c.hunk.old_count, new_start: c.hunk.new_start, new_count: c.hunk.new_count, lines: c.hunk.lines.map((l) => visible(l)), focus: whole(c.hunk.lines) }] };
     if (steps.length < 2) return [{ key: c.sha, kind: 'commit', commit, diff: gitDiff, lines: own, edits: editsNamed(own, r.edits ?? {}) }];
 
     // Several edits at this place before the commit: one version each, the newest (the commit's state) first, each

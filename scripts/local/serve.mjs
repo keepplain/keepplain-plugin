@@ -488,8 +488,10 @@
  *   memory: {bytes, records}.
  *   worktree (new 29.11.2026): {bytes, sessions, intervals, cleared}: what the git snapshots saw change between
  *   sessions' turns (tree.db), kept for good beside the index: it lives on after the snapshots go (14 days) and through
- *   every rebuild and clear of the index, and is what Blame's lines by an agent's command or by hand come from. Its own
- *   line on the Storage screen; a clear of it loses those answers for good (cleared: the sessions whose part was
+ *   every rebuild and clear of the index, and is what Blame's lines by an agent's command or by hand come from, and
+ *   (new 30.11.2026) what a send to the site puts of the working tree's changes into a session (local/tree-lines.mjs),
+ *   so one sent after its snapshots went still has them. Its own line on the Storage screen; a clear of it loses those
+ *   answers for good, and a session sent after it goes without its working tree's changes (cleared: the sessions whose part was
  *   cleared, each kept as having had snapshots, so Blame says snapshots "cleared", not false; a session read again
  *   while its snapshots are still there has its part back). The keeping time takes a session's part with it.
  *   snapshots, readers: {bytes, files, sessions, agents: PartAgents, projects: PartProjects, not_indexed: {sessions,
@@ -796,8 +798,15 @@
  *   author_time, path (the file's name then), from_path? (the name it had before, when this commit renamed it),
  *   committed_at, agent_sessions, sessions: [CommitSession], closed, none, local, shown, diff? (with a step: the whole
  *   commit's hunk, as below)}, step?: {n (1: the first of the commit's edits at this place), of}, edit? (with a step:
- *   the key of its edit, in edits), diff: {hunks: [{header (an edit's, null for git's), old_start?, old_count?,
- *   new_start?, new_count?, lines: [" kept" | "-removed" | "+added"]}], truncated?: true (an edit's diff kept only in
+ *   the key of its edit, in edits), diff: {hunks: [{header (an edit's, null for git's), old_start, old_count,
+ *   new_start, new_count (every hunk alike, a step's too, as git's: the file's lines then; a new file written whole
+ *   0,0 and 1,n; null only for an edit that gave no line numbers: a subagent's, Cursor's), lines: [" kept" |
+ *   "-removed" | "+added"], focus: {from, to} | null (changed 30.11.2026: which of its lines are at the block asked
+ *   about, indices into lines, to show first and mark: git's hunk and the change not committed are the block alone,
+ *   all of them; a step's edit's hunk may be far larger, its part is the lines it added that the commit's lines hold
+ *   with the block's other lines the hunk shows beside them, or, a step another wrote over (lines []), the lines it
+ *   added that the later step removed; with the lines removed right beside the part; null
+ *   when none of what is kept of the hunk is there, past a cut)}], truncated?: true (an edit's diff kept only in
  *   part)} | null (why: "withheld", its content not kept), lines: [LineEdit & {text}] (the lines the version added,
  *   numbered as the file was then; a step's, those its edit holds, the newest with those no step holds), edits: {key:
  *   Edit} (those the lines name, and a step's edit)}. A version that only removed lines has lines []: its diff shows

@@ -464,7 +464,11 @@ async function prepare(id, cut = true, past = false, { live = false } = {}) {
     const kept = cutOwnCommand(session.lines.join('\n'), { tail: cut }).text;
     // What the git snapshots saw at each turn (Claude Code hooks, lib/snapshots.mjs), put into the session by time.
     const times = agentTimes(session.lines);
-    const gitLines = CODEX ? [] : [...earlier, { id }].flatMap((s) => gitChangeLines(s.id, times));
+    // From what the index keeps of them (tree.db, local/tree-lines.mjs: one source with Blame, there after the snapshots
+    // go); under Node, or with nothing kept, from the snapshots as they are.
+    const ids = [...earlier, { id }].map((s) => s.id);
+    const fromTree = CODEX || !globalThis.Bun ? null : await (await import('./local/tree-lines.mjs')).treeChangeLines(ids, times, { home: credentialsHome(), indexOn: (await import('./local/cli.mjs')).localOn(credentialsHome()) });
+    const gitLines = CODEX ? [] : fromTree ? fromTree.lines : ids.flatMap((s) => gitChangeLines(s, times));
     // The privacy check, on this computer: what leaves is the checked text, and the values found never do. The subagents'
     // heads and conversations come after the session's own lines and go through the same check: one report for all of it.
     // Over the limit packed, the biggest conversations are left out (their heads stay, with omitted), as many as the
@@ -808,7 +812,8 @@ function gitCode(gitLines) {
     for (const line of gitLines) {
         countChanges({ payload: { changes: line.changes } }, code);
         if (line.by === 'human') line.changes.forEach((c) => code.human.add(c.path));
-        code.commits += line.commits.length;
+        // An interval written before tree.db knew commits goes without them.
+        code.commits += line.commits?.length ?? 0;
     }
 
     return code;

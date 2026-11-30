@@ -19,7 +19,9 @@
  *   sessions:  session, snapshots (how many it had, the last time they were read), root (its repository), seen_at.
  *   intervals: id, session, base (the folder its files' paths start at: the repository's root; for what came from an
  *              index of schema 21, the session's folder), from_at, from_kind, to_at, to_kind (the snapshots, ms; a kind
- *              not known is null), seen_at; one per (session, from_at, to_at).
+ *              not known is null), commits (JSON [{sha, subject}], the commits made between the two snapshots, as the
+ *              send to the site has them; null: not known, an interval written before schema 3), seen_at; one per
+ *              (session, from_at, to_at). An interval of a commit alone, its tree the same, has no files.
  *   files:     interval, path, op, from_path, additions, deletions, truncated, withheld, diff (zstd of its text, null
  *              where it is withheld or too big to read); one per (interval, path).
  *
@@ -36,9 +38,12 @@ export const treePath = (home) => join(home, 'tree.db');
 /**
  * This store's own schema: a new one is made to carry the old one's facts, never to empty them. 2 (29.11.2026):
  * sessions.cleared_at, when the person cleared what the snapshots saw (Storage), the session's count of snapshots
- * kept: it had snapshots, what they saw is gone (until it is read again from snapshots still there).
+ * kept: it had snapshots, what they saw is gone (until it is read again from snapshots still there). 3 (30.11.2026):
+ * intervals.commits, and the intervals of a commit alone: the send to the site reads them from here (tree-lines.mjs),
+ * one source with the index; an interval written before has commits null until its session is read again while its
+ * snapshots are still there.
  */
-const TREE_SCHEMA = 2;
+const TREE_SCHEMA = 3;
 
 const TABLES = `
 create table if not exists sessions (
@@ -56,6 +61,7 @@ create table if not exists intervals (
     from_kind text,
     to_at integer not null,
     to_kind text,
+    commits text,
     seen_at integer not null,
     unique (session, from_at, to_at)
 );
@@ -90,6 +96,8 @@ export async function openTree(home, { readonly = false } = {}) {
         db.exec(TABLES);
         // From 1: the column added, the facts kept.
         if (!db.query('pragma table_info(sessions)').all().some((c) => c.name === 'cleared_at')) db.exec('alter table sessions add column cleared_at integer');
+        // From 2: the commits of an interval, not known for those written before (null).
+        if (!db.query('pragma table_info(intervals)').all().some((c) => c.name === 'commits')) db.exec('alter table intervals add column commits text');
         db.exec(`pragma user_version = ${TREE_SCHEMA}`);
     }
 
@@ -98,7 +106,8 @@ export async function openTree(home, { readonly = false } = {}) {
 
 /**
  * Writes what a session's snapshots saw ($got: lib/snapshots.mjs, snapshotIntervals; its changes checked for secrets
- * by $scan), once: an interval already here is left as it is. Its count of snapshots is kept up to date.
+ * by $scan), once: an interval already here is left as it is, but for its commits where they were not known (an
+ * interval written before schema 3, or carried from an index). Its count of snapshots is kept up to date.
  */
 export function recordTree(tree, session, got, scan) {
     const now = Date.now();
@@ -106,15 +115,20 @@ export function recordTree(tree, session, got, scan) {
         // Read from its snapshots again: what a clear took is back.
         tree.query('insert into sessions (session, snapshots, root, seen_at) values (?, ?, ?, ?) on conflict (session) do update set snapshots = max(coalesce(sessions.snapshots, 0), excluded.snapshots), root = excluded.root, seen_at = excluded.seen_at, cleared_at = null')
             .run(session, got.snapshots ?? null, got.root ?? null, now);
-        const add = tree.query('insert or ignore into intervals (session, base, from_at, from_kind, to_at, to_kind, seen_at) values (?, ?, ?, ?, ?, ?, ?)');
+        const add = tree.query('insert or ignore into intervals (session, base, from_at, from_kind, to_at, to_kind, commits, seen_at) values (?, ?, ?, ?, ?, ?, ?, ?)');
+        // Commits not known of an interval here: filled in.
+        const known = tree.query('update intervals set commits = ? where session = ? and commits is null and ((from_at = ? and to_at = ?) or (from_at / 1000 = ? and to_at / 1000 = ?))');
         const id = tree.query('select id from intervals where session = ? and from_at = ? and to_at = ?');
         // The same interval carried from an index of schema 21 (its times in seconds): kept as it is.
         const carried = tree.query('select 1 from intervals where session = ? and from_at / 1000 = ? and to_at / 1000 = ?');
         const file = tree.query('insert or ignore into files (interval, path, op, from_path, additions, deletions, truncated, withheld, diff) values (?, ?, ?, ?, ?, ?, ?, ?, ?)');
         for (const interval of got.intervals ?? []) {
             const [from, to] = [Date.parse(interval.from), Date.parse(interval.to)];
+            // Their subjects checked as the diffs are.
+            const commits = Array.isArray(interval.commits) ? JSON.stringify(interval.commits.map((c) => ({ sha: c.sha, subject: scan.text(String(c.subject ?? '')) }))) : null;
+            if (commits !== null) known.run(commits, session, from, to, Math.floor(from / 1000), Math.floor(to / 1000));
             if (carried.get(session, Math.floor(from / 1000), Math.floor(to / 1000))) continue;
-            if (add.run(session, got.root ?? null, from, interval.from_kind ?? null, to, interval.kind ?? null, now).changes === 0) continue;
+            if (add.run(session, got.root ?? null, from, interval.from_kind ?? null, to, interval.kind ?? null, commits, now).changes === 0) continue;
             const row = id.get(session, from, to);
             for (const c of interval.changes) {
                 const diff = !c.withheld && typeof c.diff === 'string' && c.diff ? packJson(scan.text(c.diff)) : null;
@@ -125,7 +139,8 @@ export function recordTree(tree, session, got, scan) {
 }
 
 /**
- * A session's facts: {snapshots, root, intervals: [{base, from, from_kind, to, to_kind, changes: [{path, op, from,
+ * A session's facts: {snapshots, root, intervals: [{base, from, from_kind, to, to_kind, commits (null: not known),
+ * changes: [{path, op, from,
  * additions, deletions, truncated, withheld, diff}]}]}, the oldest first; null when the store has none of it.
  */
 export function treeFacts(tree, session) {
@@ -137,7 +152,7 @@ export function treeFacts(tree, session) {
     return {
         snapshots: s?.snapshots ?? null, root: s?.root ?? null, ...(s?.cleared_at ? { cleared: true } : {}),
         intervals: intervals.map((i) => ({
-            base: i.base, from: i.from_at, from_kind: i.from_kind, to: i.to_at, to_kind: i.to_kind,
+            base: i.base, from: i.from_at, from_kind: i.from_kind, to: i.to_at, to_kind: i.to_kind, commits: i.commits === null || i.commits === undefined ? null : JSON.parse(i.commits),
             changes: files.all(i.id).map((f) => ({
                 path: f.path, op: f.op, ...(f.from_path ? { from: f.from_path } : {}), additions: f.additions, deletions: f.deletions,
                 ...(f.truncated ? { truncated: true } : {}), ...(f.withheld ? { withheld: f.withheld } : {}), ...(f.diff ? { diff: String(unpackJson(f.diff)) } : {}),

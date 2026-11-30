@@ -82,14 +82,20 @@ function otherWrites(typed, path, root, cwd) {
     return commandWrites(String(typed ?? ''), { file: `${root}/${slash(path)}`, cwd: cwd ?? null });
 }
 
-/** The hunks of a diff, each with its new side in order ([{text, added}]) and its lines as kept. A patch without @@ (a new file) is one hunk. */
+/**
+ * The hunks of a diff, each with its new side in order ([{text, added}]) and its lines as kept, and its numbers as its
+ * header has them (old_count and new_count 1 where the header leaves them out, as git's). A patch without @@ (a new
+ * file) is one hunk; its numbers null.
+ */
 export function hunksOf(diff) {
     const hunks = [];
     let hunk = null;
     for (const raw of String(diff).split('\n')) {
         if (raw.startsWith('@@')) {
-            const m = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(raw);
-            hunk = { header: raw, old_start: m ? Number(m[1]) : null, new_start: m ? Number(m[2]) : null, side: [], lines: [] };
+            const m = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(raw);
+            hunk = m
+                ? { header: raw, old_start: Number(m[1]), old_count: m[2] === undefined ? 1 : Number(m[2]), new_start: Number(m[3]), new_count: m[4] === undefined ? 1 : Number(m[4]), side: [], lines: [] }
+                : { header: raw, old_start: null, new_start: null, side: [], lines: [] };
             hunks.push(hunk);
             continue;
         }
@@ -511,7 +517,7 @@ export function blameEdits(db, result, context, { show = readable, keepFrom = nu
         return { edit: null, none: o.none, ...(o.snapshots !== undefined ? { snapshots: o.snapshots } : {}), ...(o.last ? { last: { edit: keyOf(o.last, o.by), ...(o.wrote !== undefined ? { wrote: show(o.wrote) } : {}) } } : {}) };
     });
 
-    return { edits, lines, kept_since: keptSince === null ? null : new Date(keptSince).toISOString(), ...(steps ? { steps: stepsOf(result, out, scopeOf, placed, keyOf, show) } : {}) };
+    return { edits, lines, kept_since: keptSince === null ? null : new Date(keptSince).toISOString(), ...(steps ? { steps: stepsOf(result, out, scopeOf, placed, keyOf, show, text) } : {}) };
 }
 
 /**
@@ -520,22 +526,41 @@ export function blameEdits(db, result, context, { show = readable, keepFrom = nu
  * added (result.lines with added), back through an earlier edit of the same scope whose added lines are what a later
  * one's hunk there removed, and so on. The earlier ones are calls: a snapshot's change is judged by the lines it holds
  * (who changed it, by hand only when nobody else was at work), and an earlier one holds none of them any more.
- * [{edit: key, hunks: [{header, lines}] (its hunks at this place; [] when its content is withheld), truncated?}].
+ * [{edit: key, hunks: [{header, old_start, old_count, new_start, new_count, lines, focus}] (its hunks at this place; []
+ * when its content is withheld), truncated?}]. focus (focusOf), the part of a hunk at the block ($text: the commit's
+ * lines of it): the lines of the block it holds and those of the block its hunk shows beside them in their order; of
+ * an edit written over, the lines it added that the later one removed.
  */
-function stepsOf(result, out, scopeOf, placed, keyOf, show) {
+function stepsOf(result, out, scopeOf, placed, keyOf, show, text) {
     const added = result.lines.map((l, i) => (l.added ? i : -1)).filter((i) => i >= 0);
     if (!added.length) return [];
     const scope = scopeOf(result.lines[added[0]].commit);
     const all = scope.all.map(placed);
     const byOf = (e) => (scope.then.includes(e.row) ? (e.row.tree ? 'snapshots_before' : 'edits_before') : null);
     const found = new Map();
-    // The edits holding the commit's lines, and the hunks of theirs that hold them.
+    // Where the place is in each hunk found: the indices of its lines (into lines) that are at it. By the lines it holds
+    // (held); for a hunk holding none, by what a later step removed of it (over), found by text, so not where it holds.
+    const [held, over] = [new Map(), new Map()];
+    const keyAt = (e, k) => `${String(e.row.id)}:${k}`;
+    const mark = (e, k, line, into = held) => {
+        if (!into.has(keyAt(e, k))) into.set(keyAt(e, k), new Set());
+        if (Number.isInteger(line)) into.get(keyAt(e, k)).add(line);
+    };
+    // The edits holding the commit's lines, and the hunks of theirs that hold them: the place, the lines they hold.
     for (const i of added) {
         const e = out[i]?.edit;
         const hunk = out[i]?.hunk;
         if (!e || !Number.isInteger(hunk)) continue;
         if (!found.has(e)) found.set(e, new Set());
         found.get(e).add(hunk);
+        const claim = e.claims?.get(i);
+        const side = claim && claim.hunk === hunk ? e.hunks[hunk]?.side : null;
+        mark(e, hunk, side?.[claim.j]?.line);
+        // And the block's other lines its hunk shows beside it, kept or added, in their order.
+        if (side) {
+            for (let [j, p] = [claim.j - 1, i - 1]; j >= 0 && p >= 0 && side[j].text === text[p]; j--, p--) mark(e, hunk, side[j].line);
+            for (let [j, p] = [claim.j + 1, i + 1]; j < side.length && p < text.length && side[j].text === text[p]; j++, p++) mark(e, hunk, side[j].line);
+        }
     }
     const queue = [...found.keys()];
     while (queue.length) {
@@ -554,16 +579,44 @@ function stepsOf(result, out, scopeOf, placed, keyOf, show) {
                 found.set(e, new Set());
                 queue.push(e);
             }
-            for (const k of hunks) found.get(e).add(k);
+            // Its place: the lines it added there that the later one removed.
+            for (const k of hunks) {
+                found.get(e).add(k);
+                for (const s of e.hunks[k].side) if (s.added && removed.has(s.text)) mark(e, k, s.line, over);
+            }
         }
     }
 
     const order = (e) => all.findIndex((x) => String(x.row.id) === String(e.row.id).split('@')[0]);
     return [...found.keys()].sort((a, b) => order(a) - order(b)).map((e) => ({
         edit: keyOf(e, byOf(e)),
-        hunks: e.change?.withheld ? [] : [...found.get(e)].sort((a, b) => a - b).map((k) => ({ header: e.hunks[k].header, lines: e.hunks[k].lines.map((l) => show(l)) })),
+        hunks: e.change?.withheld ? [] : [...found.get(e)].sort((a, b) => a - b).map((k) => ({ ...hunkNumbers(e.hunks[k]), lines: e.hunks[k].lines.map((l) => show(l)), focus: focusOf(e.hunks[k].lines, held.get(keyAt(e, k))?.size ? held.get(keyAt(e, k)) : over.get(keyAt(e, k))) })),
         ...(e.change?.truncated ? { truncated: true } : {}),
     }));
+}
+
+/**
+ * A hunk's numbers as git's hunks have them, from its header: {header, old_start, old_count, new_start, new_count} (a
+ * file written whole: -0,0 +1,n). A hunk without @@ (an edit that gave no line numbers): null, not made up.
+ */
+function hunkNumbers(h) {
+    if (h.old_start !== null) return { header: h.header, old_start: h.old_start, old_count: h.old_count, new_start: h.new_start, new_count: h.new_count };
+
+    return { header: null, old_start: null, old_count: null, new_start: null, new_count: null };
+}
+
+/**
+ * The part of a hunk at the place asked about: {from, to}, indices into its lines, with the lines removed right beside
+ * it (what it replaced there); null when none of its lines kept is at the place (past a cut).
+ */
+export function focusOf(lines, marked) {
+    const held = [...(marked ?? [])].filter((j) => j >= 0 && j < lines.length);
+    if (!held.length) return null;
+    let [from, to] = [Math.min(...held), Math.max(...held)];
+    while (from > 0 && lines[from - 1].startsWith('-')) from--;
+    while (to + 1 < lines.length && lines[to + 1].startsWith('-')) to++;
+
+    return { from, to };
 }
 
 /** An edit as the answer gives it (Edit in serve.mjs's header). */

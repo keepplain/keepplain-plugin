@@ -302,8 +302,10 @@ export function gitChangeLines(sessionId, agentTimes = [], dir = snapshotDir()) 
 }
 
 /**
- * The snapshots of a session as the local index keeps them (scripts/local/index.mjs, readTree): {root, snapshots,
- * intervals: [{from, to, kind, by, changes}]}, one interval per pair of neighbouring snapshots whose trees differ, by
+ * The snapshots of a session as the local index keeps them (scripts/local/index.mjs, readTree) and the send reads them
+ * from there (local/tree-lines.mjs): {root, snapshots, intervals: [{from, to, kind, by, changes, commits}]}, one
+ * interval per pair of neighbouring snapshots whose trees differ or whose HEAD moved (commits: the commits made between
+ * them, as gitChangeLines has them; a pair with a commit alone has changes []), by
  * as gitChangeLines tells it (agent up to a stop, or when the agent wrote in between; human up to a prompt or a start
  * otherwise); null when the session has none. The diffs come from one `git log -p` of the session's chain of snapshot
  * commits (each the snapshot before it as its parent): a git command a pair would cost a quarter of a second on Windows,
@@ -317,12 +319,13 @@ export function snapshotIntervals(sessionId, agentTimes = [], dir = snapshotDir(
     if (!state?.root || !Array.isArray(state.snapshots) || !state.snapshots.length) return null;
     // readable: whether what the snapshots saw could be read (false: the repository is not there now, or git failed).
     const out = { root: state.root, snapshots: state.snapshots.length, disabled: state.disabled ?? null, readable: true, intervals: [] };
-    // One tree all along (most sessions that changed nothing): no git to ask.
-    if (new Set(state.snapshots.map((s) => s.tree)).size < 2) return out;
+    // One tree and one HEAD all along (most sessions that changed nothing): no git to ask.
+    if (new Set(state.snapshots.map((s) => s.tree)).size < 2 && new Set(state.snapshots.map((s) => s.head ?? null)).size < 2) return out;
     if (!existsSync(state.root)) return { ...out, readable: false };
     // The chain, oldest first: each commit's diff against its parent, keyed by the two trees.
     const byPair = new Map();
-    if (state.commit) {
+    // Only commits between them, the trees the same: no diffs to read.
+    if (state.commit && new Set(state.snapshots.map((s) => s.tree)).size > 1) {
         const text = git(state.root, ['log', '--reverse', '--first-parent', '-p', '-M', '--no-color', '--no-ext-diff', '--format=%x00%H %T %P', state.commit], { timeout: 120_000, maxBuffer: 512 * 1024 * 1024 });
         if (text === null) return { ...out, readable: false };
         const treeOf = new Map();
@@ -334,18 +337,26 @@ export function snapshotIntervals(sessionId, agentTimes = [], dir = snapshotDir(
         }
     }
     let loose = 0;
+    const commitsOf = new Map();
     for (let i = 1; i < state.snapshots.length; i++) {
         const [a, b] = [state.snapshots[i - 1], state.snapshots[i]];
-        if (a.tree === b.tree) continue;
+        if (a.tree === b.tree && a.head === b.head) continue;
         const key = `${a.tree}>${b.tree}`;
-        let changes = null;
-        if (byPair.has(key)) changes = parseDiff(byPair.get(key));
-        else if (loose++ < MAX_LOOSE) changes = diffTrees(state.root, a.tree, b.tree);
-        if (!changes?.length) continue;
+        let changes = [];
+        if (a.tree !== b.tree) {
+            if (byPair.has(key)) changes = parseDiff(byPair.get(key));
+            else if (loose++ < MAX_LOOSE) changes = diffTrees(state.root, a.tree, b.tree);
+            else changes = null;
+        }
+        // The commits made between them, as gitChangeLines sends them (a pair with only a commit is an interval too).
+        const heads = a.head && b.head && a.head !== b.head ? `${a.head}..${b.head}` : null;
+        if (heads && !commitsOf.has(heads)) commitsOf.set(heads, commitsBetween(state.root, a.head, b.head));
+        const commits = heads ? commitsOf.get(heads) : [];
+        if (!changes?.length && !commits.length) continue;
         const [start, end] = [Date.parse(a.at), Date.parse(b.at)];
         const agentWrote = agentTimes.some((t) => t > start && t <= end);
         const by = (b.kind === 'prompt' || b.kind === 'start') && !agentWrote ? 'human' : 'agent';
-        out.intervals.push({ from: a.at, to: b.at, from_kind: a.kind, kind: b.kind, by, changes });
+        out.intervals.push({ from: a.at, to: b.at, from_kind: a.kind, kind: b.kind, by, changes: changes ?? [], commits });
     }
 
     return out;

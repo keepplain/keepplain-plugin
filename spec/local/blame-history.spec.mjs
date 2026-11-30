@@ -95,6 +95,8 @@ function session(id, steps) {
 }
 
 const RATES = Array.from({ length: 320 }, (_, i) => `export const rate${i} = ${i * 7};`);
+// A file whose one line is there twice: the edit over the second, a step after the Write, removes a text found far off too.
+const FLAGS = ['const mode = "fast";', 'export const a = 1;', 'export const b = 2;', 'export const c = 3;', 'export const d = 4;', 'export const e = 5;', 'const mode = "fast";', 'export const f = 6;', 'export const g = 7;'];
 
 let app;
 // Taken by each test: a hook of Bun's node:test has five seconds, and the index takes more.
@@ -109,10 +111,12 @@ const ready = (async () => {
     const five = replace('pay.ts', 6, 'const RETRIES = 5;');
     const rates = create('rates.ts', RATES);
     const fix = replace('rates.ts', 310, 'export const rate309 = 0;');
+    const flags = create('flags.ts', FLAGS);
+    const slow = replace('flags.ts', 7, 'const mode = "slow";');
     session(A, [
         { at: T0 + 1 * H, prompt: ASK_RETRY, say: 'A retry of three attempts around the call.', edits: [retry] },
         { at: T0 + 2 * H, prompt: ASK_MORE, say: 'Five, then.', edits: [five] },
-        { at: T0 + 2.5 * H, prompt: ASK_RATES, say: 'The table, and the fix near its end.', edits: [rates, fix] },
+        { at: T0 + 2.5 * H, prompt: ASK_RATES, say: 'The table, and the fix near its end.', edits: [rates, fix, flags, slow] },
     ]);
     git(['add', '-A'], T0 + 3 * H);
     git(['commit', '-q', '-m', 'Retries and rates'], T0 + 3 * H);
@@ -133,7 +137,7 @@ const ready = (async () => {
     session(A, [
         { at: T0 + 1 * H, prompt: ASK_RETRY, say: 'A retry of three attempts around the call.', edits: [retry] },
         { at: T0 + 2 * H, prompt: ASK_MORE, say: 'Five, then.', edits: [five] },
-        { at: T0 + 2.5 * H, prompt: ASK_RATES, say: 'The table, and the fix near its end.', edits: [rates, fix] },
+        { at: T0 + 2.5 * H, prompt: ASK_RATES, say: 'The table, and the fix near its end.', edits: [rates, fix, flags, slow] },
         { at: T0 + 6.5 * H, prompt: ASK_NINETY_NINE, say: 'Rate 99 is one now.', edits: [later] },
     ]);
     git(['commit', '-q', '-m', `Rate 99\n\nAgent-Session: ${A}`, '--', 'rates.ts'], T0 + 6.6 * H);
@@ -209,6 +213,43 @@ test('two edits of the agent at one place before one commit: two versions, in th
     assert.deepEqual(five.commit.diff.hunks[0].lines, ['+const RETRIES = 5;']);
 });
 
+test('every hunk with its numbers, and the part of it at the block asked about: a step\'s larger hunk shows the place, not its start', { timeout: 120_000 }, async () => {
+    await ready;
+    const { h } = await history('payments.ts', 'const RETRIES = 7;');
+    const [now, five, three] = h.versions;
+    const focused = (hunk) => hunk.lines.slice(hunk.focus.from, hunk.focus.to + 1);
+    // Each hunk of each version alike, git's, the commit's beside a step, the change not committed: numbers as git's.
+    for (const hunk of h.versions.flatMap((v) => [...(v.diff?.hunks ?? []), ...(v.commit?.diff?.hunks ?? [])])) {
+        for (const k of ['old_start', 'old_count', 'new_start', 'new_count']) assert.ok(Number.isInteger(hunk[k]), `${k} of ${JSON.stringify(hunk)}`);
+        assert.deepEqual([hunk.lines.filter((l) => !l.startsWith('+')).length, hunk.lines.filter((l) => !l.startsWith('-')).length], [hunk.old_count, hunk.new_count]);
+    }
+    // A step's numbers are where its lines were: five's new side is the file as the commit has it, from new_start.
+    const hunk = five.diff.hunks[0];
+    const then = git(['show', `${five.commit.sha}:pay.ts`]).split('\n');
+    assert.deepEqual(hunk.lines.filter((l) => !l.startsWith('-')).map((l) => l.slice(1)), then.slice(hunk.new_start - 1, hunk.new_start - 1 + hunk.new_count));
+    // Git's hunk and the change not committed are the block alone: all of them.
+    assert.deepEqual(focused(now.diff.hunks[0]), now.diff.hunks[0].lines);
+    assert.deepEqual(focused(five.commit.diff.hunks[0]), ['+const RETRIES = 5;']);
+    // The step's hunk is larger than the block (three lines about it): its part is the block's line, with what it replaced.
+    assert.ok(hunk.lines.length > 2);
+    assert.deepEqual(focused(hunk), ['-const RETRIES = 3;', '+const RETRIES = 5;']);
+    // The step written over (no line of the commit its): the line the later step removed, in the whole retry it added.
+    assert.deepEqual(three.lines, []);
+    assert.ok(three.diff.hunks[0].lines.length > 6);
+    assert.deepEqual(focused(three.diff.hunks[0]), ['+const RETRIES = 3;']);
+    // A block of three lines, the step holding one of them: the others its hunk shows beside it are the place too, and
+    // none of the lines past the block.
+    const wide = (await history('payments.ts', '', 'function retry(call) {')).h.versions.find((v) => v.kind === 'step' && v.lines.some((l) => l.text === 'const RETRIES = 5;'));
+    assert.deepEqual(focused(wide.diff.hunks[0]), [' ', '-const RETRIES = 3;', '+const RETRIES = 5;', ' function retry(call) {']);
+    // A step that holds lines of the block and was written over too: its place is where it holds them, not where the
+    // text the later step removed is found again far off (the first line of the Write).
+    const mode = (await history('flags.ts', 'export const e = 5;', 'export const f = 6;')).h.versions;
+    const [over, write] = mode;
+    assert.deepEqual(mode.map((v) => [v.kind, v.step ? `${v.step.n}/${v.step.of}` : null]), [['step', '2/2'], ['step', '1/2']]);
+    assert.deepEqual(focused(over.diff.hunks[0]), [' export const e = 5;', '-const mode = "fast";', '+const mode = "slow";', ' export const f = 6;']);
+    assert.deepEqual(focused(write.diff.hunks[0]), ['+export const e = 5;', '+const mode = "fast";', '+export const f = 6;']);
+});
+
 test('through a rename: the versions before it under the name the file had, the rename itself no version', { timeout: 120_000 }, async () => {
     await ready;
     const { h } = await history('payments.ts', "    console.log('retry', i);", '}');
@@ -273,6 +314,13 @@ test('an edit whose diff is kept only in part: so said, its lines past the cut n
     assert.deepEqual([fix.step.n, write.step.n], [2, 1]);
     assert.deepEqual(fix.lines.map((l) => l.text), ['export const rate309 = 0;']);
     assert.ok(write.lines.length > 0 && write.lines.every((l) => l.match === 'past_cut'));
+    // The fix's part: the block's lines its hunk shows (305 is past its context), its line and what it replaced, not the
+    // lines after the block; the table's, none: the block is past what is kept of it. A new file's numbers all the same,
+    // from line 1.
+    const fixHunk = fix.diff.hunks[0];
+    assert.deepEqual(fixHunk.lines.slice(fixHunk.focus.from, fixHunk.focus.to + 1), [...RATES.slice(306, 309).map((l) => ` ${l}`), `-${RATES[309]}`, '+export const rate309 = 0;']);
+    assert.ok(fixHunk.focus.to < fixHunk.lines.length - 1, 'the lines after the block are not its');
+    assert.deepEqual([write.diff.hunks[0].focus, write.diff.hunks[0].old_start, write.diff.hunks[0].old_count, write.diff.hunks[0].new_start], [null, 0, 0, 1]);
 });
 
 test('a long past in pages: limit, then before as next gave it, to the end; no version twice', { timeout: 120_000 }, async () => {
