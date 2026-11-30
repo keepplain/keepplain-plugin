@@ -23,7 +23,7 @@
  * excerpt or the viewer needs the text when the agent's files are gone (the keeping time and "Clear" take them with
  * the session).
  */
-import { appendFileSync, closeSync, createReadStream, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
+import { appendFileSync, closeSync, createReadStream, existsSync, fstatSync, ftruncateSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { createZstdDecompress } from 'node:zlib';
@@ -48,7 +48,7 @@ import { snapshotDir, snapshotIntervals } from '../lib/snapshots.mjs';
 import { forgetTree, openTree, recordTree, treeFacts } from './tree-store.mjs';
 import { codexParent, linkSessions, readAppSessions, scratchpadOwner, StartCalls, startCursors, startedByUnnamed } from './children.mjs';
 import { agentOf, chainSubagents, countSubagents, readSubagentLines, slimmedSubagents, subagentFiles, subagentIds, subagentMessages } from '../lib/subagents.mjs';
-import { clearIndex, dbPath, openStore, packJson, packTurns, readThrough, unpackJson, unpackTurns, upgraded, upgradeOf } from './store.mjs';
+import { clearIndex, dbPath, failureKind, kindsOf, openStore, packJson, packTurns, readThrough, runEnded, runStarted, unpackJson, unpackTurns, upgraded, upgradeOf } from './store.mjs';
 import { groupTasks, taskChoices } from './tasks.mjs';
 import { priceTable } from './pricing.mjs';
 import { HourlyUsage, KEYS as USAGE_KEYS, LONG_KEYS, recountDue } from './usage-hours.mjs';
@@ -88,13 +88,33 @@ export function indexState(home) {
     }
 }
 
+/** The state file's size: written over in place, it never asks the disk for room again once it has it. */
+const STATE_BYTES = 4096;
+
+/**
+ * Writes the run's state for the app (serve-index.mjs, runView), over the file in place, padded to STATE_BYTES: on a
+ * full disk the end of a run is still written (a file emptied and written again needed room it no longer had, and the
+ * app was left with the run's last progress). The kind of failure when it could not be written (store.mjs,
+ * failureKind), null when it was.
+ */
 function writeState(home, state) {
+    const text = Buffer.from(JSON.stringify(state));
+    const body = text.length < STATE_BYTES ? Buffer.concat([text, Buffer.alloc(STATE_BYTES - text.length, 0x20)]) : text;
+    let fd = null;
     try {
-        writeFileSync(stateFile(home), JSON.stringify(state));
-    } catch {
-        // A state that is not written only leaves the app without progress.
+        fd = openSync(stateFile(home), existsSync(stateFile(home)) ? 'r+' : 'w');
+        writeSync(fd, body, 0, body.length, 0);
+        if (fstatSync(fd).size > body.length) ftruncateSync(fd, body.length);
+        return null;
+    } catch (e) {
+        return failureKind(e);
+    } finally {
+        if (fd !== null) closeSync(fd);
     }
 }
+
+/** An error's text for the state file: its first thousand characters, the file's size kept. */
+const errorText = (e) => String(e?.message ?? e).slice(0, 1000);
 
 /** Takes the indexer's lock: true, or false when another live indexer holds it. */
 export function takeLock(home, now = Date.now()) {
@@ -216,9 +236,19 @@ export async function indexAll({ home, env = process.env, now = Date.now(), sess
     // What the git snapshots saw, kept beside the index for good (tree-store.mjs): written and read by every run.
     const tree = await openTree(home);
     const scope = sessions ? 'sessions' : 'all';
+    // A run of everything to its end: the sessions it could not write are then all the index lacks (store.mjs, runEnded).
+    const whole = !sessions && limit === Infinity;
+    // The sessions it could not write, id → kind (store.mjs, failureKind); one read later in the run is taken off.
+    const failedIds = new Map();
+    const readIds = [];
+    // The kind of failure of the state file's last write that failed (disk_full on a full disk), told by the next that
+    // does not.
+    let unwritten = null;
     // What the run is doing, for the app; not by the queue's second round (again), which would hide the run it follows.
     const say = (st) => {
-        if (!again) writeState(home, st);
+        if (again) return;
+        const failed = writeState(home, { ...st, ...(unwritten ? { state_unwritten: unwritten } : {}) });
+        if (failed) unwritten = failed;
     };
     // The keeping time the person set (cli.mjs, keepDays): what is older goes first, and is not read again.
     const cutoff = keepCutoff(home, now);
@@ -232,7 +262,30 @@ export async function indexAll({ home, env = process.env, now = Date.now(), sess
         // The index emptied by an update of the program (store.mjs, upgradeOf): this run of everything reads it all
         // again, and says so (Run.upgrade); its end, all of it read, takes the note away.
         const upgrade = sessions ? null : await upgradeOf(db);
-        const state = { status: 'running', pid: process.pid, scope, rebuild, started_at: started, total: 0, done: 0, indexed: 0, failed: 0, removed: counts.removed, ...(upgrade ? { upgrade: { from: upgrade.from, to: upgrade.to } } : {}) };
+        const state = { status: 'running', pid: process.pid, scope, rebuild, started_at: started, total: 0, done: 0, indexed: 0, failed: 0, failures: kindsOf(failedIds), removed: counts.removed, ...(upgrade ? { upgrade: { from: upgrade.from, to: upgrade.to } } : {}) };
+        // A run of everything going, noted in the index: one that does not get to its end leaves the index not known to
+        // be read through (store.mjs, indexStateOf). A disk too full to take even this: the run goes on, its sessions
+        // fail as they would.
+        if (whole) {
+            try {
+                runStarted(db, process.pid);
+            } catch (e) {
+                state.last_error = `local.db: ${errorText(e)}`;
+            }
+        }
+        const failing = (s, e) => {
+            failedIds.set(s.id, failureKind(e));
+            state.last_error = `${s.agent} ${s.id}: ${errorText(e)}`;
+            state.failed = counts.failed = failedIds.size;
+            state.failures = kindsOf(failedIds);
+        };
+        const wrote = (s) => {
+            readIds.push(s.id);
+            if (failedIds.delete(s.id)) {
+                state.failed = counts.failed = failedIds.size;
+                state.failures = kindsOf(failedIds);
+            }
+        };
         // The Claude app's records of which conversation started which (children.mjs): all of them in a run of
         // everything, in a hook's run only those it has not seen and those of its sessions.
         let appChanged = 0;
@@ -263,14 +316,13 @@ export async function indexAll({ home, env = process.env, now = Date.now(), sess
                 try {
                     await indexSession(db, s, { stat, titles, projects, memory, prices, snapshots: join(home, 'snapshots'), tree });
                     counts.indexed++;
+                    wrote(s);
                 } catch (e) {
-                    counts.failed++;
-                    state.last_error = `${s.agent} ${s.id}: ${e?.message ?? e}`;
+                    failing(s, e);
                 }
             }
             state.done++;
             state.indexed = counts.indexed;
-            state.failed = counts.failed;
             if (state.done % STATE_EVERY === 0 || Date.now() - written >= STATE_MS) {
                 say(state);
                 written = Date.now();
@@ -294,7 +346,7 @@ export async function indexAll({ home, env = process.env, now = Date.now(), sess
         }
         // The sessions agents' hooks left while this run held the index (indexAll, busy): those whose file changed since
         // it was read, read now.
-        counts.indexed += await readQueued(db, home, { env, now, cutoff, titles, projects, memory, prices, state, tree });
+        counts.indexed += await readQueued(db, home, { env, now, cutoff, titles, projects, memory, prices, state, tree, wrote, failing });
         // A keeping time the person set while this run went (storage.keep answered busy: this run applies it): read again
         // at its end, so it is applied now, the sessions this run read too, not at the next run.
         const late = keepCutoff(home, Date.now());
@@ -311,10 +363,15 @@ export async function indexAll({ home, env = process.env, now = Date.now(), sess
         if (counts.removed) compact(db);
         if (upgrade && limit === Infinity) upgraded(db);
         // Every session read, none failing (one that did is read by the next run): the index holds them all again.
-        if (!sessions && limit === Infinity && counts.failed === 0) readThrough(db);
-        say({ ...state, status: 'done', finished_at: Date.now() });
+        if (whole && counts.failed === 0) readThrough(db);
+        // The sessions it could not write, noted for Blame (not_read_yet) and the app (IndexState.failed) until a run
+        // reads them; those it wrote taken off; the note of a run of everything going taken away, its end noted in the
+        // index too (ran): the app is told it when the state file could not be written.
+        const end = { ...state, status: 'done', finished_at: Date.now() };
+        if (!runEnded(db, { failed: failedIds, read: readIds, whole, ran: whole ? end : null })) end.note_unwritten = true;
+        say(end);
     } catch (e) {
-        say({ status: 'failed', pid: process.pid, scope, rebuild, started_at: started, error: String(e?.message ?? e), finished_at: Date.now() });
+        say({ status: 'failed', pid: process.pid, scope, rebuild, started_at: started, error: errorText(e), error_kind: failureKind(e), finished_at: Date.now() });
         // With the person's yes, for the day's usage report (lib/usage-metrics.mjs): that a run failed, never what failed.
         usageCount(home, 'faults.index_failures');
         throw e;
@@ -331,7 +388,7 @@ export async function indexAll({ home, env = process.env, now = Date.now(), sess
         if (!more.busy) counts.indexed += more.indexed;
     }
 
-    return { ...counts, ms: Date.now() - started };
+    return { ...counts, failures: kindsOf(failedIds), ms: Date.now() - started };
 }
 
 /** The sessions agents' hooks left for the run that held the index: a line each, {agent, id, path}. */
@@ -350,7 +407,7 @@ function queue(home, sessions) {
  * until the queue stays empty. The queue is taken by renaming it, so a hook writing meanwhile starts a new one, read
  * in the next round. How many it read.
  */
-async function readQueued(db, home, { env, now, cutoff, titles, projects, memory, prices, state, tree }) {
+async function readQueued(db, home, { env, now, cutoff, titles, projects, memory, prices, tree, wrote, failing }) {
     let read = 0;
     for (let round = 0; round < 5 && existsSync(queueFile(home)); round++) {
         const taken = `${queueFile(home)}.${process.pid}`;
@@ -378,8 +435,9 @@ async function readQueued(db, home, { env, now, cutoff, titles, projects, memory
             try {
                 await indexSession(db, s, { stat, titles, projects, memory, prices, snapshots: join(home, 'snapshots'), tree });
                 read++;
+                wrote(s);
             } catch (e) {
-                state.last_error = `${s.agent} ${s.id}: ${e?.message ?? e}`;
+                failing(s, e);
             }
         }
     }

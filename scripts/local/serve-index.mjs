@@ -20,7 +20,7 @@ import { startDetached } from '../lib/detached.mjs';
 import { keepDays, localOn, setLocal } from './cli.mjs';
 import { RpcError, WAY } from './rpc.mjs';
 import { visible } from './safety.mjs';
-import { dbPath, openStore, upgradeOf } from './store.mjs';
+import { dbPath, indexStateOf, openStore, ranOf, upgradeOf } from './store.mjs';
 import { chooseTask, groupTasks, taskChoices, withdrawChoice } from './tasks.mjs';
 import { isMessage, isPrompt, sameBlock, transcriptStats } from './viewer.mjs';
 import { priceTable, usageCost } from './pricing.mjs';
@@ -131,6 +131,17 @@ export function startRun(s, { rebuild = false, upgrade = null } = {}) {
     watchRuns(s, child);
 
     return child;
+}
+
+/**
+ * Whether the index holds this computer's sessions through, as the app gets it (IndexState in serve.mjs): store.mjs,
+ * indexStateOf. $db, the index (heldIndex); null without one.
+ */
+export async function indexState(s, db) {
+    if (!db) return null;
+    await load();
+
+    return indexStateOf(db, engine.alive);
 }
 
 export function closeIndex(s) {
@@ -280,13 +291,19 @@ async function regroup(s, db, memory, session) {
 /** The run the index state file describes, as the app gets it (Run in serve.mjs). */
 export function runView(home) {
     const st = engine.indexState(home);
-    if (!st) return null;
+
+    return st ? viewOf(st) : null;
+}
+
+/** A run's state (the state file's, or its end as the index noted it: store.mjs, ranOf) as the app gets it. */
+function viewOf(st) {
     const going = st.status === 'running' || st.status === 'listing';
 
     return {
         status: going && !(st.pid && engine.alive(st.pid)) ? 'stopped' : st.status, pid: st.pid ?? null, scope: st.scope ?? (st.total === 1 ? 'sessions' : 'all'), rebuild: Boolean(st.rebuild),
         started_at: iso(st.started_at), finished_at: iso(st.finished_at), total: st.total ?? 0, done: st.done ?? 0, indexed: st.indexed ?? 0, failed: st.failed ?? 0,
         recounted: st.recounted ?? 0, removed: st.removed ?? 0, error: st.error ?? st.last_error ?? null, upgrade: st.upgrade ?? null,
+        failures: { disk_full: 0, locked: 0, other: 0, ...st.failures }, error_kind: st.error_kind ?? null, state_unwritten: st.state_unwritten ?? null,
     };
 }
 const going = (run) => run && (run.status === 'running' || run.status === 'listing');
@@ -308,7 +325,7 @@ function starting(s) {
     const child = s.watch?.child;
     if (!child || s.watch.own || child.exitCode !== null || child.signalCode !== null || engine.indexState(s.home)?.pid === child.pid) return null;
 
-    return { status: 'starting', pid: child.pid ?? null, scope: 'all', rebuild: child.rebuild, started_at: iso(child.startedAt), finished_at: null, total: 0, done: 0, indexed: 0, failed: 0, recounted: 0, error: null, upgrade: child.upgrade ?? null };
+    return { status: 'starting', pid: child.pid ?? null, scope: 'all', rebuild: child.rebuild, started_at: iso(child.startedAt), finished_at: null, total: 0, done: 0, indexed: 0, failed: 0, recounted: 0, error: null, upgrade: child.upgrade ?? null, failures: { disk_full: 0, locked: 0, other: 0 }, error_kind: null, state_unwritten: null };
 }
 
 /**
@@ -337,19 +354,32 @@ export function watchRuns(s, started = null) {
         w.last = key;
         s.notify('index.progress', { run });
     };
-    const finish = (run) => {
+    const finish = (run, pid = run?.pid) => {
         // What was counted as waiting before the run is not what waits after it: counted again on request.
         s.lastCount = null;
-        s.notify('index.finished', { run });
         clearInterval(w.timer);
         s.watch = null;
-        // A keeping time set while it went (storage.keep left it to the run, or answered busy): a run that got to its end
-        // applied it there. One that did not (it waited in vain, or failed) did not: the time is applied now, on its own.
-        if (s.prunedLater) {
-            s.prunedLater = false;
-            if (run?.status === 'done') s.notify('storage.pruned', { removed: run?.removed ?? 0, keep_days: keepDays(s.home), by_run: true });
-            else s.pruneNow?.();
-        }
+        const later = s.prunedLater;
+        s.prunedLater = false;
+        // With what the index holds now, from the index itself (sessions a run could not write, and why): told even when
+        // the run's state file was not (a full disk). So is the run's end, when the state file has not its last word
+        // (its end not written there: the run noted it in the index too).
+        heldIndex(s)
+            .then(async (db) => {
+                const said = run?.pid === pid && (run?.status === 'done' || run?.status === 'failed');
+                const ran = !said && pid && db ? ranOf(db, pid) : null;
+                return [ran ? viewOf(ran) : run, await indexState(s, db)];
+            })
+            .catch(() => [run, null])
+            .then(([run, index]) => {
+                s.notify('index.finished', { run, index });
+                // A keeping time set while it went (storage.keep left it to the run, or answered busy): a run that got to
+                // its end applied it there. One that did not (it waited in vain, or failed) did not: the time is applied
+                // now, on its own.
+                if (!later) return;
+                if (run?.status === 'done') s.notify('storage.pruned', { removed: run?.removed ?? 0, keep_days: keepDays(s.home), by_run: true });
+                else s.pruneNow?.();
+            });
     };
     const tick = () => {
         const run = runView(s.home);
@@ -365,8 +395,8 @@ export function watchRuns(s, started = null) {
             // Its own last word; or, when a later run wrote over it meanwhile, what it was last seen doing. Ended without
             // a word: it waited for another run in vain (busy), or failed before it began. On Windows, started through the
             // shell (lib/detached.mjs), its exit code is not known: ended without a word is told busy.
-            if (w.own) return finish(run?.pid === w.child.pid ? run : { ...w.own, status: ok ? 'done' : 'failed' });
-            return finish({ ...(run ?? {}), status: ok ? 'busy' : 'failed', pid: w.child.pid });
+            if (w.own) return finish(run?.pid === w.child.pid ? run : { ...w.own, status: ok ? 'done' : 'failed' }, w.child.pid);
+            return finish({ ...(run ?? {}), status: ok ? 'busy' : 'failed', pid: w.child.pid }, w.child.pid);
         }
         // A run this server did not start (the app's earlier server, the terminal): followed while it goes.
         if (going(run)) return progress(run);
@@ -706,7 +736,7 @@ export const INDEX_METHODS = {
             const run = starting(s) ?? runView(s.home);
             if (going(run)) watchRuns(s);
 
-            return { enabled: localOn(s.home), built: Boolean(db), ...counts, agents, bytes, run, waiting: s.lastCount ?? null, counting: Boolean(s.counting), upgrade };
+            return { enabled: localOn(s.home), built: Boolean(db), ...counts, agents, bytes, run, index: await indexState(s, db), waiting: s.lastCount ?? null, counting: Boolean(s.counting), upgrade };
         },
     },
 

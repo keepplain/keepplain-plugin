@@ -20,7 +20,7 @@ import { required } from '../lib/programs.mjs';
 import { keepCutoff } from './cli.mjs';
 import { RpcError } from './rpc.mjs';
 import { visible } from './safety.mjs';
-import { agentName, catalog, index, runView } from './serve-index.mjs';
+import { agentName, catalog, index, indexState, runView } from './serve-index.mjs';
 import { agentOfSession, sessionPath } from '../lib/sessions.mjs';
 
 const run = promisify(execFile);
@@ -56,26 +56,6 @@ const lineOf = ({ n, edit, match, hunk, none, last, hand, snapshots }) => ({
 /** A commit of an answer as blame.edits gives it. */
 const commitOf = (c) => ({ committed_at: c.committed_at, agent_sessions: c.agent_sessions, sessions: c.sessions, closed: c.closed, none: c.none, local: c.local, shown: c.shown });
 const commitsOf = (commits) => Object.fromEntries(Object.entries(commits).map(([sha, c]) => [sha, commitOf(c)]));
-
-/**
- * Whether the index holds this computer's sessions through (IndexState in serve.mjs): {complete, why, sessions}. Not
- * complete while it has not read them since it was made (new), emptied in place (cleared: the app's "Clear the index";
- * rebuild) or emptied by an update of the program (upgrade), until a run of everything read them all (store.mjs).
- */
-function indexStateOf(db) {
-    const note = (key) => {
-        try {
-            const row = db.query('select value from index_meta where key = ?').get(key);
-            return row ? JSON.parse(row.value) : null;
-        } catch {
-            return null;
-        }
-    };
-    const unread = note('unread');
-    const why = unread ? unread.why ?? 'cleared' : note('upgrade') ? 'upgrade' : null;
-
-    return { complete: why === null, why, sessions: db.query('select count(*) as n from sessions').get().n };
-}
 
 /**
  * What a line can say while the index has not read the sessions through: an edit found is one, but what rests on none
@@ -297,7 +277,7 @@ export const BLAME_METHODS = {
             // An index run going on: sessions not read yet are missing from the answer (indexing, its Run).
             const run = runView(s.home);
             const indexing = run && ['starting', 'listing', 'running'].includes(run.status) ? run : null;
-            const state = indexStateOf(await index(s));
+            const state = await indexState(s, await index(s));
 
             return {
                 // changed: the file is no longer what this answer's lines are (the ticket's text): ask blame.file again.
@@ -366,7 +346,7 @@ export const BLAME_METHODS = {
             }
             const run = runView(s.home);
             const indexing = run && ['starting', 'listing', 'running'].includes(run.status) ? run : null;
-            const state = indexStateOf(await index(s));
+            const state = await indexState(s, await index(s));
             const told = state.complete ? versions : versions.map((v) => ({ ...v, lines: v.lines.map((l) => readYet(l, state)), ...(v.commit ? { commit: commitsYet({ x: v.commit }, state).x } : {}) }));
 
             return { ticket, file: result.file, from, to, head: past.head, indexing, index: state, versions: told, next: i < past.commits.length ? (page.length ? page.at(-1).sha : 'uncommitted') : null };

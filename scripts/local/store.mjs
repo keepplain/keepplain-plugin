@@ -81,7 +81,9 @@
  *     and the note that the index has not read this computer's sessions through (unreadOf): made new, or emptied in
  *     place (clearIndex: the app's "Clear the index", a rebuild), until a run of everything read them all without a
  *     failure. Meanwhile what rests on no session being found (Blame's no_session, before_index, not_in_edits) cannot
- *     be told (serve-blame.mjs, not_read_yet);
+ *     be told (serve-blame.mjs, not_read_yet); the same while sessions a run could not write wait to be read again
+ *     (failed: their ids and kinds, runEnded), and after a run of everything whose note (reading) its end did not take
+ *     away (indexStateOf);
  *   - session_links: the sessions an agent attached to a task (attach_session_to_task). Nothing in the agents' files says
  *     so, so they are kept through everything that empties the index: a rebuild in place (clearIndex), the app's
  *     "Clear", and a change of schema (openStore carries them over).
@@ -451,6 +453,114 @@ export function unreadOf(db) {
 
 /** A run of everything read every session, none failing: the note goes. */
 export const readThrough = (db) => db.query("delete from index_meta where key = 'unread'").run();
+
+/**
+ * What kind of failure $e is, for the person to be told what to do rather than an error's text: disk_full (SQLite's
+ * "database or disk is full", a file the disk had no room for), locked (another process held the database longer
+ * than it waited), other.
+ */
+export function failureKind(e) {
+    const code = String(e?.code ?? '');
+    const text = String(e?.message ?? e ?? '');
+    if (code === 'SQLITE_FULL' || code === 'ENOSPC' || /database or disk is full|no space left|not enough space on the disk/i.test(text)) return 'disk_full';
+    if (code === 'SQLITE_BUSY' || code === 'SQLITE_LOCKED' || /database is locked|database table is locked/i.test(text)) return 'locked';
+
+    return 'other';
+}
+
+/** Counts by kind: {disk_full, locked, other}, of a Map or an object of id → kind. */
+export function kindsOf(byId) {
+    const kinds = { disk_full: 0, locked: 0, other: 0 };
+    for (const kind of byId instanceof Map ? byId.values() : Object.values(byId ?? {})) kinds[kind in kinds ? kind : 'other']++;
+
+    return kinds;
+}
+
+const metaOf = (db, key) => {
+    try {
+        const row = db.query('select value from index_meta where key = ?').get(key);
+        return row ? JSON.parse(row.value) : null;
+    } catch {
+        return null;
+    }
+};
+
+/**
+ * Notes that a run of everything goes ($pid): taken away at its end (runEnded). One whose process is gone with the
+ * note still there did not get to its end (stopped, or its end could not be written: a full disk), so what it was to
+ * read is not known to be read (indexStateOf, stopped). Not for a hook's run of its one session.
+ */
+export function runStarted(db, pid) {
+    db.query("insert or replace into index_meta (key, value) values ('reading', ?)").run(JSON.stringify({ pid, at: Date.now() }));
+}
+
+/**
+ * The end of a run: the sessions it could not write ($failed, id → kind) noted, those it wrote ($read) taken off the
+ * note, and the note of a run of everything going taken away ($whole: a run of everything to its end, whose failures
+ * are then all there are). A full disk may not take the note with every id: then it is kept by its counts alone
+ * (ids null), taken away by a run of everything that writes every session. Whether the note was written.
+ */
+export function runEnded(db, { failed, read = [], whole = false, ran = null }) {
+    const before = metaOf(db, 'failed');
+    // A hook's run of its one session, with nothing failed before or now: nothing to note.
+    if (!whole && !before && !failed.size) return true;
+    const ids = whole || !before ? {} : before.ids ? { ...before.ids } : null;
+    if (ids) for (const id of read) delete ids[id];
+    for (const [id, kind] of failed) if (ids) ids[id] = kind;
+    // Counts without the ids (a note kept by its counts alone): a hook's failure adds to them; nothing takes from them
+    // but a run of everything.
+    const kinds = ids ? kindsOf(ids) : kindsOf(failed);
+    if (!ids) for (const [kind, n] of Object.entries(before?.kinds ?? {})) kinds[kind] = (kinds[kind] ?? 0) + n;
+    const none = Object.values(kinds).every((n) => !n);
+    const write = (note) =>
+        db.transaction(() => {
+            if (whole) db.query("delete from index_meta where key = 'reading'").run();
+            if (ran) db.query("insert or replace into index_meta (key, value) values ('ran', ?)").run(JSON.stringify(ran));
+            if (none) db.query("delete from index_meta where key = 'failed'").run();
+            else db.query("insert or replace into index_meta (key, value) values ('failed', ?)").run(JSON.stringify(note));
+        })();
+    try {
+        write({ at: Date.now(), kinds, ids });
+        return true;
+    } catch {
+        // No room for every id (the disk is full): the counts alone, a few bytes in the page the note was in.
+    }
+    try {
+        write({ at: Date.now(), kinds, ids: null });
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * The end of the run of everything of process $pid as it noted it in the index (runEnded, ran: its state at its end),
+ * or null: what the app is told when the run's state file could not be written (serve-index.mjs).
+ */
+export function ranOf(db, pid) {
+    const ran = metaOf(db, 'ran');
+
+    return ran && pid && ran.pid === pid ? ran : null;
+}
+
+/**
+ * Whether the index holds this computer's sessions through (IndexState in serve.mjs): {complete, why, sessions,
+ * failed}. Not complete while it has not read them since it was made (new), emptied in place (cleared: the app's
+ * "Clear the index"; rebuild), emptied by an update of the program (upgrade), until a run of everything read them all;
+ * while sessions a run could not write wait to be read again (failed: {sessions, disk_full, locked, other}), until a
+ * run reads them; or after a run of everything that did not get to its end (stopped: its process gone with its note
+ * there). $alive: whether a process is (index.mjs).
+ */
+export function indexStateOf(db, alive) {
+    const unread = metaOf(db, 'unread');
+    const note = metaOf(db, 'failed');
+    const reading = metaOf(db, 'reading');
+    const failed = note ? { sessions: Object.values(note.kinds ?? {}).reduce((n, k) => n + k, 0), ...kindsOf({}), ...note.kinds } : null;
+    const stopped = Boolean(reading && !(reading.pid && alive(reading.pid)));
+    const why = unread ? unread.why ?? 'cleared' : metaOf(db, 'upgrade') ? 'upgrade' : failed?.sessions ? 'failed' : stopped ? 'stopped' : null;
+
+    return { complete: why === null, why, sessions: db.query('select count(*) as n from sessions').get().n, failed: failed?.sessions ? failed : null };
+}
 
 /** How many sessions an index of any schema holds (0 when it has no such table). */
 function sessionCount(db) {

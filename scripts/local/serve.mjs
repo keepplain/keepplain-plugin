@@ -252,6 +252,16 @@
  *   upgrade: {from, to} on the run that reads the index again after an update of the program changed its schema (below,
  *   index.status upgrade), null on any other. A hook that meets the index held by a run leaves its session to that run,
  *   which reads it at its end when its file changed since: a session's end is never lost to a run going on.
+ *   New 30.11.2026: failures: {disk_full, locked, other}, the sessions it could not write (failed) by why: disk_full,
+ *   the disk had no room (SQLite's "database or disk is full", a file not written); locked, another program held the
+ *   index longer than it waited; other. Say it in words, not by error's text: disk_full "The disk is full: N sessions
+ *   are not read. Free some space and read them" (index.run); locked "N sessions waited for another program: read
+ *   them again" (index.run). They wait in the index meanwhile (IndexState.failed), and the next run reads them, none
+ *   by itself: nothing starts a run but the app (index.run), an agent's hook (its own session) and the terminal.
+ *   error_kind: of a run that failed as a whole (status failed), the same kinds, null otherwise. state_unwritten:
+ *   disk_full|locked|other|null, the run's state could not be written at some moment (what was told meanwhile was
+ *   behind); the state is written over in place, so its end is told on a full disk too, but a disk with no room even
+ *   for the first write of a run leaves the last run's word there: index.finished's index is then what to go by.
  * Count: {found, indexed, waiting, new, changed, agents: {agent: waiting}, ms, at}: the agents' sessions on this
  *   computer (found), the index's (indexed), and those a run would read (waiting: new, or changed since they were read).
  *
@@ -422,7 +432,8 @@
  *   (tasks.withdraw).
  *
  * index.status {} → {enabled, built, sessions, tasks, doubts, agents: [{agent, agent_name, sessions}], bytes, run:
- *   Run|null, waiting: Count|null, counting}. enabled: whether the agents' hooks keep the index up to date (`keepplain
+ *   Run|null, index: IndexState|null (new 30.11.2026, under blame.edits; null with no index), waiting: Count|null,
+ *   counting}. enabled: whether the agents' hooks keep the index up to date (`keepplain
  *   index on`); built: whether there is an index (none on a computer where nothing ran yet: sessions 0, the first
  *   index.run builds it); bytes, the index file with its journal; run, the last or running run (a run in progress is
  *   also told by notifications from this call on); waiting, the last index.count's answer, null until one came or once
@@ -722,11 +733,17 @@
  *   file then), request: {cursor, text}|null (the person's request before that edit), subagent?, basis?, before?,
  *   unconfirmed?}. none: null (sessions found), not_found, not_sent (a trailer names a session the index does not
  *   have), uncommitted, not_asked (beyond the 300 newest commits), not_read_yet (see IndexState).
- *   IndexState (new 30.11.2026): {complete, why, sessions}. complete false while the index has not read this
+ *   IndexState (new 30.11.2026): {complete, why, sessions, failed}. complete false while the index has not read this
  *   computer's sessions through: why new (made, its first run of everything not over), cleared (the app's "Clear the
  *   index", not read back), rebuild (a rebuild going on, or stopped before its end), upgrade (emptied by an update of
- *   the program); sessions, how many it holds now. A run of everything that read them all, none failing, makes it
- *   complete. Meanwhile an edit found is still told, but no answer rests on none being found: a line that would be
+ *   the program), failed (sessions a run, any run, could not write wait to be read again), stopped (a run of
+ *   everything did not get to its end: its process went, or its end could not be written; what it was to read is not
+ *   known to be read); sessions, how many it holds now. A run of everything that read them all, none failing, makes it
+ *   complete; a failed session also goes from the note once any run reads it (a hook's run, its own); stopped goes
+ *   at the end of the next run of everything. failed:
+ *   {sessions, disk_full, locked, other} | null, the sessions waiting and why (Run.failures), whatever why is: show
+ *   "The disk is full: N sessions are not read. Free some space and read them" (index.run) for disk_full. Also in
+ *   index.status (index) and index.finished (index). Meanwhile an edit found is still told, but no answer rests on none being found: a line that would be
  *   no_session, before_index, not_in_edits, uncommitted, by_hand or session_gone is not_read_yet (its hand kept, its
  *   snapshots and last left out), and so is a commit's none where no session was found: say the index has not read
  *   the sessions of that time yet, never "by hand" or "no session". shown: {agent, mark, text, more}, the command's
@@ -872,8 +889,11 @@
  *
  * ── Notifications ────────────────────────────────────────────────────────────────────────────────────────────────────
  * index.progress {run: Run}: a run going on did more, at most twice a second; listing, then running with done of total.
- * index.finished {run: Run}: the run is over: done, failed, stopped, or busy. Its sessions, tasks and doubts are in the
- *   lists from now on (before that too, as they are read: the lists show what the index has at the moment).
+ * index.finished {run: Run, index: IndexState|null}: the run is over: done, failed, stopped, or busy. Its sessions, tasks
+ *   and doubts are in the lists from now on (before that too, as they are read: the lists show what the index has at
+ *   the moment). index (new 30.11.2026), read from the index itself, not from the run's state file: the sessions it
+ *   could not write and why (failed), told even when that file was not written (a full disk); null when the index
+ *   could not be opened.
  * index.counted {count: Count|null, error?}: index.count's answer.
  * index.refreshed {enabled, ok}: the agents' server follows the switch (ok false: the program that did it failed; the
  *   switch itself is set).

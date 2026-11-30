@@ -147,7 +147,7 @@ export async function main(args, { json = false, home = keepplainHome(), Failure
                 ? `The index was made by another version of KeepPlain (schema ${upgrade.from}, this one reads ${upgrade.to}): it is read again from the sessions' files at the next run (keepplain index).`
                 : `The index is being read again after an update of KeepPlain (schema ${upgrade.from} to ${upgrade.to}; it held ${upgrade.sessions_before} sessions).`] : []),
             `${counts.sessions} sessions in ${counts.tasks} tasks${agents.length ? ` (${agents.map((a) => `${a.agent} ${a.n}`).join(', ')})` : ''}.`,
-            data.run ? `Last run: ${data.run.status}, ${data.run.done ?? 0}/${data.run.total ?? 0} looked at, ${data.run.indexed ?? 0} read${data.run.failed ? `, ${data.run.failed} failed (${data.run.last_error})` : ''}.` : 'Not built yet: keepplain index',
+            data.run ? `Last run: ${data.run.status}, ${data.run.done ?? 0}/${data.run.total ?? 0} looked at, ${data.run.indexed ?? 0} read${data.run.failed ? `, ${data.run.failed} failed (${data.run.last_error})` : ''}.${failedWords(data.run.failures)}` : 'Not built yet: keepplain index',
         ].join('\n'));
     }
     if (what === 'pending') {
@@ -178,5 +178,15 @@ export async function main(args, { json = false, home = keepplainHome(), Failure
     if (sessions) await startUpgrade(home);
     if (result.busy) return out({ busy: true, ...(result.queued ? { queued: true } : {}) }, result.queued ? 'Another index run is going on; it reads this session when it ends.' : 'Another index run is going on; this one stops here.');
 
-    return out(result, `${result.indexed} sessions read, ${result.unchanged} unchanged${result.failed ? `, ${result.failed} failed` : ''}, in ${Math.round(result.ms / 1000)} s.`);
+    return out(result, `${result.indexed} sessions read, ${result.unchanged} unchanged${result.failed ? `, ${result.failed} failed` : ''}, in ${Math.round(result.ms / 1000)} s.${failedWords(result.failures)}`);
+}
+
+/** What the person does about sessions a run could not write, by their kinds (store.mjs, failureKind). */
+function failedWords(kinds) {
+    if (!kinds) return '';
+    const words = [];
+    if (kinds.disk_full) words.push(`${kinds.disk_full} could not be written: the disk is full. Free some space and run keepplain index again.`);
+    if (kinds.locked) words.push(`${kinds.locked} waited in vain for another program that held the index. Run keepplain index again.`);
+
+    return words.length ? ` ${words.join(' ')}` : '';
 }
