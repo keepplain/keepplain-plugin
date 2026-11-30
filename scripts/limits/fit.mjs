@@ -170,20 +170,30 @@ const median = (a) => {
 
 const predict = (row, b) => row.reduce((t, v, c) => t + v * b[c], 0);
 
-/** NNLS, then again without the intervals more than three robust deviations off, until nothing more drops. */
+/**
+ * NNLS without the intervals more than three robust deviations off a robust start, again until nothing more drops. The
+ * start, for one weight (the dollars a percent takes), is the median rise per dollar; for several, NNLS over them all.
+ * Changed 30.11.2026: least squares over all the intervals, pulled by the few with the most dollars, started it, and with
+ * families the plan weighs three times apart (Fable 5.2 against Opus, once Fable 5.2 had a price) the first deviations
+ * were so wide that nothing dropped: 1% ≈ $171, a typical miss of 87%, where the median start gives $24.86 and 9% by model.
+ */
 export function robust(X, y) {
     let keep = X.map((_, n) => n);
-    let fit = nnls(X, y);
-    for (let round = 0; round < 4; round++) {
-        const res = X.map((row, n) => y[n] - predict(row, fit.b));
+    const ratios = X.length && X[0].length === 1 ? X.map((row, n) => (row[0] > 0 ? y[n] / row[0] : null)).filter((v) => v !== null) : [];
+    let b = ratios.length ? [median(ratios)] : nnls(X, y).b;
+    let fit = null;
+    for (let round = 0; round < 5; round++) {
+        const res = X.map((row, n) => y[n] - predict(row, b));
         const kept = keep.map((n) => res[n]);
         const mad = median(kept.map((r) => Math.abs(r - median(kept)))) * 1.4826;
         const limit = Math.max(3 * mad, 0.25);
         const next = X.map((_, n) => n).filter((n) => Math.abs(res[n]) <= limit);
-        if (next.length === keep.length && next.every((n, i) => n === keep[i])) break;
-        if (next.length < 3) break;
-        keep = next;
+        // Fitted at least once on what the start keeps: its sum of squares is what the lags are chosen by.
+        if (fit && next.length === keep.length && next.every((n, i) => n === keep[i])) break;
+        if (next.length >= 3) keep = next;
         fit = nnls(keep.map((n) => X[n]), keep.map((n) => y[n]));
+        b = fit.b;
+        if (next.length < 3) break;
     }
     return { b: fit.b, keep, sse: fit.sse, error: error(keep.map((n) => X[n]), keep.map((n) => y[n]), fit.b) };
 }

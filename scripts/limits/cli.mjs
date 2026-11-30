@@ -23,6 +23,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { codexDir, codexFiles, codexPlan, readCodex } from './codex.mjs';
+import { setPrices } from './prices.mjs';
 import { limitsDir, readSamples, record } from './samples.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -402,6 +403,8 @@ export async function fitCommand(args, { dir = limitsDir(), claude = claudeDir()
  */
 export async function main(args = [], hooks = {}) {
     const [cmd, ...rest] = args;
+    // The prices stats.usage counts with, from the keepplain file (prices.mjs); none in a copy run as a file of its own.
+    if (hooks.prices && cmd !== 'record') setPrices(await hooks.prices());
     const json = rest.includes('--json');
     // One object a line, as every --json command answers (the desktop app reads them so).
     const print = (value, text) => console.log(json ? JSON.stringify(value) : text);

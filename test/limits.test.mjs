@@ -7,9 +7,17 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { enabled, install, isOurs, planFrom, planOf, recordCommand, recordSample, render, shareDue, shareNow, shareState, status, summary, uninstall } from '../scripts/limits/cli.mjs';
 import { analyze, cut, nnls, report } from '../scripts/limits/fit.mjs';
-import { dollars, modelKey } from '../scripts/limits/prices.mjs';
+import { dollars, modelKey, setPrices } from '../scripts/limits/prices.mjs';
 import { readSamples, record, sample } from '../scripts/limits/samples.mjs';
 import { readRows, transcriptFiles } from '../scripts/limits/tokens.mjs';
+import { PRICES } from '../scripts/lib/prices.mjs';
+import { priceEntry } from '../scripts/local/pricing.mjs';
+
+// The table the keepplain file gives the module (the program's own here: no saved one in a test's home).
+setPrices((model) => {
+    const key = priceEntry(PRICES.models, model);
+    return key === null ? null : { key, price: PRICES.models[key] };
+});
 
 /** A seeded generator for the synthetic work. */
 function random(seed) {
@@ -49,8 +57,8 @@ function week({ weights = { input: 0.25, write: 0.25, read: 0.125, output: 0.25 
 }
 
 test('prices: model ids, the long-prompt tier and fast mode', () => {
-    assert.equal(modelKey('claude-opus-5-5'), 'opus-5.5');
-    assert.equal(modelKey('claude-sonnet-4-5-20250929'), 'sonnet-4.5');
+    assert.equal(modelKey('claude-opus-5-5'), 'claude-opus-5-5');
+    assert.equal(modelKey('claude-sonnet-4-5-20250929'), 'claude-sonnet-4');
     assert.equal(modelKey('gpt-6'), null);
     const d = dollars({ model: 'claude-opus-5-5', input: 1e6, w5: 1e6, w1: 1e6, read: 1e6, output: 1e6, fast: false });
     assert.deepEqual(d, { input: 4, write: 4 * 1.25 + 4 * 2, read: 0.2, output: 20 });
@@ -106,6 +114,39 @@ test('fit: jumps with no work on this computer are left out as use elsewhere', (
     const w = analyze(samples, rows, 'w');
     assert.ok(w.outside + w.outliers >= 4, `left out ${w.outside} + ${w.outliers}`);
     assert.ok(Math.abs(w.m0.dollarsPerPercent - clean.m0.dollarsPerPercent) / clean.m0.dollarsPerPercent < 0.08);
+});
+
+test('fit: two models the plan weighs three times apart, and a few steps of many dollars it hardly counts: one percent as the work costs, those steps dropped', () => {
+    // Opus at a percent per $4 of list price, Fable 5.2 at three times that, mixed within the steps; now and then an
+    // answer of 40M cached tokens the plan counts at a twentieth of its price (the start a fit was pulled by).
+    let seed = 11;
+    const next = () => ((seed = (seed * 1664525 + 1013904223) % 4294967296) / 4294967296);
+    const per = { 'claude-opus-5-5': 1 / 4, 'claude-fable-5-2': 3 / 4 };
+    const [rows, samples] = [[], []];
+    let [used, usd, pct, big] = [0, 0, 0, 0];
+    let at = Date.parse('2026-11-02T08:00:00Z');
+    const reset = Math.floor(at / 1000) + 7 * 86400;
+    for (let i = 0; i < 5000; i++) {
+        at += 20_000 + Math.floor(next() * 40_000);
+        const heavy = i % 300 === 150;
+        const model = heavy || next() >= 0.3 ? 'claude-opus-5-5' : 'claude-fable-5-2';
+        const r = { at, model, input: 20, w5: Math.floor(next() * 4000), w1: 0, read: (heavy ? 40_000_000 : 20_000) + Math.floor(next() * 100_000), output: 100 + Math.floor(next() * 800), fast: false };
+        rows.push(r);
+        const d = dollars(r);
+        const add = (d.input + d.write + d.read + d.output) * per[model] * (heavy ? 0.05 : 1);
+        used += add;
+        if (heavy) big++;
+        else [usd, pct] = [usd + d.input + d.write + d.read + d.output, pct + add];
+        samples.push({ at: at + 300, s: 'abcd1234', h: null, w: [Math.round(used * 10) / 10, reset] });
+    }
+    assert.ok(used < 100);
+    const w = analyze(samples, rows, 'w');
+    // What a percent takes of the work as it mostly is, the heavy steps dropped as far off.
+    assert.ok(Math.abs(w.m0.dollarsPerPercent - usd / pct) / (usd / pct) < 0.1, `1% ≈ $${w.m0.dollarsPerPercent} against $${usd / pct}`);
+    assert.ok(w.outliers >= big * 0.7, `dropped ${w.outliers} of ${big} heavy`);
+    // Fable weighed about three times Opus.
+    const ratio = w.families.weights.fable.relative / w.families.weights.opus.relative;
+    assert.ok(ratio > 2 && ratio < 4, `fable / opus ${ratio}`);
 });
 
 test('fit: the alignment is found when the percent a response shows leaves that response out', () => {

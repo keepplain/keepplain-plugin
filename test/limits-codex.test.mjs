@@ -8,7 +8,15 @@ import { test } from 'node:test';
 import { codexData, render, shareNow, status, summary } from '../scripts/limits/cli.mjs';
 import { codexFiles, codexPlan, readCodex } from '../scripts/limits/codex.mjs';
 import { report } from '../scripts/limits/fit.mjs';
-import { dollars, family, modelKey } from '../scripts/limits/prices.mjs';
+import { dollars, family, modelKey, setPrices } from '../scripts/limits/prices.mjs';
+import { PRICES } from '../scripts/lib/prices.mjs';
+import { priceEntry } from '../scripts/local/pricing.mjs';
+
+// The table the keepplain file gives the module (the program's own here: no saved one in a test's home).
+setPrices((model) => {
+    const key = priceEntry(PRICES.models, model);
+    return key === null ? null : { key, price: PRICES.models[key] };
+});
 
 const T0 = Date.parse('2026-11-03T08:00:00Z');
 const RESET_W = Math.floor(T0 / 1000) + 6 * 86400;
@@ -41,11 +49,12 @@ function rollout(home, day, name, lines) {
     return file;
 }
 
-test('prices: the models Codex runs, older Codex names at their base model, long prompts at the higher rate', () => {
-    assert.equal(modelKey('gpt-6.1-terra'), 'gpt-6.1-terra');
-    assert.equal(modelKey('gpt-5.1-codex-max'), 'gpt-5.1');
-    assert.equal(modelKey('gpt-5-codex-mini'), 'gpt-5-mini');
-    assert.equal(modelKey('gpt-5.3-codex'), 'gpt-5.3-codex');
+test('prices: the models Codex runs by the table\'s entries (the longest key a model\'s starts with), long prompts at the higher rate', () => {
+    assert.equal(modelKey('gpt-6.1-terra'), 'gpt-6-1-terra');
+    assert.equal(modelKey('gpt-5.1-codex-max'), 'gpt-5-1');
+    // As stats.usage prices it (lib/usage.mjs): the table has no gpt-5-mini, so the entry is gpt-5's.
+    assert.equal(modelKey('gpt-5-codex-mini'), 'gpt-5');
+    assert.equal(modelKey('gpt-5.3-codex'), 'gpt-5-3-codex');
     assert.equal(modelKey('gpt-9-nova'), null);
     assert.equal(family('gpt-6-astra'), 'astra');
     assert.equal(family('gpt-5.1-codex-max'), 'gpt-5');

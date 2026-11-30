@@ -2829,10 +2829,22 @@ function sleep(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/** What `keepplain limits` needs from this file: the site request for `share`, and itself in the background. */
+/**
+ * What `keepplain limits` needs from this file: the site request for `share`, itself in the background, and the price table
+ * stats.usage prices with (local/pricing.mjs: the site's, kept here, or the program's own), a model's entry by
+ * lib/usage.mjs's rule.
+ */
 function limitsHooks() {
     return {
         site,
+        prices: async () => {
+            const { priceEntry, priceTable } = await import('./local/pricing.mjs');
+            const { models } = priceTable(credentialsHome());
+            return (model) => {
+                const key = priceEntry(models, model);
+                return key === null ? null : { key, price: models[key] };
+            };
+        },
         send: async (payload) => {
             if (!token) throw notConnected();
             return api('POST', '/api/v1/limits', json(payload), true, 30_000);
