@@ -35,6 +35,14 @@
  *   -32006  the file cannot be blamed (blame.file); data: {why, file, lines?}
  *   -32007  the file changed on the disk since blame.file read it (blame.history: new 30.11.2026); data: {why: "changed",
  *           file}: ask blame.file again
+ *   -32008  (new 30.11.2026) a store of this computer was written by a newer version of KeepPlain than this program;
+ *           data: {store: "local.db" | "tree.db", schema (the file's), reads (this program's)}. This program neither
+ *           empties it nor writes into it (it emptied it, and the newer one emptied it back: the app and the agents'
+ *           plugin are updated apart). Every method that reads the index (search, sessions, tasks, blame.edits,
+ *           blame.history) or writes it (index.run, storage.clear, storage.restore, tasks.decide) answers so; the memory,
+ *           blame.file, storage.usage (without the index's sessions) and the rest go on. Say "This index was written by a
+ *           newer version of KeepPlain: update the app" (index.status says the same in newer). The agents' hooks skip
+ *           their index runs quietly then; `keepplain index` tells the person to update.
  *   -32005  the index of this computer's sessions is not built yet; data: {built: false}. Every method of search,
  *           sessions, tasks and stats answers it until the first index.run is done; index.status says how far it is.
  *
@@ -438,6 +446,9 @@
  *   index.run builds it); bytes, the index file with its journal; run, the last or running run (a run in progress is
  *   also told by notifications from this call on); waiting, the last index.count's answer, null until one came or once
  *   a run ended since (ask again); counting, whether one goes on. Answers at once, index or not.
+ *   newer (new 30.11.2026): {store, schema, reads} | null, a store a newer version of KeepPlain wrote (-32008): built
+ *   false and no counts then for local.db; show "This index was written by a newer version of KeepPlain: update the
+ *   app" and no run button (index.run answers -32008).
  *   upgrade (new 28.11.2026): {from, to, at, sessions_before} | null. An update of the program that changes the index's
  *   schema empties it at the first open (an agent's hook, this server, the agents' `keepplain mcp`): from, the schema it
  *   had; to, this one; at, when it was emptied; sessions_before, how many sessions it held. Whoever opened it starts the
@@ -1509,6 +1520,8 @@ export class Server {
             return answer({ result });
         } catch (e) {
             if (e instanceof RpcError) return answer({ error: { code: e.code, message: e.message, ...(e.data === undefined ? {} : { data: e.data }) } });
+            // A store a newer version of KeepPlain wrote (store.mjs, NewerStore): its own code, for the app to say "update".
+            if (e?.code === 'newer_store') return answer({ error: { code: -32008, message: e.message, data: { store: e.store, schema: e.schema, reads: e.reads } } });
 
             return answer({ error: { code: -32603, message: `KeepPlain could not answer: ${e?.message ?? e}` } });
         }

@@ -34,7 +34,7 @@
  */
 import { existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { packJson, unpackJson } from './store.mjs';
+import { NewerStore, packJson, schemaOf, unpackJson } from './store.mjs';
 
 export const treePath = (home) => join(home, 'tree.db');
 
@@ -49,7 +49,7 @@ export const treePath = (home) => join(home, 'tree.db');
  * and the send read both): the carried copies of intervals the store had go, and carryTree finds an interval by the
  * second.
  */
-const TREE_SCHEMA = 4;
+export const TREE_SCHEMA = 4;
 
 const TABLES = `
 create table if not exists sessions (
@@ -96,19 +96,40 @@ export async function openTree(home, { readonly = false } = {}) {
         db.exec('pragma busy_timeout = 5000');
         return db;
     }
+    // A newer version's store (more columns, other rules): not migrated down nor written by this one (changed 30.11.2026:
+    // its migrations ran on it and set its schema back, and the newer one ran its own again). Read it, readonly.
+    const seen = await schemaOf(file);
+    if (seen !== null && seen > TREE_SCHEMA) throw new NewerStore('tree.db', seen, TREE_SCHEMA);
     const db = new Database(file, { create: true });
     db.exec('pragma busy_timeout = 5000; pragma journal_mode = wal; pragma synchronous = normal; pragma foreign_keys = on;');
-    if (db.query('pragma user_version').get().user_version !== TREE_SCHEMA) {
-        db.exec(TABLES);
-        // From 1: the column added, the facts kept.
-        if (!db.query('pragma table_info(sessions)').all().some((c) => c.name === 'cleared_at')) db.exec('alter table sessions add column cleared_at integer');
-        // From 2: the commits of an interval, not known for those written before (null).
-        if (!db.query('pragma table_info(intervals)').all().some((c) => c.name === 'commits')) db.exec('alter table intervals add column commits text');
-        // From 3: an interval an index carried in (carryTree: its times cut to the second) beside the same one read from
-        // the snapshots (to the millisecond) was the same facts twice: the carried copy goes, with its files.
-        db.exec(`delete from intervals where from_at % 1000 = 0 and to_at % 1000 = 0 and exists (select 1 from intervals o where o.session = intervals.session
-            and o.id != intervals.id and o.from_at / 1000 = intervals.from_at / 1000 and o.to_at / 1000 = intervals.to_at / 1000)`);
-        db.exec(`pragma user_version = ${TREE_SCHEMA}`);
+    const version = db.query('pragma user_version').get().user_version;
+    if (version > TREE_SCHEMA) {
+        db.close();
+        throw new NewerStore('tree.db', version, TREE_SCHEMA);
+    }
+    if (version !== TREE_SCHEMA) {
+        // An older store brought up to date, as a writer: the schema read again under the write lock (another process
+        // may have done it meanwhile, or a newer version taken it: not touched).
+        try {
+            db.transaction(() => {
+                const now = db.query('pragma user_version').get().user_version;
+                if (now === TREE_SCHEMA) return;
+                if (now > TREE_SCHEMA) throw new NewerStore('tree.db', now, TREE_SCHEMA);
+                db.exec(TABLES);
+                // From 1: the column added, the facts kept.
+                if (!db.query('pragma table_info(sessions)').all().some((c) => c.name === 'cleared_at')) db.exec('alter table sessions add column cleared_at integer');
+                // From 2: the commits of an interval, not known for those written before (null).
+                if (!db.query('pragma table_info(intervals)').all().some((c) => c.name === 'commits')) db.exec('alter table intervals add column commits text');
+                // From 3: an interval an index carried in (carryTree: its times cut to the second) beside the same one read from
+                // the snapshots (to the millisecond) was the same facts twice: the carried copy goes, with its files.
+                db.exec(`delete from intervals where from_at % 1000 = 0 and to_at % 1000 = 0 and exists (select 1 from intervals o where o.session = intervals.session
+                    and o.id != intervals.id and o.from_at / 1000 = intervals.from_at / 1000 and o.to_at / 1000 = intervals.to_at / 1000)`);
+                db.exec(`pragma user_version = ${TREE_SCHEMA}`);
+            }).immediate();
+        } catch (e) {
+            db.close();
+            throw e;
+        }
     }
 
     return db;
@@ -124,6 +145,9 @@ export function recordTree(tree, session, got, scan) {
     // Begun as a writer: it reads first, and a transaction that does so is refused at once when another connection holds
     // the write lock (index.mjs, indexSession).
     tree.transaction(() => {
+        // Not into a newer version's store (one that took it while this ran: an update of KeepPlain).
+        const version = tree.query('pragma user_version').get().user_version;
+        if (version > TREE_SCHEMA) throw new NewerStore('tree.db', version, TREE_SCHEMA);
         // A clear holds (changed 30.11.2026, the owner's decision): what the snapshots saw up to it is not written again by
         // a reading, only what they saw after it, an interval that ended later (the session went on). restoreFacts brings
         // it back, at the person's asking.

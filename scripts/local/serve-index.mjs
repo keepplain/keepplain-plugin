@@ -20,7 +20,7 @@ import { startDetached } from '../lib/detached.mjs';
 import { keepDays, localOn, setLocal } from './cli.mjs';
 import { RpcError, WAY } from './rpc.mjs';
 import { visible } from './safety.mjs';
-import { dbPath, indexStateOf, openStore, ranOf, upgradeOf } from './store.mjs';
+import { dbPath, indexStateOf, NewerStore, openStore, ranOf, stillOurs, upgradeOf } from './store.mjs';
 import { chooseTask, groupTasks, taskChoices, withdrawChoice } from './tasks.mjs';
 import { isMessage, isPrompt, sameBlock, transcriptStats } from './viewer.mjs';
 import { priceTable, usageCost } from './pricing.mjs';
@@ -34,8 +34,8 @@ import { sentStateOf } from './serve-builds.mjs';
 let engine = null;
 async function load() {
     if (!engine) {
-        const [{ alive, indexState, upgradeGoing, upgradeStarted }, { search, subagentOf, turnsOf }, { commitFacts }] = await Promise.all([import('./index.mjs'), import('./memory.mjs'), import('./mcp.mjs')]);
-        engine = { alive, indexState, upgradeGoing, upgradeStarted, search, subagentOf, turnsOf, commitFacts };
+        const [{ alive, indexState, newerStore, upgradeGoing, upgradeStarted }, { search, subagentOf, turnsOf }, { commitFacts }] = await Promise.all([import('./index.mjs'), import('./memory.mjs'), import('./mcp.mjs')]);
+        engine = { alive, indexState, newerStore, upgradeGoing, upgradeStarted, search, subagentOf, turnsOf, commitFacts };
     }
 
     return engine;
@@ -94,7 +94,16 @@ export async function heldIndex(s) {
         closeIndex(s);
         return null;
     }
-    if (s.index && s.index.ino === stat.ino) return s.index.db;
+    if (s.index && s.index.ino === stat.ino) {
+        // An update of KeepPlain may have taken it meanwhile (a newer version's schema): not read as this one's.
+        try {
+            stillOurs(s.index.db);
+        } catch (e) {
+            closeIndex(s);
+            throw e;
+        }
+        return s.index.db;
+    }
     closeIndex(s);
     const { db } = await openStore(file);
     s.index = { db, ino: stat.ino, catalog: null };
@@ -142,6 +151,16 @@ export async function indexState(s, db) {
     await load();
 
     return indexStateOf(db, engine.alive);
+}
+
+/** The index as heldIndex holds it, or null when a newer version of KeepPlain wrote it (what reads around it goes on). */
+export async function ourIndex(s) {
+    try {
+        return await heldIndex(s);
+    } catch (e) {
+        if (e?.code === 'newer_store') return null;
+        throw e;
+    }
 }
 
 export function closeIndex(s) {
@@ -368,11 +387,14 @@ export function watchRuns(s, started = null) {
             .then(async (db) => {
                 const said = run?.pid === pid && (run?.status === 'done' || run?.status === 'failed');
                 const ran = !said && pid && db ? ranOf(db, pid) : null;
-                return [ran ? viewOf(ran) : run, await indexState(s, db)];
+                return [ran ? viewOf(ran) : run, await indexState(s, db), db];
             })
-            .catch(() => [run, null])
-            .then(([run, index]) => {
+            .catch(() => [run, null, null])
+            .then(async ([run, index, db]) => {
                 s.notify('index.finished', { run, index });
+                // The index an update emptied while another run went (an older version's, which stopped at it: it is a
+                // newer version's now): read again now, not at the next opening (changed 30.11.2026: it stayed empty).
+                if (db) await readAgainAfterUpdate(s, db).catch(() => null);
                 // A keeping time set while it went (storage.keep left it to the run, or answered busy): a run that got to
                 // its end applied it there. One that did not (it waited in vain, or failed) did not: the time is applied
                 // now, on its own.
@@ -724,7 +746,10 @@ export const INDEX_METHODS = {
     'index.status': {
         run: async (s) => {
             const file = dbPath(s.home);
-            const db = await heldIndex(s);
+            // A store a newer version of KeepPlain wrote: told (newer), the index not read as this one's.
+            await load();
+            const newer = await engine.newerStore(s.home);
+            const db = newer?.store === 'local.db' ? null : await heldIndex(s);
             const counts = db
                 ? db.query('select (select count(*) from sessions) as sessions, (select count(*) from tasks) as tasks, (select count(*) from sessions where maybe_task is not null) as doubts').get()
                 : { sessions: 0, tasks: 0, doubts: 0 };
@@ -736,7 +761,7 @@ export const INDEX_METHODS = {
             const run = starting(s) ?? runView(s.home);
             if (going(run)) watchRuns(s);
 
-            return { enabled: localOn(s.home), built: Boolean(db), ...counts, agents, bytes, run, index: await indexState(s, db), waiting: s.lastCount ?? null, counting: Boolean(s.counting), upgrade };
+            return { enabled: localOn(s.home), built: Boolean(db), ...counts, agents, bytes, run, index: await indexState(s, db), waiting: s.lastCount ?? null, counting: Boolean(s.counting), upgrade, newer };
         },
     },
 
@@ -756,6 +781,9 @@ export const INDEX_METHODS = {
         run: async (s, p) => {
             if (p.rebuild !== undefined && typeof p.rebuild !== 'boolean') throw new RpcError(-32602, 'rebuild is true (read every session again) or false.');
             await load();
+            // Not over a newer version's stores (-32008): the run would stop at once, and a rebuild must not start.
+            const newer = await engine.newerStore(s.home);
+            if (newer) throw new NewerStore(newer.store, newer.schema, newer.reads);
             const now = starting(s) ?? runView(s.home);
             if (going(now) || now?.status === 'starting') {
                 watchRuns(s);

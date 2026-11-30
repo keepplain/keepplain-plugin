@@ -18,7 +18,7 @@ import { context, excerpt, NOTICE, search, attach } from './memory.mjs';
 import { getMemory, KINDS, markTurn, noteOpened, remember, reviseMemory, SCOPES } from './memory-records.mjs';
 import { chatFor } from './memory-settings.mjs';
 import { memoryPath, openMemory, projectArea } from './memory-store.mjs';
-import { dbPath, openStore, upgradeOf } from './store.mjs';
+import { dbPath, openStore, stillOurs, upgradeOf } from './store.mjs';
 import { taskChoices } from './tasks.mjs';
 import { detectStacks } from '../lib/stacks.mjs';
 import { currentHead, projectOf } from '../lib/git.mjs';
@@ -244,7 +244,14 @@ export async function callMemory(home, name, args, { cwd = process.cwd() } = {})
         const facts = commitFacts(args.commit, cwd);
         args = { ...args, ...(facts.agent_sessions?.length ? { agent_sessions: facts.agent_sessions } : {}), subject: args.subject ?? facts.subject ?? undefined };
     }
-    const db = await held(home);
+    let db;
+    try {
+        db = await held(home);
+    } catch (e) {
+        // A newer version of KeepPlain wrote the index: said, and nothing read from it as this one's.
+        if (e?.code === 'newer_store') return error(e.message);
+        throw e;
+    }
     if (!db) return error('The local index of this computer is not built yet: run keepplain index.');
     // The memory (open read-only when it exists and is current) carries the agent's own turn marks and this task's
     // records; the observations and the card need the folder the agent is in. Both tools read, so nothing is written.
@@ -278,7 +285,17 @@ async function held(home) {
     const stat = statSync(file, { throwIfNoEntry: false });
     if (!stat) return null;
     const kept = open.get(file);
-    if (kept && kept.ino === stat.ino) return kept.db;
+    if (kept && kept.ino === stat.ino) {
+        // An update of KeepPlain may have taken it meanwhile (a newer version's schema): not read as this one's.
+        try {
+            stillOurs(kept.db);
+            return kept.db;
+        } catch (e) {
+            kept.db.close();
+            open.delete(file);
+            throw e;
+        }
+    }
     kept?.db.close();
     const opened = await openStore(file);
     open.set(file, { db: opened.db, ino: stat.ino });

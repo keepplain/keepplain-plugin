@@ -16,7 +16,8 @@ import { dbPath, openStore } from './store.mjs';
 export async function usageSizes(home) {
     const n = { sessions: 0, tasks: 0, memory_active: 0, memory_pending: 0 };
     if (existsSync(dbPath(home))) {
-        const opened = await openStore(dbPath(home), { readonly: true });
+        // A newer version's index: its counts not read as this one's.
+        const opened = await openStore(dbPath(home), { readonly: true }).catch((e) => (e?.code === 'newer_store' ? null : Promise.reject(e)));
         if (opened) {
             try {
                 n.sessions = opened.db.query('select count(*) as n from sessions').get().n;

@@ -295,7 +295,11 @@ export async function main(args, { json = false, home = keepplainHome(), Failure
         if (!existsSync(file)) return console.log('The memory holds no records.');
         const { dbPath, openStore } = await import('./store.mjs');
         const db = await openMemory(file);
-        const idx = existsSync(dbPath(home)) ? (await openStore(dbPath(home))).db : null;
+        // A newer version's index: the counts that need it are left out, the records' own steps go on.
+        const idx = existsSync(dbPath(home)) ? await openStore(dbPath(home)).then((o) => o.db, (e) => {
+            if (e?.code === 'newer_store') return null;
+            throw e;
+        }) : null;
         try {
             const expired = expireCandidates(db);
             if (expired.length) console.log(`${expired.length} undecided candidate(s) older than 30 days were archived.`);

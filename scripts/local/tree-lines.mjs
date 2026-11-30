@@ -53,7 +53,18 @@ export async function treeChangeLines(ids, times, { home, indexOn, dir = snapsho
     if (!globalThis.Bun) return null;
     const lines = [];
     const from = new Set();
-    const tree = indexOn ? await openTree(home) : existsSync(treePath(home)) ? await openTree(home, { readonly: true }) : null;
+    // A newer version's store: read, not written (tree-store.mjs, openTree): as with the index off, the snapshots there
+    // are read as before.
+    const readOnly = () => (existsSync(treePath(home)) ? openTree(home, { readonly: true }) : null);
+    let writes = indexOn;
+    const tree = indexOn
+        ? await openTree(home).catch((e) => {
+            if (e?.code !== 'newer_store') throw e;
+            writes = false;
+            return readOnly();
+        })
+        : await readOnly();
+    indexOn = writes;
     try {
         const scan = indexOn ? privacyScan() : null;
         // What the person cleared (Storage) stays gone (changed 30.11.2026): tree.db keeps only what the snapshots saw

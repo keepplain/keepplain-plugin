@@ -128,6 +128,19 @@ export async function main(args, { json = false, home = keepplainHome(), Failure
     const { available, dbPath, openStore, upgradeOf } = await import('./store.mjs');
     const ready = await available();
     if (!ready.ok) throw new Failure(ready.why);
+    // A store a newer version of KeepPlain wrote: nothing read from it as this one's, nothing written into it. An agent's
+    // hook (--session) ends here quietly; the person is told to update.
+    const { newerStore } = await import('./index.mjs');
+    const newer = await newerStore(home);
+
+    if (what === 'status' && newer) {
+        const { indexState } = await import('./index.mjs');
+        return out({ enabled: localOn(home), file: dbPath(home), newer, run: indexState(home), sqlite: ready.version }, newerWords(newer));
+    }
+    if (newer && what !== 'status') {
+        if (option('session')) return out({ newer }, newerWords(newer));
+        throw new Failure(newerWords(newer));
+    }
 
     if (what === 'status') {
         const { indexState } = await import('./index.mjs');
@@ -173,13 +186,27 @@ export async function main(args, { json = false, home = keepplainHome(), Failure
         if (!path) throw new Failure(`No session ${id} of ${agent} on this computer.`);
         sessions = [{ agent, id, path }];
     }
-    const result = await indexAll({ home, sessions, rebuild: args.includes('--rebuild'), wait: wait * 1000, onSession: json ? (s, state) => state.done % 50 === 0 && console.log(JSON.stringify({ event: 'progress', done: state.done, total: state.total })) : null });
+    let result;
+    try {
+        result = await indexAll({ home, sessions, rebuild: args.includes('--rebuild'), wait: wait * 1000, onSession: json ? (s, state) => state.done % 50 === 0 && console.log(JSON.stringify({ event: 'progress', done: state.done, total: state.total })) : null });
+    } catch (e) {
+        // A newer version took the stores while this ran: it stopped there, nothing more written.
+        if (e?.code !== 'newer_store') throw e;
+        result = { newer: { store: e.store, schema: e.schema, reads: e.reads } };
+    }
+    if (result.newer) {
+        if (sessions) return out({ newer: result.newer }, newerWords(result.newer));
+        throw new Failure(newerWords(result.newer));
+    }
     // An agent's hook that met an index an update emptied (store.mjs, upgradeOf) starts the run that reads it all again.
     if (sessions) await startUpgrade(home);
     if (result.busy) return out({ busy: true, ...(result.queued ? { queued: true } : {}) }, result.queued ? 'Another index run is going on; it reads this session when it ends.' : 'Another index run is going on; this one stops here.');
 
     return out(result, `${result.indexed} sessions read, ${result.unchanged} unchanged${result.failed ? `, ${result.failed} failed` : ''}, in ${Math.round(result.ms / 1000)} s.${failedWords(result.failures)}`);
 }
+
+/** A store a newer version wrote ({store, schema, reads}), said to the person: update this one. */
+export const newerWords = (n) => `${n.store} of the local index was written by a newer version of KeepPlain (its schema ${n.schema}; this one reads ${n.reads}). Update KeepPlain to use it: nothing was read into it or taken out of it.`;
 
 /** What the person does about sessions a run could not write, by their kinds (store.mjs, failureKind). */
 function failedWords(kinds) {

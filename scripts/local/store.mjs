@@ -95,7 +95,7 @@
  * A version of the schema below this one's is rebuilt from the sessions' files: the index holds nothing they do not, but
  * the agents' links.
  */
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 /**
@@ -369,24 +369,62 @@ export async function available() {
 }
 
 /**
+ * A store of this computer (local.db, tree.db) written by a newer version of KeepPlain than this one: what it holds is
+ * that version's, and this one neither empties it nor writes into it (changed 30.11.2026: it emptied it, and the newer
+ * one emptied it back, the two taking turns: the app and the agents' plugin are updated apart). {code: "newer_store",
+ * store, schema (the file's), reads (this program's)}; serve answers it -32008.
+ */
+export class NewerStore extends Error {
+    constructor(store, schema, reads) {
+        super(`${store} was written by a newer version of KeepPlain (its schema ${schema}; this one reads ${reads}): update KeepPlain to use it.`);
+        Object.assign(this, { code: 'newer_store', store, schema, reads });
+    }
+}
+
+/** A store's schema (pragma user_version) read without writing: null when there is no such file or it is not one. */
+export async function schemaOf(file) {
+    if (!existsSync(file)) return null;
+    const { Database } = await import('bun:sqlite');
+    let db;
+    try {
+        db = new Database(file, { readonly: true });
+        return db.query('pragma user_version').get().user_version;
+    } catch {
+        return null;
+    } finally {
+        db?.close();
+    }
+}
+
+/** The index held by $db became a newer version's (an update of KeepPlain ran meanwhile): NewerStore, else nothing. */
+export function stillOurs(db) {
+    const version = db.query('pragma user_version').get().user_version;
+    if (version > SCHEMA) throw new NewerStore('local.db', version, SCHEMA);
+}
+
+/**
  * Opens (and makes, or rebuilds when its schema is older) the index at $file. {db, rebuilt}. With $readonly, only an
- * existing index of this schema; null otherwise.
+ * existing index of this schema; null otherwise. An index of a newer schema: NewerStore, nothing written.
  */
 export async function openStore(file, { readonly = false } = {}) {
     const { Database } = await import('bun:sqlite');
     if (readonly) {
+        let db;
         try {
-            const db = new Database(file, { readonly: true });
+            db = new Database(file, { readonly: true });
             db.exec('pragma busy_timeout = 5000');
-            if (db.query('pragma user_version').get().user_version !== SCHEMA) {
-                db.close();
-                return null;
-            }
-            return { db, rebuilt: false };
         } catch {
             return null;
         }
+        const version = db.query('pragma user_version').get().user_version;
+        if (version === SCHEMA) return { db, rebuilt: false };
+        db.close();
+        if (version > SCHEMA) throw new NewerStore('local.db', version, SCHEMA);
+        return null;
     }
+    // A newer version's: not opened for writing at all (setting the journal, the tables of this schema).
+    const seen = await schemaOf(file);
+    if (seen !== null && seen > SCHEMA) throw new NewerStore('local.db', seen, SCHEMA);
     mkdirSync(dirname(file), { recursive: true });
     const db = new Database(file, { create: true });
     // The wait first: setting the journal takes a lock, and another process opening or writing the index at that moment
@@ -394,6 +432,10 @@ export async function openStore(file, { readonly = false } = {}) {
     db.exec('pragma busy_timeout = 5000; pragma journal_mode = wal; pragma synchronous = normal; pragma foreign_keys = on;');
     const version = db.query('pragma user_version').get().user_version;
     let rebuilt = false;
+    if (version > SCHEMA) {
+        db.close();
+        throw new NewerStore('local.db', version, SCHEMA);
+    }
     if (version !== SCHEMA) {
         // What the git snapshots saw, which an index of schema 21 or 22 kept in its tree_changes: into the store that
         // outlives the index (tree-store.mjs) before this one is emptied. The snapshots of many of those sessions are
@@ -408,27 +450,39 @@ export async function openStore(file, { readonly = false } = {}) {
                 tree.close();
             }
         }
-        // Older (or another program's newer) index: dropped and built again from the sessions' files. The agents' links
-        // are in no file of theirs: carried over.
-        db.transaction(() => {
-            const links = keptLinks(db);
-            const before = version !== 0 ? sessionCount(db) : 0;
-            drop(db, [...BUILT, 'session_links', 'app_sessions', 'index_meta']);
-            db.exec(TABLES);
-            const insert = db.query('insert or ignore into session_links (session, client, task, continues, at) values (?, ?, ?, ?, ?)');
-            for (const l of links) insert.run(l.session, l.client ?? null, l.task, l.continues ?? null, l.at ?? 0);
-            // An index of another schema (an update of the program): what it held is to be read again, all of it. Noted
-            // until a run of everything ends (upgradeOf): the process that opened it starts that run (index.mjs,
-            // startUpgrade), and the app is told the index is rebuilt after an update meanwhile.
-            if (version !== 0) {
-                const note = db.query('insert into index_meta (key, value) values (?, ?)');
-                note.run('upgrade', JSON.stringify({ from: version, to: SCHEMA, at: Date.now(), sessions_before: before }));
-            }
-            db.exec(`pragma user_version = ${SCHEMA}`);
-            // A new index has read nothing yet.
-            if (version === 0) unread(db, 'new');
-        })();
-        rebuilt = version !== 0;
+        // Older index: dropped and built again from the sessions' files. The agents' links are in no file of theirs:
+        // carried over. Begun as a writer, and the schema read again under the write lock: another process may have
+        // made it this one's meanwhile (nothing to do), or a newer one's (not touched).
+        let done = false;
+        try {
+            db.transaction(() => {
+                const now = db.query('pragma user_version').get().user_version;
+                if (now === SCHEMA) return;
+                if (now > SCHEMA) throw new NewerStore('local.db', now, SCHEMA);
+                done = true;
+                const links = keptLinks(db);
+                const before = version !== 0 ? sessionCount(db) : 0;
+                drop(db, [...BUILT, 'session_links', 'app_sessions', 'index_meta']);
+                db.exec(TABLES);
+                const insert = db.query('insert or ignore into session_links (session, client, task, continues, at) values (?, ?, ?, ?, ?)');
+                for (const l of links) insert.run(l.session, l.client ?? null, l.task, l.continues ?? null, l.at ?? 0);
+                // An index of another schema (an update of the program): what it held is to be read again, all of it. Noted
+                // until a run of everything ends (upgradeOf): the process that opened it starts that run (index.mjs,
+                // startUpgrade), and the app is told the index is rebuilt after an update meanwhile.
+                if (version !== 0) {
+                    const note = db.query('insert into index_meta (key, value) values (?, ?)');
+                    note.run('upgrade', JSON.stringify({ from: version, to: SCHEMA, at: Date.now(), sessions_before: before }));
+                }
+                db.exec(`pragma user_version = ${SCHEMA}`);
+                // A new index has read nothing yet.
+                if (version === 0) unread(db, 'new');
+            }).immediate();
+        } catch (e) {
+            db.close();
+            throw e;
+        }
+        rebuilt = done && version !== 0;
+        if (!done) db.exec(TABLES);
     } else {
         db.exec(TABLES);
     }
@@ -584,7 +638,8 @@ export async function upgradeOf(dbOrFile) {
     try {
         db = new Database(dbOrFile, { readonly: true });
         const version = db.query('pragma user_version').get().user_version;
-        if (version !== SCHEMA) return version === 0 ? null : { from: version, to: SCHEMA, at: null, sessions_before: sessionCount(db) };
+        // A newer version's index is not this one's to read again.
+        if (version !== SCHEMA) return version === 0 || version > SCHEMA ? null : { from: version, to: SCHEMA, at: null, sessions_before: sessionCount(db) };
         return upgradeNote(db);
     } catch {
         return null;

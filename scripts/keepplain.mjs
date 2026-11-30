@@ -1206,7 +1206,12 @@ async function sessions() {
 async function localBlame() {
     if (!globalThis.Bun || !(await import('./local/cli.mjs')).localOn()) return null;
     const { dbPath, openStore } = await import('./local/store.mjs');
-    const opened = await openStore(dbPath(credentialsHome()), { readonly: true });
+    // A newer version of KeepPlain wrote the index: blame goes on without it, and says why.
+    const opened = await openStore(dbPath(credentialsHome()), { readonly: true }).catch((e) => {
+        if (e?.code !== 'newer_store') throw e;
+        console.error(e.message);
+        return null;
+    });
     if (!opened) return null;
     const [{ blameAnswer }, { blameEdits }, { keepCutoff }] = await Promise.all([import('./local/memory.mjs'), import('./local/blame-edits.mjs'), import('./local/cli.mjs')]);
     const keepFrom = keepCutoff(credentialsHome());

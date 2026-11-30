@@ -30,7 +30,7 @@ import { KEEP_DAYS, keepDays, setKeepDays } from './cli.mjs';
 import { memoryPath } from './memory-store.mjs';
 import { modelName, PRICES_PATH, priceEntry, priceKey, priceOf, priceTable, pricesOnline, refreshPrices, setPricesOnline, usageCost } from './pricing.mjs';
 import { RpcError } from './rpc.mjs';
-import { agentName, catalog, closeIndex, heldIndex, index as builtIndex, program, runUnderway, runView, startRun, watchRuns } from './serve-index.mjs';
+import { agentName, catalog, closeIndex, heldIndex, index as builtIndex, ourIndex, program, runUnderway, runView, startRun, watchRuns } from './serve-index.mjs';
 import { clearIndex, dbPath, openStore } from './store.mjs';
 import { clearedTimes, clearFacts, openTree, restoreFacts, treePath, treeUsage } from './tree-store.mjs';
 import { countsOf, KEYS as USAGE_KEYS, LONG_KEYS, recountDue } from './usage-hours.mjs';
@@ -131,7 +131,8 @@ function tally(map, key, id, bytes, files = 1) {
 export async function storageUsage(s) {
     const t0 = performance.now();
     const home = s.home;
-    const db = await heldIndex(s);
+    // A newer version's index: the files' sizes all the same, its sessions not read as this one's.
+    const db = await ourIndex(s);
     const cat = db ? await catalog(s, db) : { projects: new Map() };
     const projectOf = (key) => (key ? cat.projects.get(key) ?? { key, name: null, root: null, here: false } : null);
     const rows = db
@@ -368,7 +369,7 @@ async function clearTheIndex(s) {
 
 /** What each keeping time would take out of the index now: [{days, sessions, bytes}], days null for everything. */
 async function keepChoices(s) {
-    const db = await heldIndex(s);
+    const db = await ourIndex(s);
     const now = Date.now();
 
     return [null, ...KEEP_DAYS].map((days) => {

@@ -48,7 +48,7 @@ import { snapshotDir, snapshotIntervals } from '../lib/snapshots.mjs';
 import { forgetTree, openTree, recordTree, treeFacts } from './tree-store.mjs';
 import { codexParent, linkSessions, readAppSessions, scratchpadOwner, StartCalls, startCursors, startedByUnnamed } from './children.mjs';
 import { agentOf, chainSubagents, countSubagents, readSubagentLines, slimmedSubagents, subagentFiles, subagentIds, subagentMessages } from '../lib/subagents.mjs';
-import { clearIndex, dbPath, failureKind, kindsOf, openStore, packJson, packTurns, readThrough, runEnded, runStarted, unpackJson, unpackTurns, upgraded, upgradeOf } from './store.mjs';
+import { clearIndex, dbPath, failureKind, kindsOf, openStore, packJson, packTurns, schemaOf, SCHEMA, stillOurs, readThrough, runEnded, runStarted, unpackJson, unpackTurns, upgraded, upgradeOf } from './store.mjs';
 import { groupTasks, taskChoices } from './tasks.mjs';
 import { priceTable } from './pricing.mjs';
 import { HourlyUsage, KEYS as USAGE_KEYS, LONG_KEYS, recountDue } from './usage-hours.mjs';
@@ -208,6 +208,10 @@ export function alive(pid) {
  */
 export async function indexAll({ home, env = process.env, now = Date.now(), sessions = null, limit = Infinity, onSession = null, rebuild = false, wait = 0, again = 0 } = {}) {
     mkdirSync(home, { recursive: true });
+    // A store a newer version of KeepPlain wrote: this one reads nothing into it and empties nothing ({newer}; the agents'
+    // hooks say nothing of it, the terminal and the app tell the person to update).
+    const newer = await newerStore(home);
+    if (newer) return { newer };
     for (let taken = takeLock(home, now), until = Date.now() + wait; !taken; taken = takeLock(home)) {
         if (Date.now() >= until) {
             // A hook's sessions while another run holds the index: left for that run, which reads them at its end
@@ -233,8 +237,17 @@ export async function indexAll({ home, env = process.env, now = Date.now(), sess
     // reads (memory-records.mjs, verifyCitations), and the grouping keeps the person's answers on doubtful tasks
     // (tasks.mjs). It is a file of its own; a session never read into it is left alone.
     const memory = await openMemoryIfAny(home);
-    // What the git snapshots saw, kept beside the index for good (tree-store.mjs): written and read by every run.
-    const tree = await openTree(home);
+    // What the git snapshots saw, kept beside the index for good (tree-store.mjs): written and read by every run. A newer
+    // version's (it took it a moment ago): the run does not begin, the index and the lock let go.
+    let tree;
+    try {
+        tree = await openTree(home);
+    } catch (e) {
+        db.close();
+        memory?.close();
+        releaseLock(home);
+        throw e;
+    }
     const scope = sessions ? 'sessions' : 'all';
     // A run of everything to its end: the sessions it could not write are then all the index lacks (store.mjs, runEnded).
     const whole = !sessions && limit === Infinity;
@@ -318,6 +331,8 @@ export async function indexAll({ home, env = process.env, now = Date.now(), sess
                     counts.indexed++;
                     wrote(s);
                 } catch (e) {
+                    // A newer version took the index or the store meanwhile: the run stops, nothing more written.
+                    if (e?.code === 'newer_store') throw e;
                     failing(s, e);
                 }
             }
@@ -354,6 +369,8 @@ export async function indexAll({ home, env = process.env, now = Date.now(), sess
             counts.removed += pruneIndex(db, late, tree);
             state.removed = counts.removed;
         }
+        // Nothing of the run's end into a newer version's index either.
+        stillOurs(db);
         if (memory) await bindQuotes(db, memory);
         // Which session started which, and the tasks again, with the sessions just read: both are cheap and only now
         // have all of them, whatever order they were read in.
@@ -371,7 +388,7 @@ export async function indexAll({ home, env = process.env, now = Date.now(), sess
         if (!runEnded(db, { failed: failedIds, read: readIds, whole, ran: whole ? end : null })) end.note_unwritten = true;
         say(end);
     } catch (e) {
-        say({ status: 'failed', pid: process.pid, scope, rebuild, started_at: started, error: errorText(e), error_kind: failureKind(e), finished_at: Date.now() });
+        say({ status: 'failed', pid: process.pid, scope, rebuild, started_at: started, error: errorText(e), error_kind: e?.code === 'newer_store' ? 'newer_store' : failureKind(e), finished_at: Date.now() });
         // With the person's yes, for the day's usage report (lib/usage-metrics.mjs): that a run failed, never what failed.
         usageCount(home, 'faults.index_failures');
         throw e;
@@ -389,6 +406,21 @@ export async function indexAll({ home, env = process.env, now = Date.now(), sess
     }
 
     return { ...counts, failures: kindsOf(failedIds), ms: Date.now() - started };
+}
+
+/**
+ * The first of this computer's stores a newer version of KeepPlain wrote (local.db, tree.db: their schema above this
+ * one's), as {store, schema, reads}; null when none is. memory.db is not one: its schema only grows, and a newer file
+ * is used as it is (memory-store.mjs).
+ */
+export async function newerStore(home) {
+    const { TREE_SCHEMA } = await import('./tree-store.mjs');
+    for (const [store, reads] of [['local.db', SCHEMA], ['tree.db', TREE_SCHEMA]]) {
+        const schema = await schemaOf(join(home, store));
+        if (schema !== null && schema > reads) return { store, schema, reads };
+    }
+
+    return null;
 }
 
 /** The sessions agents' hooks left for the run that held the index: a line each, {agent, id, path}. */
@@ -437,6 +469,7 @@ async function readQueued(db, home, { env, now, cutoff, titles, projects, memory
                 read++;
                 wrote(s);
             } catch (e) {
+                if (e?.code === 'newer_store') throw e;
                 failing(s, e);
             }
         }
@@ -502,6 +535,9 @@ export function compact(db) {
 export async function pruneOld({ home, now = Date.now(), wait = 0 } = {}) {
     const cutoff = keepCutoff(home, now);
     if (cutoff === null || !existsSync(dbPath(home))) return { removed: 0, keep_days: keepDays(home), ms: 0 };
+    // A newer version's stores: nothing taken out of them.
+    const newer = await newerStore(home);
+    if (newer) return { newer };
     for (let taken = takeLock(home, now), until = Date.now() + wait; !taken; taken = takeLock(home)) {
         if (Date.now() >= until) return { busy: true };
         await new Promise((resolve) => setTimeout(resolve, 250));
@@ -664,6 +700,8 @@ export async function indexSession(db, s, { stat = statSync(s.path), titles = ne
     // reader takes it for an instant whenever it finds the WAL's header half written (SQLite, walIndexReadHdr). Sessions
     // failed so, "database is locked", here and there in a rebuild while the app's server read Blame (finding 7).
     inStore('local.db', () => db.transaction(() => {
+        // Not into a newer version's index (an update of KeepPlain took it while this ran): read under the write lock.
+        stillOurs(db);
         // The link (parent, root) is the whole index's, made after the run (linkSessions): a session read again keeps it
         // meanwhile, so the lists do not lose it while a run goes.
         const link = db.query('select parent, parent_kind, parent_cursor, root from sessions where id = ?').get(s.id);
