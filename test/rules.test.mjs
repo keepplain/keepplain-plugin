@@ -212,7 +212,10 @@ test('a team block already in the repository is named, so the site leaves it out
 });
 
 test('off on this computer, by the environment, or signed out: nothing asked, nothing added', async () => {
-    assert.equal((await cli(['off'], signedIn)).ok, true);
+    // The words say what off does since M2: the site is not asked; the rules accepted already stay (the memory has them).
+    const off = await cli(['off'], signedIn);
+    assert.equal(off.ok, true);
+    assert.match(off.out, /the site is not asked for them, and nothing new from it waits in the memory\. The rules you accepted already stay in force/);
     assert.equal(await startHook(signedIn), '');
     assert.equal(await startHook({ ...signedIn, KEEPPLAIN_RULES: '0' }), '');
     assert.equal(await startHook(), '');
@@ -220,7 +223,8 @@ test('off on this computer, by the environment, or signed out: nothing asked, no
     assert.equal(requests.filter((r) => r.url.startsWith('/api/v1/rules')).length, 0);
 
     const on = await cli(['on'], signedIn);
-    assert.match(on.out, /Rules are on/);
+    // On: asked hourly; here (Node, no memory store) a session is only told how many, never given the text.
+    assert.match(on.out, /Rules are on: once an hour a session here asks .* Without the KeepPlain program there is no memory here: a session is only told how many there are/);
     await startHook(signedIn);
     await waitFor(() => requests.length === 1);
     await startHook({ ...signedIn, KEEPPLAIN_RULES: '0' });
@@ -228,13 +232,14 @@ test('off on this computer, by the environment, or signed out: nothing asked, no
     assert.equal(await startHook({ ...signedIn, KEEPPLAIN_RULES: '0' }), '');
 });
 
-test('`rules` shows what a session here gets, and why', async () => {
+test('`rules` shows what the site has for this repository, and why; not that a session got it', async () => {
     const shown = await cli([], signedIn);
     assert.equal(shown.ok, true, shown.out);
     assert.match(shown.out, /Stacks found: laravel, php/);
     assert.match(shown.out, /GitHub owner acme: the Acme team's\. Its rules come first\./);
-    assert.match(shown.out, /KeepPlain added 3 rules to this session: Laravel \(1 from Acme, 1 yours\), Everywhere \(1 yours\):/);
-    assert.match(shown.out, /The rules for Laravel come with the prompts they matter for/);
+    assert.match(shown.out, /The site has 3 rules for this repository: Laravel \(1 from Acme, 1 yours\), Everywhere \(1 yours\):/);
+    assert.ok(!shown.out.includes('to this session'), 'since M2 a session gets only the accepted ones');
+    assert.match(shown.out, /Once accepted, the rules for Laravel come with the prompts they matter for/);
     assert.ok(shown.out.includes('- Runs artisan on the host — Run it in the app container.'));
     assert.match(shown.out, /Change them: http:\/\/x\/rules/);
 

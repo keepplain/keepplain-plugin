@@ -9,7 +9,8 @@
  * Every event the agent writes on stdin carries the same fields that matter here: session_id, transcript_path and cwd
  * (Cursor's are conversation_id, transcript_path and workspace_roots: cursorEvent renames them).
  * A hook prints nothing but one JSON object (the Stop hook's suggestion; at the start, a team's rules and what the
- * share auto mode did, and the rules for the session's context), and never fails the session: every error is swallowed.
+ * share auto mode did, and the memory's records in force for the session's context), and never fails the session:
+ * every error is swallowed.
  *
  *   session-start  Claude Code, Cursor and Pi: HEAD at the start of the session, so /keepplain:build can tell which
  *                  commits it made (Codex writes HEAD into the session itself; Cursor's first prompt does this when its
@@ -30,9 +31,9 @@
  *                  auto mode's sync, as at stop, so a turn the agent works on for an hour is not sent only at its end.
  *                  Nothing else, and no snapshot. scripts/tool.mjs runs it without loading the rest of this file.
  *   prompt         the git snapshot; Cursor's hook also notes the prompt and which conversation its workspace is in
- *                  (lib/cursor.mjs), and answers {"continue": true}, since Cursor waits for it. Claude Code, Codex and
- *                  Pi: the repository's stack rules this prompt is about, as additionalContext (lib/rules.mjs,
- *                  rulesForPrompt), matched here so the prompt never leaves the computer; and when the prompt asks
+ *                  (lib/cursor.mjs), and answers {"continue": true}, since Cursor waits for it. A memory agent under
+ *                  Bun: the accepted records this prompt is about, the site's rules among them, as additionalContext
+ *                  (memoryAtPrompt), matched here so the prompt never leaves the computer; and when the prompt asks
  *                  where code came from, one line sending the agent to search_my_work after git (lib/provenance.mjs).
  *
  * Git snapshots (lib/snapshots.mjs) are every agent's but Codex's: at the start, at each prompt and after each answer.

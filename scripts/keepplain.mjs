@@ -28,9 +28,11 @@
  *                                                 they ended (lib/auto.mjs, catchUp), other than the one starting
  *   node keepplain.mjs team-rules-check --cwd=<repository>  what the SessionStart hook runs when a team's rules
  *                                                 in the repository were not checked for a while (lib/team-rules.mjs)
- *   keepplain rules [on|off] [--refresh]      the rules the SessionStart hook adds to sessions in this repository (lib/rules.mjs):
- *                                                 the person's own and their team's for its stacks; on|off for this computer
+ *   keepplain rules [on|off] [--refresh]      the rules the site has for this repository (lib/rules.mjs): the person's own and
+ *                                                 their team's for its stacks, fetched hourly into the memory as candidates (a
+ *                                                 session gets the accepted ones); on|off: the fetch, for this computer
  *   node keepplain.mjs rules-fetch --cwd=<repository>  what the SessionStart hook runs in the background for that
+ *                                                 repository when due: the site's rules into the memory, as candidates
  *   node keepplain.mjs whoami | logout
  *   node keepplain.mjs mcp-call <tool> [--json='{…}' | --stdin]   one call of the KeepPlain library's MCP tools, for agents
  *                                                 that have no MCP of their own (Pi's extension registers the tools and runs this)
@@ -79,7 +81,8 @@
  *     --yes  --agent=claude-code,codex  --auto=off|on|team|push  --mcp=remove|keep
  *     --import-past | --no-import-past  --import-days=N   the one-time import of past sessions (asked in a terminal)
  *     --git-hooks | --no-git-hooks | --no-trailers   this repository's git hooks (lib/githooks.mjs)
- *   keepplain privacy [set --stdin]           the words to hide in every session (privacy.json); set takes a JSON list on stdin
+ *   keepplain privacy [set|check --stdin]     the words to hide in every session (privacy.json); set takes a JSON list on stdin,
+ *                                                 check a text, shown as the check leaves it (nothing kept or sent)
  *   keepplain import-past [start|status|stop|teams|share] the one-time import of this computer's past sessions to your private drafts
  *                                                 (lib/past.mjs): finds them, asks, and sends them in the background, oldest
  *                                                 first, as far as the site's daily allowance goes; the rest go the next days.
@@ -138,7 +141,7 @@ import { continuationChain, continuationOf, leftBehind } from './lib/continuatio
 import { extractTaskKeys } from './lib/grouping.mjs';
 import { readSidecar } from './lib/sidecar.mjs';
 import { PRIVACY_LABELS } from './lib/privacy.mjs';
-import { decodeText, keep, privacyScan, privacySummary, sha256, terms } from './lib/privacy-settings.mjs';
+import { checkText, decodeText, keep, privacyScan, privacySummary, sha256, terms } from './lib/privacy-settings.mjs';
 import { discardPrepared, PREPARED_TTL_MS, prepared, sweepPrepared, writePrepared } from './lib/prepared.mjs';
 import { agentTimes, gitChangeLines, pruneSnapshots, withGitLines } from './lib/snapshots.mjs';
 import { addedFolders, joinSubagents, largestSubagents, RUNNING_MS, SubagentLinks, slimLine } from './lib/slim.mjs';
@@ -147,7 +150,7 @@ import { readerCurrent, readerSessions, reads } from './lib/readers/index.mjs';
 import { agentOfSession, allSessions, describeSession, folderSessions, lastSent, markSent, sentAt, sentUrl, sessionCwd, sessionPath } from './lib/sessions.mjs';
 import { shellFolders } from './lib/shellfolders.mjs';
 import { changesSince, checkRules, saveRulesState } from './lib/team-rules.mjs';
-import { fetchRules, repositoryFacts, rulesEntry, rulesOn, setRulesOn, summary as rulesSummary } from './lib/rules.mjs';
+import { fetchRules, repositoryFacts, rulesEntry, rulesOn, setRulesOn, siteSummary as rulesSiteSummary } from './lib/rules.mjs';
 import { addNotice, editPullRequest, findPullRequest, ghProblem, markShareChecked, readmeFile, readText, rememberAuto, withPrBlock, withReadmeBlock } from './lib/share.mjs';
 import { UsageCounter } from './lib/usage.mjs';
 import { agentOf as agentOfFile, chainSubagents, countSubagents, readSubagentLines, slimmedSubagents, subagentBytes, subagentIds, subagentMessages } from './lib/subagents.mjs';
@@ -300,7 +303,7 @@ function help() {
         ['limits install|status|fit|share|uninstall', "what your Claude plan's usage limits are made of, measured here"],
         ['use <build> [--as=skill|rule|prompt]', "a published Build's playbook for this repository"],
         ['use --team=<team> --stack=<stack>', "a team's rules for a stack"],
-        ['rules [on|off] [--refresh]', 'the rules your sessions here get, or stop them on this computer'],
+        ['rules [on|off] [--refresh]', 'the rules the site has for this repository, which wait in the memory for you to accept them; off stops asking the site on this computer'],
         ['share [build] [--pr] [--readme]', 'a published Build in its pull request or the README'],
         ['share auto [on|off]', 'attach published Builds to their pull requests by itself'],
         ['preview [session-id]', 'what would be sent, and where'],
@@ -320,7 +323,7 @@ function help() {
         ['usage [show|on|off|forget]', 'a short daily report of how KeepPlain is used, only if you turn it on (asked at the keyboard): show says exactly what goes, forget also asks the site to delete what was sent'],
         ['handoff [agent] [--open]', "a brief of this session for another agent here: in the clipboard and a file, with the command to start it"],
         ['handoff on|off|<percent>', 'the offer to continue elsewhere when a limit passes the percent (90 by default)'],
-        ['privacy', 'the words hidden in every session'],
+        ['privacy [check --stdin]', 'the words hidden in every session; check shows what the check hides in a text'],
         ['update [version]', 'update to the latest release (the installed keepplain only)'],
         ['version', 'the version of keepplain'],
         ['help', 'this list'],
@@ -1544,20 +1547,27 @@ async function rulesFetch() {
 }
 
 /**
- * `keepplain rules` (KeepPlain plan: personal rules, stage 37): what the sessions in this repository get at their
- * start, and why: its stacks, whose repository it is, the text. `--refresh` asks the site now instead of using what the
- * last fetch kept; `on` and `off` switch it for this computer. The rules themselves change on the site only.
+ * `keepplain rules` (KeepPlain plan: personal rules, stage 37; M2): the rules the site has for this repository, and why
+ * those: its stacks, whose repository it is, the text. Since M2 they do not go into sessions from here: the hourly
+ * fetch (rules-fetch) puts them into the memory as candidates, and a session gets the ones the person accepted.
+ * `--refresh` asks the site now instead of using what the last fetch kept; `on` and `off` switch the fetch for this
+ * computer (the rules accepted already stay in force: the memory has them). The rules themselves change on the site only.
  */
 async function rules(mode) {
     if (JSON_OUT && (mode === 'on' || mode === 'off' || !mode)) {
         if (mode) setRulesOn(site, mode === 'on');
         return emit({ rules: rulesOn(site) });
     }
+    // Where the rules go: the memory, which only the installed program has (Bun's SQLite); without it a session is told
+    // how many there are (hooks.mjs, rulesPointer), never the text.
+    const waiting = globalThis.Bun
+        ? `New and changed ones wait in the memory for your decision (${run('memory review')}); a session gets only the ones you accept.`
+        : 'Without the KeepPlain program there is no memory here: a session is only told how many there are, and gets them once the program is installed and you accept them.';
     if (mode === 'on' || mode === 'off') {
         setRulesOn(site, mode === 'on');
         console.log(mode === 'on'
-            ? 'Rules are on: each session starts with your rules for its repository\'s stacks, and your team\'s where the team turns that on.'
-            : `Rules are off on this computer: sessions start without them. ${run('rules')} on turns them back on.`);
+            ? `Rules are on: once an hour a session here asks ${site} for your rules for its repository's stacks, and your team's where the team turns that on. ${waiting}`
+            : `Rules are off on this computer: the site is not asked for them, and nothing new from it waits in the memory. The rules you accepted already stay in force; archive one in the memory to stop it. ${run('rules')} on turns them back on.`);
         return;
     }
     if (mode) throw new Failure(`${run('rules')} takes on or off, or nothing to show the rules here.`);
@@ -1582,25 +1592,25 @@ async function rules(mode) {
     if (team) {
         console.log(team.applies
             ? `GitHub owner ${facts.owner}: the ${team.name} team's. Its rules come first.`
-            : `GitHub owner ${facts.owner}: the ${team.name} team's. The team does not add its rules to sessions (an owner or admin turns it on in its settings, Team rules); ${run('use')} --team=${team.slug} writes them into a file instead.`);
+            : `GitHub owner ${facts.owner}: the ${team.name} team's. The team does not give its rules to its members' sessions (an owner or admin turns it on in its settings, Team rules); ${run('use')} --team=${team.slug} writes them into a file instead.`);
     }
     for (const section of entry?.sections ?? []) {
-        if (section.in_repository) console.log(`The ${team?.name ?? 'team'} rules for ${section.label} are in this repository's own files already: not added again.`);
+        if (section.in_repository) console.log(`The ${team?.name ?? 'team'} rules for ${section.label} are in this repository's own files already: not given again.`);
     }
     if (entry?.off) {
-        console.log(`\nRules are turned off for your account on the site: no session of yours gets any. Turn them on at ${site}/rules`);
+        console.log(`\nRules are turned off for your account on the site: it gives none, so nothing new from it waits in the memory. Turn them on at ${site}/rules`);
     } else if (!(entry?.full ?? entry?.text)) {
         console.log(`\nNo rules for these stacks yet. Add yours from your sessions: ${site}/rules`);
     } else {
-        console.log(`\n${rulesSummary(entry)}:\n`);
+        console.log(`\n${rulesSiteSummary(entry)}:\n`);
         // Every rule here: the ones for every session, and the stack's, which come with the prompts they matter for.
         console.log((entry.full ?? entry.text).trimEnd());
         if (Array.isArray(entry.matched) && entry.matched.length) console.log(`
-The rules for ${[...new Set(entry.matched.map((r) => r.label))].join(', ')} come with the prompts they matter for, matched on this computer; the rules for every session, at the start.`);
+Once accepted, the rules for ${[...new Set(entry.matched.map((r) => r.label))].join(', ')} come with the prompts they matter for, matched on this computer; the rules for every session, at the start.`);
         console.log(`\nChange them: ${entry.url ?? `${site}/rules`}`);
     }
-    if (!rulesOn(site)) console.log(`\nRules are off on this computer: ${run('rules')} on turns them on.`);
-    else console.log(`\nA session here gets them at its start; a change on the site reaches the sessions within the hour. To stop: ${run('rules')} off`);
+    if (!rulesOn(site)) console.log(`\nRules are off on this computer: the site is not asked for them. ${run('rules')} on turns them on.`);
+    else console.log(`\n${waiting} A change on the site is asked for within the hour. To stop asking the site: ${run('rules')} off`);
 }
 
 /**
@@ -2748,6 +2758,7 @@ function statusJson(agentStatus) {
  */
 async function privacyWords(action) {
     const file = join(credentialsHome(), 'privacy.json');
+    if (action === 'check') return privacyCheck();
     if (action === 'set') {
         let words;
         try {
@@ -2766,12 +2777,31 @@ async function privacyWords(action) {
         }
         const redact = [...new Set(words.map((w) => w.trim()).filter(Boolean))];
         writePrivate(file, JSON.stringify({ ...(settings && typeof settings === 'object' && !Array.isArray(settings) ? settings : {}), redact }, null, 2) + '\n');
-    } else if (action) throw new Failure('Use: privacy, or privacy set --stdin with a JSON list of words.');
+    } else if (action) throw new Failure('Use: privacy, privacy set --stdin with a JSON list of words, or privacy check --stdin with a text.');
 
     const words = terms();
     if (JSON_OUT) return emit({ file, words });
     console.log(words.length ? `Hidden in every session as [REDACTED:TERM]: ${words.join(', ')}` : 'No words to hide in every session.');
     console.log(`They are kept in ${file} as {"redact": [...]}.`);
+}
+
+/**
+ * `keepplain privacy check --stdin`: the text on stdin as a session's check leaves it (lib/privacy-settings.mjs,
+ * checkText), and what it found by kind. Taken on stdin only, never as an argument: a command line is seen by every
+ * process of the computer. Nothing is written and nothing is sent.
+ */
+async function privacyCheck() {
+    if (!args.includes('--stdin')) throw new Failure('privacy check takes the text on stdin: privacy check --stdin.');
+    const checked = checkText(await readAll(process.stdin));
+    if (JSON_OUT) return emit(checked);
+    console.log(checked.text);
+    console.log(`\n${checked.found.length || checked.paths ? 'Hidden:' : 'Nothing to hide found: no keys, tokens or addresses it recognises, and none of your words.'}`);
+    for (const k of checked.found) {
+        const kept = k.kept ? `, ${k.kept} kept as ${k.kept === 1 ? 'it is' : 'they are'}, as you chose` : '';
+        console.log(`  ${k.label}: ${k.count} ${k.count === 1 ? 'place' : 'places'}${k.values !== k.count ? ` (${k.values} different)` : ''}${kept}`);
+    }
+    if (checked.paths) console.log(`  ${checked.paths} path${checked.paths === 1 ? '' : 's'} with your user name: ~ instead`);
+    console.log(`Words to hide: ${checked.words}. The check ran on this computer; the text was not kept or sent.`);
 }
 
 /**

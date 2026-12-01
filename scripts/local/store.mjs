@@ -285,6 +285,9 @@ create table if not exists changes (
 create index if not exists changes_value on changes(kind, value);
 create index if not exists changes_project on changes(project, kind, value);
 create index if not exists changes_session on changes(session);
+-- The different files a session changed, for a page of sessions.list (files_changed) read from the index alone: 60 ms a
+-- page without it. Made at the first opening of an index that has not got it: the schema is the same.
+create index if not exists changes_files on changes(session, kind, value);
 create table if not exists tree_changes (
     id integer primary key,
     session text not null references sessions(id) on delete cascade,

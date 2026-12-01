@@ -20,7 +20,7 @@ import { required } from '../lib/programs.mjs';
 import { keepCutoff } from './cli.mjs';
 import { RpcError } from './rpc.mjs';
 import { visible } from './safety.mjs';
-import { agentName, catalog, index, indexState, runView } from './serve-index.mjs';
+import { agentName, catalog, changeTurns, index, indexState, outsideChange, runView } from './serve-index.mjs';
 import { agentOfSession, sessionPath } from '../lib/sessions.mjs';
 
 const run = promisify(execFile);
@@ -448,8 +448,16 @@ export const BLAME_METHODS = {
                 // Whether the file is in a git repository (Blame can tell of it); null where it is not on this disk.
                 return { ...f, by_session: Boolean(f.by_session), by_command: Boolean(f.by_command), file: there, repository: there ? Boolean(fileRepository(there)) : null };
             });
+            // The files it changed outside its folders, their paths hidden ("…/x"): no row of changes has them, its turns
+            // do (the session's own and its subagents'); a file both changed, once, as the session's.
+            const outside = new Map();
+            for (const { agent, t } of changeTurns(db, id)) {
+                if (!outsideChange(t.change)) continue;
+                const key = `${t.change.root ?? ''}/${t.change.path}`;
+                if (!outside.has(key) || (!agent && outside.get(key).subagent)) outside.set(key, { path: visible(t.change.root ? `${t.change.root}/${t.change.path}` : t.change.path), ...(agent ? { subagent: agent } : {}) });
+            }
 
-            return { session_id: id, files };
+            return { session_id: id, files, outside: [...outside.values()] };
         },
     },
 };

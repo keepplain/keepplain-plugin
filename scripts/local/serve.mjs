@@ -170,7 +170,13 @@
  *   is its repository's); here: whether root is on this computer. Pass key wherever a method takes project.
  * SessionItem: {id, agent, agent_name, title|null, title_from: agent|prompt|message|scheduled|null, project:
  *   IndexProject|null, cwd|null, started_at, ended_at, at, turns, prompts, messages, task: {id, title}|null, task_link,
- *   doubt: {task, title, score}|null}.
+ *   doubt: {task, title, score}|null, first_prompt_title|null, files_changed, tokens}. New 1.12.2026 (sessions.list, its
+ *   trees too): first_prompt_title, the first line of the person's first prompt that says something, the person's own
+ *   words, never a summary: not "[image]" and the like (what brackets hold is left out), not a /command, not one word,
+ *   not a bare link, cut at 120 characters; null when no line of it does, or when the session began with another
+ *   session's message or a scheduled run (its later prompts are not looked at: the index keeps the first). files_changed:
+ *   how many different files its changes name, its subagents' with them (as sessions.files lists them); tokens: what
+ *   its usage counted, subagents' with it (sessions.get's tokens.total).
  *   agent: claude-code, codex, cursor, pi, antigravity or a reader's id; agent_name to show. title: the agent's own name
  *   for the session (title_from agent), else the viewer's title: the first line of its first prompt (prompt; a stop
  *   before it is none), in a session another one ran the first message it was sent (message), else a scheduled task's
@@ -328,17 +334,24 @@
  *
  * sessions.projects {} → {projects: [IndexProject & {sessions, tasks, last_at}]}: the projects the index has sessions
  *   of, the last active first. A session in no project (a scratch folder, the home folder) is in no list by project.
- * sessions.list {project?: key, agent?: agent | [agent], since?: time, until?: time, task?: id, limit?: 1..500 (default
- *   100), offset?: 0..} → {sessions: [SessionItem], total}. Newest first (by at); since and until (an ISO time or
- *   milliseconds) bound at, until excluded. Without filters, every session of the index: there is no limit of days. A
- *   session indexed while the person scrolls comes first and moves the rest down by one; total says how many there are.
+ * sessions.list {project?: key, agent?: agent | [agent], since?: time, until?: time, task?: id, sort?: "active" |
+ *   "started" | "prompts", query?: text, limit?: 1..500 (default 100), offset?: 0..} → {sessions: [SessionItem], total,
+ *   found}. Newest first (by at); since and until (an ISO time or milliseconds) bound at, until excluded. Without
+ *   filters, every session of the index: there is no limit of days. A session indexed while the person scrolls comes
+ *   first and moves the rest down by one; total says how many there are. New 1.12.2026: sort, what the list is ordered
+ *   by, the most first: active (its last activity, at: the default, as before), started (when it began), prompts (how
+ *   many prompts of the person's); ties by at. query: the sessions whose title as the list shows it (title, its first
+ *   prompt's first line, first_prompt_title), task's title, or project's name or folder holds it, any case of any
+ *   letters; limit and offset page what it takes. total: how many sessions the other filters take; found: how many of
+ *   them the query takes too (total without one): "found of total".
  * sessions.list {…the same, tree: true} → {sessions: [Tree], total, found}. Each session under the one that started it,
  *   in one answer: the list to draw with children folded under their parent and unfolded in place. The filters choose
  *   sessions as above; each chosen one comes in its tree (the session at its top in the index, and everything between):
  *   a child the filters take whose parent they do not take comes under that parent all the same, the parent marked
  *   matched false (draw it dimmed: "found inside"). Tree: SessionItem & {matched: whether the filters take it, nested:
  *   [Tree] (its children that are shown: those the filters take and those above one they take), oldest started first}.
- *   Trees come newest first by the latest at of the sessions in it the filters take; limit and offset count trees (a
+ *   Trees come by their top session's own key of sort (changed 1.12.2026: by the latest at of the sessions in a tree
+ *   the filters take, whatever was asked); query chooses sessions as the filters do; limit and offset count trees (a
  *   page never cuts one: all of a tree's shown sessions come with it); total: how many trees, found: how many sessions
  *   the filters take. Fold by SessionItem.children (all its children in the index) and nested (those shown): a parent
  *   with children 3 and nested 1 under a filter has two more that the filters did not take. A session whose parent is
@@ -428,6 +441,42 @@
  *   end, up to 400 turns past limit; it also ends early once its text passes 2 million characters. next_cursor, passed as
  *   cursor, is the part below; before, passed as before, the part above. To open at a search hit, cursor =
  *   excerpt.cursor, and the turn whose cursor it is holds the words. -32002 for an unknown id.
+ * sessions.turns {id, kind: "prompt", cursor?: n, limit?: 1..500 (default 100)} → {session_id, total, turns: [Turn &
+ *   {cursor, prompt: n}], next_cursor: n|null} (new 1.12.2026): the person's prompts alone, each whole (every line of
+ *   it, as the Turn has it), with its place and its number (the n of sessions.get's prompts); not the messages other
+ *   sessions sent. total: how many prompts the session has; those from cursor on (a turn's place, default 0), limit of
+ *   them, fewer once their text passes 2 million characters (one at least); next_cursor, passed as cursor, the next
+ *   ones. before is refused with kind.
+ * sessions.find {id, query: text (1..200), cursor?: n, limit?: 1..500 (default 50)} → {session_id, total, items:
+ *   [{cursor, in: "prompt"|"message"|"reply"|"call"|"output", offset, excerpt, mark: [start, end], rewound?: true}],
+ *   next_cursor: n|null} (new 1.12.2026): the session's turns whose text holds query, in any case of any letters (as
+ *   it is, not by words: "логин" finds "ЛОГИНА"), in order. A turn once, at its first match: cursor its place (open
+ *   it: sessions.turns {id, cursor}), offset the match's place in its text, excerpt the text around it on one line (an
+ *   ellipsis where it goes on) and mark where in excerpt the match is, to mark it. in: the person's prompt, another
+ *   session's message, the agent's reply, its call (the tool and its input), what a tool gave back (a change's diff
+ *   too). rewound: the turn a continued session copied. total: how many turns hold it; the items from cursor on, limit
+ *   of them; next_cursor, passed as cursor, the next ones. The session's own turns, not its subagents'. From the index
+ *   alone, no model. -32002 for an unknown id.
+ * sessions.calls {id, failed?: true|false, cursor?: n, limit?: 1..500 (default 100)} → {session_id, calls, failed,
+ *   items: [{cursor, tool, summary, failed, at, result_cursor: n|null, output_head: text|null, no_output?: true,
+ *   rewound?: true}], next_cursor: n|null} (new 1.12.2026): the agent's calls of tools in order, each with its result
+ *   as the viewer pairs them (the results answer the calls in order within a run of tool turns: calls made at once
+ *   too). calls and failed: how many there are, and how many failed (its result flagged tool_error), in the whole
+ *   session. failed true: the failed ones alone. summary: what the call did on one line, up to 200 characters: a shell
+ *   call's command as typed, another's file, pattern, address or task from its input, else its input; output_head: the
+ *   first 300 characters of its result (an edit's: its diff), null with none; no_output: its result had nothing to
+ *   read. cursor its turn, result_cursor its result's. The items from cursor on, limit of them; next_cursor, passed as
+ *   cursor, the next ones. The session's own calls, not its subagents' (sessions.subagent). -32002 for an unknown id.
+ * sessions.changes {id, limit?: 1..500 (default 100), offset?: 0..} → {session_id, total, changes: [{cursor, path,
+ *   root?, dir?, op, additions, deletions, diff: text|null, truncated?: true, withheld?: sensitive|generated|limit,
+ *   outside?: true, subagent?: id, sub_cursor?: n, by_command?: true, at}], next_offset: n|null} (new 1.12.2026): every
+ *   change of a file the session made, in its order, each with its diff as the index keeps it: its own turns' (not
+ *   those a continued session copied), its subagents' (cursor: the session's turn that started the subagent,
+ *   sub_cursor its own turn: sessions.subagent), and what the git snapshots saw a command of the agent's write
+ *   (by_command, path from its repository's root, dir that root; cursor the command's turn). outside: a file outside
+ *   the session's folders, its path hidden ("…/notes.md"). diff null: none kept (withheld says why); truncated: a part
+ *   of it, as the index kept it or cut here at 200,000 characters. An answer stops growing once its diffs pass 2
+ *   million characters (one change at least): next_offset, passed as offset, the rest. -32002 for an unknown id.
  *
  * tasks.list {project?: key, limit?: 1..500 (default 100), offset?: 0..} → {tasks: [TaskItem & {recent:
  *   [SessionItem]}], total}: every task (of a project, or of all), the last active first, each with its three newest
@@ -627,6 +676,13 @@
  *   Changed on 28.11.2026: usd is by the rule above (it was cache writes as input, one price a model), price is the whole
  *   entry (it was {input, cache_read, output}, the same keys still there), and cache_write_5m, cache_write_1h,
  *   long_tokens, notes, price_key, price_entry, prices (with failed) and recount_waiting are new; nothing was taken away.
+ *   Also (new 1.12.2026) kinds: [{kind, tokens, usd}], the period's spend by kind of token, always these six in this
+ *   order: input, cache_write_5m, cache_write_1h, cache_write_unknown (the cache written for a time the agent did not
+ *   say: priced as five minutes', with the note cache_ttl_unknown where the hour costs more), cache_read, output. Priced
+ *   by the same table and rules as total (the long-context part of each kind at its upper price), so their tokens add
+ *   up to total.tokens and their usd to total.usd (to a millionth of a dollar); a model with no price gives its tokens
+ *   and no cost (usd null: none of the kind's tokens priced; 0: no tokens of it). And days[].sessions: how many
+ *   sessions spent tokens in that day (one with calls on two days counts on both).
  * stats.prices {} → {prices: PriceSource, online, url: what is asked | null, asking}. Where the price table is from. The
  *   site is asked (GET <site>/api/v1/pricing) by this server only: shortly after its start and every three hours while it
  *   runs, never more than once an hour, in the background (nothing waits for it); the index runs and the agents' hooks
@@ -911,8 +967,34 @@
  *   name}], file: absolute path|null, repository: true|false|null}]}: the files the session changed, in the order it
  *   first did; path from the root of the repository the file is in (changed 30.11.2026, as changes.recent), file where
  *   it was edited; repository (new 30.11.2026), whether that file is in a git repository (false: Blame cannot tell of
- *   it, show it without the way into Blame; null: not on this disk).
+ *   it, show it without the way into Blame; null: not on this disk). Also (new 1.12.2026) outside: [{path, subagent?:
+ *   id}], the files it changed outside its folders, their paths hidden ("…/notes.md"), from its turns and its
+ *   subagents' (subagent: only a subagent changed it). files and outside together are the files the session changed:
+ *   the head counts files.length + outside.length, from this one answer. sessions.get's stats.files counts the changes
+ *   of the turns (outside ones too), so not what the git snapshots saw a command write: those are in files
+ *   (by_command), and the two numbers differ by them.
  *   -32002 for an unknown id.
+ *
+ * ── Settings: the privacy check on a text, the site's rules (new 1.12.2026; serve-settings.mjs) ─────────────────────
+ * Both read what is on this computer: nothing is written, nothing is asked of the site, no index is needed.
+ * privacy.check {text: up to 200,000 characters} → {text, found: [{type, label, count, values, kept}], paths, words}:
+ *   the text as the check a session gets leaves it (lib/privacy-settings.mjs, privacyScan: the person's words to hide
+ *   from privacy.json, the user name, the values kept by --keep), for "Try it on a text" beside the list of words.
+ *   found, by kind (type as [REDACTED:<type>] names it, label in words: "GitHub token"): count the places, values how
+ *   many different ones, kept the places left as they are, as the person chose (kept.json); never a value. paths: home
+ *   folders shortened to ~; words: how many words to hide there are. The text is not kept and does not leave the
+ *   computer; `keepplain privacy check --stdin [--json]` is the same. -32602 for a text that is not one or is longer; a
+ *   privacy.json that cannot be read answers -32603 with what is wrong in it (a session would not be sent either).
+ * rules.status {} → {on, off_by: "computer"|"environment"|null, site, checked_at, repositories: [{root, stacks, owner,
+ *   rules, sections: [{scope: personal|team, stack, label, rules}], team: {name, slug, applies}|null, off_on_site,
+ *   checked_at}]}: the rules the site gave for the repositories of this computer, from what the last fetch of each kept
+ *   (rules.json; the hourly fetch at a session's start, or `keepplain rules --refresh`), the latest check first.
+ *   rules: how many the site has for that repository (each goes into the memory as a candidate; a session gets the
+ *   accepted ones); sections: by stack and whose (only those with rules); team: the GitHub owner's team, applies
+ *   false when the team gives its rules to no session; off_on_site: the person turned rules off for their account on
+ *   the site (it gives none). checked_at: when the site was last asked, of the repository and of all. on: whether the
+ *   site is asked on this computer (`keepplain rules on|off`, or KEEPPLAIN_RULES=0: off_by environment). A repository
+ *   not seen for 30 days is dropped from rules.json, and its entry with it. Of this site (the server's) only.
  *
  * ── Notifications ────────────────────────────────────────────────────────────────────────────────────────────────────
  * index.progress {run: Run}: a run going on did more, at most twice a second; listing, then running with done of total.
@@ -992,6 +1074,7 @@ import { agentName, closeIndex, heldIndex, INDEX_METHODS, stopWatching } from '.
 import { askPricesWhileServing, pruneAtStart, STORAGE_METHODS, stopAskingPrices } from './serve-storage.mjs';
 import { BUILD_METHODS, buildsWhileServing, stopBuilds } from './serve-builds.mjs';
 import { BLAME_METHODS } from './serve-blame.mjs';
+import { SETTINGS_METHODS } from './serve-settings.mjs';
 import { countMethod, noteApp, stopUsage, USAGE_METHODS, usageWhileServing } from './serve-usage.mjs';
 
 export { RpcError, WAY };
@@ -1383,6 +1466,9 @@ export const METHODS = {
 
     // Blame: the edit behind each line, and the files agents changed: serve-blame.mjs.
     ...BLAME_METHODS,
+
+    // Settings: the privacy check tried on a text, and the rules the site gave: serve-settings.mjs.
+    ...SETTINGS_METHODS,
 };
 
 /**

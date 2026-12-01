@@ -1,7 +1,11 @@
 /**
  * Rules in every session (KeepPlain plan: personal rules, stage 37). The person's own rules from KeepPlain, and in
- * a team's repository the team's when the team turns that on, go into the session's context at its start: the
- * agent reads them like a CLAUDE.md, and nothing is written into the repository.
+ * a team's repository the team's when the team turns that on. Since M2 they do not go into a session from here: the
+ * fetch writes them into the memory store as candidates (rules-fetch, scripts/local ingestSiteRules), and a session
+ * gets the ones the person accepted, through the memory (the agent reads them like a CLAUDE.md, and nothing is written
+ * into the repository). An agent with no memory store is told how many wait (hooks.mjs, rulesPointer), never the text.
+ * What this file still says of the context at the start and at a prompt (rulesAtSessionStart, rulesForPrompt) is how
+ * it went before M2.
  *
  * Which rules: the repository's stacks, found here from its manifests (lib/stacks.mjs), and its owner on GitHub, which
  * tells the site whether it is one of the person's teams'. Only those names leave the computer, with the names of the
@@ -179,8 +183,8 @@ export function rulesForPrompt(site, root, sessionId, prompt, dir = home(), now 
     return ['## KeepPlain rules for this task', 'Where coding agents went wrong before on work like this. Keep to them; this repository\'s own instructions and the user\'s requests come first.', ...lines].join('\n') + '\n';
 }
 
-/** "KeepPlain added 5 rules to this session: Laravel (3 yours, 2 from Acme)". */
-export function summary(entry) {
+/** An entry's rules by stack and whose: "Laravel (3 yours, 2 from Acme), Everywhere (1 yours)". */
+function bySection(entry) {
     const stacks = new Map();
     for (const s of entry.sections ?? []) {
         if (!s.rules) continue;
@@ -188,9 +192,22 @@ export function summary(entry) {
         parts.push(s.scope === 'team' ? `${s.rules} from ${entry.team?.name ?? 'the team'}` : `${s.rules} yours`);
         stacks.set(s.label, parts);
     }
-    const listed = [...stacks].map(([label, parts]) => `${label} (${parts.join(', ')})`).join(', ');
+
+    return [...stacks].map(([label, parts]) => `${label} (${parts.join(', ')})`).join(', ');
+}
+
+/** "KeepPlain added 5 rules to this session: Laravel (3 yours, 2 from Acme)". */
+export function summary(entry) {
+    const listed = bySection(entry);
 
     return `KeepPlain added ${entry.rules} ${entry.rules === 1 ? 'rule' : 'rules'} to this session${listed ? `: ${listed}` : ''}`;
+}
+
+/** What the last fetch brought for a repository (`keepplain rules`): "The site has 5 rules for this repository: Laravel (3 yours, 2 from Acme)". */
+export function siteSummary(entry) {
+    const listed = bySection(entry);
+
+    return `The site has ${entry.rules} ${entry.rules === 1 ? 'rule' : 'rules'} for this repository${listed ? `: ${listed}` : ''}`;
 }
 
 /**

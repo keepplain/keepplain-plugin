@@ -468,6 +468,43 @@ function spend(t) {
 }
 
 /**
+ * The spend by kind of token (stats.usage, kinds): the six kinds, the cache written for an unknown time apart, each with
+ * its tokens and what they cost by the same table and rules as the whole ($sums: the rows summed by model and long
+ * threshold). The cost is linear in the counts, so each kind is priced alone (the long-context part of it too) and the
+ * kinds add up to the whole. Of the models with no price, the tokens are counted and the cost is not; usd null: none
+ * of the kind's tokens has a price (0: it has none).
+ */
+function kindsOf(sums, models) {
+    const kinds = [
+        ['input', (u) => ({ input: u.input })],
+        ['cache_write_5m', (u) => ({ cache_write: u.cache_write_5m, cache_write_5m: u.cache_write_5m })],
+        ['cache_write_1h', (u) => ({ cache_write: u.cache_write_1h, cache_write_1h: u.cache_write_1h })],
+        ['cache_write_unknown', (u) => ({ cache_write: Math.max(0, u.cache_write - u.cache_write_5m - u.cache_write_1h) })],
+        ['cache_read', (u) => ({ cache_read: u.cache_read })],
+        ['output', (u) => ({ output: u.output })],
+    ];
+
+    return kinds.map(([kind, of]) => {
+        let [tokens, usd, priced] = [0, 0, false];
+        for (const r of sums) {
+            const counts = { input: 0, output: 0, cache_read: 0, cache_write: 0, ...of(r) };
+            const n = counts.input + counts.output + counts.cache_read + counts.cache_write;
+            if (n === 0) continue;
+            tokens += n;
+            const long = Object.fromEntries(LONG_KEYS.map((k) => [k.slice(5), r[k]]));
+            const u = r.split ? { ...counts, long: { above: r.above, input: 0, output: 0, cache_read: 0, cache_write: 0, ...of(long) } } : counts;
+            const cost = usageCost({ models: { [r.model]: u } }, models);
+            if (cost.usd !== null) {
+                usd += cost.usd;
+                priced = true;
+            }
+        }
+
+        return { kind, tokens, usd: tokens === 0 ? 0 : priced ? Math.round(usd * 1e6) / 1e6 : null };
+    });
+}
+
+/**
  * A time of stats.usage: milliseconds, an ISO time, or a date alone ("2026-11-01"), which is that day's midnight in $tz
  * (the person's day, as the days of the answer are), not in UTC.
  */
@@ -541,6 +578,15 @@ async function usageStats(s, p) {
     const rows = db.query(`select u.hour, u.model, u.above, u.split, u.subagent, s.agent, s.project, ${sums} from usage u join sessions s on s.id = u.session ${sql}
         group by u.hour, u.model, s.agent, s.project, u.above, u.split, u.subagent`).all(...binds);
     const sessions = db.query(`select count(distinct u.session) as n from usage u join sessions s on s.id = u.session ${sql}`).get(...binds).n;
+    // The sessions of each day: those with a model call in an hour of it (by hour and session: thousands of rows a year).
+    const daySessions = new Map();
+    const hourDay = new Map();
+    for (const r of db.query(`select u.hour, u.session from usage u join sessions s on s.id = u.session ${sql} group by u.hour, u.session`).all(...binds)) {
+        if (!hourDay.has(r.hour)) hourDay.set(r.hour, day(r.hour));
+        const date = hourDay.get(r.hour);
+        if (!daySessions.has(date)) daySessions.set(date, new Set());
+        daySessions.get(date).add(r.session);
+    }
 
     const table = priceTable(s.home, { site: s.site });
     const total = zero();
@@ -553,8 +599,15 @@ async function usageStats(s, p) {
     const subModels = new Map();
     const prices = new Map();
     const dayOf = new Map();
+    // The rows summed by what prices them (the model, and the threshold its calls were told apart at), for the cost of
+    // each kind of token.
+    const byPrice = new Map();
     for (const r of rows) {
         if (!prices.has(r.model)) prices.set(r.model, priceOf(table.models, r.model));
+        const key = `${r.model}\0${r.split ? r.above : ''}`;
+        if (!byPrice.has(key)) byPrice.set(key, { model: r.model, above: r.above, split: r.split, ...Object.fromEntries([...USAGE_KEYS, ...LONG_KEYS].map((k) => [k, 0])) });
+        const sum = byPrice.get(key);
+        for (const k of [...USAGE_KEYS, ...LONG_KEYS]) sum[k] += r[k] ?? 0;
         const cost = usageCost({ models: { [r.model]: countsOf(r) } }, table.models);
         const priced = { usd: cost.usd, notes: cost.notes, long: Boolean(prices.get(r.model)?.long) };
         if (!dayOf.has(r.hour)) dayOf.set(r.hour, day(r.hour));
@@ -600,8 +653,8 @@ async function usageStats(s, p) {
 
     return {
         period: { since: since === null ? null : new Date(since).toISOString(), until: until === null ? null : new Date(until).toISOString(), tz },
-        total: { ...spend(total), subagents: part(sub) }, sessions,
-        days: [...days].map(([date, t]) => ({ date, ...spend(t) })).sort((a, b) => (a.date < b.date ? -1 : 1)),
+        total: { ...spend(total), subagents: part(sub) }, sessions, kinds: kindsOf([...byPrice.values()], table.models),
+        days: [...days].map(([date, t]) => ({ date, ...spend(t), sessions: daySessions.get(date)?.size ?? 0 })).sort((a, b) => (a.date < b.date ? -1 : 1)),
         projects: [...projects].map(([key, t]) => ({ project: key ? cat.projects.get(key) ?? { key, name: null, root: null, here: false } : null, ...spend(t) })).sort(byTokens),
         models: [...models].map(([model, t]) => ({ model, name: modelName(model), price_key: priceKey(model), price_entry: priceEntry(table.models, model), price: prices.get(model) ?? null, ...spend(t), subagents: part(subModels.get(model)) })).sort(byTokens),
         agents: [...agents].map(([agent, t]) => ({ agent, agent_name: agentName(agent), ...spend(t) })).sort(byTokens),

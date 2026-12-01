@@ -94,9 +94,12 @@ test('rollouts: samples and token rows from token_count, a fork copy once, anoth
     assert.equal(codexPlan('self_serve_business_prolite'), 'self_serve_business_prolite');
     // Older rollouts are not read.
     assert.equal(readCodex(files, T0 + 35_000).rows.length, 1);
-    const s = status({ agent: 'codex', codex: home, dir: mkdtempSync(join(tmpdir(), 'ct-limits-')) });
+    // The rollouts' four weeks are counted back from the "now" given (its default: the clock's), not from the day the
+    // test is run: a fixture of a fixed date is in the window on any day.
+    const s = status({ agent: 'codex', codex: home, dir: mkdtempSync(join(tmpdir(), 'ct-limits-')), now: T0 + 7 * 864e5 });
     assert.equal(s.installed, true);
     assert.equal(s.samples, 3, 'four weeks back from now');
+    assert.equal(status({ agent: 'codex', codex: home, dir: mkdtempSync(join(tmpdir(), 'ct-limits-')), now: T0 + 40 * 864e5 }).samples, 0, 'past four weeks');
     assert.equal(s.plan, 'plus');
 });
 

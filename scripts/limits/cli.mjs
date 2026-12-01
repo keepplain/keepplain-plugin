@@ -292,10 +292,11 @@ export function uninstall({ dir = limitsDir(), claude = claudeDir() } = {}) {
     return { changed: true, restored: before?.command ?? null };
 }
 
-export function status({ dir = limitsDir(), claude = claudeDir(), agent = 'claude', codex = codexDir() } = {}) {
+/** What recording has: its samples and the last limits; Codex's, those of its rollouts of the weeks before $now. */
+export function status({ dir = limitsDir(), claude = claudeDir(), agent = 'claude', codex = codexDir(), now = Date.now() } = {}) {
     if (agent === 'codex') {
         // Nothing to install: Codex writes the limits into every session itself.
-        const { samples, plan } = codexData({ dir: codex });
+        const { samples, plan } = codexData({ dir: codex, now });
         const last = samples.at(-1);
         return {
             agent,

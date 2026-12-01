@@ -14,7 +14,7 @@ import { userInfo } from 'node:os';
 import { join } from 'node:path';
 import { home, writePrivate } from './credentials.mjs';
 import { Failure } from './failure.mjs';
-import { PrivacyScan } from './privacy.mjs';
+import { PRIVACY_LABELS, PrivacyScan } from './privacy.mjs';
 
 export const sha256 = (value) => createHash('sha256').update(value, 'utf8').digest('hex');
 
@@ -89,6 +89,27 @@ export function privacyScan() {
     const kept = keptHashes();
 
     return new PrivacyScan({ terms: terms(), names: userNames(), keep: (value) => kept.has(sha256(value)) });
+}
+
+/**
+ * A text the person gives, checked as a session is ($scan: privacyScan, with their words, user name and kept values),
+ * for the app's "Try it on a text" beside the words to hide and `keepplain privacy check`: {text: as it would go,
+ * found: [{type, label, count, values, kept}] by kind (count: the places, values: how many different ones, kept: the
+ * places left as they are, as the person chose), paths: home folders shortened to ~, words: how many words to hide
+ * there are}. Never a value found; nothing is written, nothing leaves the computer.
+ */
+export function checkText(input, scan = privacyScan()) {
+    const text = scan.text(input);
+    const kinds = new Map();
+    for (const f of scan.findings()) {
+        const k = kinds.get(f.type) ?? { type: f.type, label: PRIVACY_LABELS[f.type] ?? f.type, count: 0, values: 0, kept: 0 };
+        k.count += f.count;
+        k.values++;
+        if (f.kept) k.kept += f.count;
+        kinds.set(f.type, k);
+    }
+
+    return { text, found: [...kinds.values()], paths: scan.paths, words: terms().length };
 }
 
 /** What goes to the site: counts, and the hashes of the kept values found in this session. Never a value. */

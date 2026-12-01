@@ -49,7 +49,9 @@ test('--all: every folder\'s sessions, newest first, each with the folder it ran
     put('-home-mara-blog', 'a0000000-0000-4000-8000-000000000002', '/home/mara/blog', 0);
     put('-home-mara-old', 'a0000000-0000-4000-8000-000000000003', '/home/mara/old', 45);
 
-    const env = { CLAUDE_CONFIG_DIR: home, CODEX_HOME: join(home, 'codex'), PI_CODING_AGENT_DIR: join(home, 'pi'), PI_CODING_AGENT_SESSION_DIR: join(home, 'pi-sessions'), CURSOR_CONFIG_DIR: join(home, 'cursor') };
+    // Every agent's folder here, Antigravity's and the other readers' too: an env of its own does not take isolate.mjs's,
+    // and a session of a real Antigravity on this computer was listed among these (1.12.2026).
+    const env = { CLAUDE_CONFIG_DIR: home, CODEX_HOME: join(home, 'codex'), PI_CODING_AGENT_DIR: join(home, 'pi'), PI_CODING_AGENT_SESSION_DIR: join(home, 'pi-sessions'), CURSOR_CONFIG_DIR: join(home, 'cursor'), KEEPPLAIN_GEMINI_DIR: join(home, 'gemini'), KEEPPLAIN_USER_HOME: join(home, 'home') };
     const found = allSessions({ env });
     assert.deepEqual(found.map((s) => s.id.slice(-1)), ['2', '1'], 'newest first, none older than 30 days');
     assert.deepEqual(found.map(sessionCwd), ['/home/mara/blog', 'C:\work\shop']);
