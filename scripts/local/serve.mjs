@@ -1016,7 +1016,9 @@
  *   accepted ones); sections: by stack and whose (only those with rules); team: the GitHub owner's team, applies
  *   false when the team gives its rules to no session; off_on_site: the person turned rules off for their account on
  *   the site (it gives none). checked_at: when the site was last asked, of the repository and of all. on: whether the
- *   site is asked on this computer (`keepplain rules on|off`, or KEEPPLAIN_RULES=0: off_by environment). A repository
+ *   site is asked on this computer (`keepplain rules on|off`, or KEEPPLAIN_RULES=0: off_by environment); off, a session
+ *   asks the site nothing about rules, the check of a team's block in a repository included (changed 1.12.2026: that
+ *   one went on): the block works as written, the person is not told when the team changes it. A repository
  *   not seen for 30 days is dropped from rules.json, and its entry with it. Of this site (the server's) only.
  *
  * ── Notifications ────────────────────────────────────────────────────────────────────────────────────────────────────

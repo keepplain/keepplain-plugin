@@ -34,8 +34,12 @@ mkdirSync(join(home, 'ct', 'sessions'), { recursive: true });
 writeFileSync(join(home, 'ct', 'sessions', `${id}.json`), JSON.stringify({ session_id: id, cwd: repo.dir, head: repo.hashes[0] }));
 
 let received = null;
+/** The questions to /api/v1/me, as asked (with their query). */
+const meAsked = [];
 // Every import request's body, for tests that send more than one.
 const bodies = [];
+/** Every request the stand-in site got, as asked. */
+const allAsked = [];
 let importsDown = false;
 let alreadyPublished = false;
 // The next import request finds the session's last sync still being imported.
@@ -51,6 +55,7 @@ let limitedOnce = null;
 // What the sign-in asked for codes with.
 const deviceRequests = [];
 const server = createServer((req, res) => {
+    allAsked.push(`${req.method} ${req.url}`);
     const reply = (status, body) => res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(body));
 
     // Browser sign-in: no token yet. The person "approves" on the second poll.
@@ -86,10 +91,12 @@ const server = createServer((req, res) => {
         const base = `http://127.0.0.1:${server.address().port}`;
         const links = { build_slug: 'draft-x', edit_url: `${base}/b/draft-x/edit`, status_url: `${base}/api/v1/imports/imp1` };
         if (req.method === 'GET' && req.url.split('?')[0] === '/api/v1/me') {
-            // Asked about a repository, the site names its team, also under a name it had before a move (old-acme).
+            meAsked.push(req.url);
+            // Asked about a repository (an older plugin), the site names its team, also under a name it had before a move
+            // (old-acme); it also lists the names a team has beyond its owners (repositories), for a plugin that decides here.
             const remote = new URL(req.url, base).searchParams.get('remote');
             const named = remote === null ? {} : { repository_team: /github\.com\/(acme-inc|old-acme)\//i.test(remote) ? 'acme' : null };
-            return reply(200, { username: 'mara', token: { name: 'laptop' }, teams: [{ slug: 'acme', name: 'Acme', github_owners: ['acme-inc'], auto_capture: true }], ...named });
+            return reply(200, { username: 'mara', token: { name: 'laptop' }, teams: [{ slug: 'acme', name: 'Acme', github_owners: ['acme-inc'], repositories: ['old-acme/billing'], auto_capture: true }], ...named });
         }
         if (req.method === 'POST' && req.url === '/api/v1/imports') {
             if (importsDown) return reply(503, { error: { code: 'unavailable', message: 'KeepPlain is down for maintenance.' } });
@@ -639,8 +646,9 @@ test('auto mode is off until the person turns it on, and then sends a session th
     assert.match(readFileSync(logPath, 'utf8'), new RegExp(`${id} skipped: already published`));
     assert.match((await cli(['auto'])).out, /Last sessions it looked at/);
 
-    // Team mode sends only what a team asks for.
+    // Team mode sends only what a team asks for, decided here: the teams `auto team` got from the site are kept.
     assert.match((await cli(['auto', 'team'])).out, /Sessions in repositories of Acme \(acme-inc\/\*\) are sent to the team while they run and when they end\. Everything else stays on this computer\./);
+    meAsked.length = 0;
     received = null;
     await cli(['auto-send', id]);
     assert.equal(received, null);
@@ -666,6 +674,25 @@ test('auto mode is off until the person turns it on, and then sends a session th
         await cli(['auto-send', other]);
         assert.match(received?.toString('latin1') ?? '', /name="space"\r\n\r\nacme/, `session ${n}`);
     }
+    // A session of no team's repository is not packed: held from its folder alone. Its file here could not be packed at
+    // all (one line), and is held all the same, as not a team's.
+    const other = makeRepo('git@github.com:mara/notes.git');
+    const unpacked = 'a1b2c3d4-0000-4000-8000-000000000005';
+    writeFileSync(join(home, 'projects', 'C--code-shop', `${unpacked}.jsonl`), `${readFileSync(transcript, 'utf8').split('\n')[0]}\n`);
+    writeFileSync(join(home, 'ct', 'sessions', `${unpacked}.json`), JSON.stringify({ session_id: unpacked, cwd: other.dir, head: other.hashes[0] }));
+    allAsked.length = 0;
+    await cli(['auto-send', unpacked]);
+    assert.equal(sessionsState()[unpacked]?.held?.why, 'not a team repository');
+    // Nothing of that repository reached the site: no request at all for its session.
+    assert.deepEqual(allAsked, []);
+    // No repository's address went to the site to decide, and the kept list was enough: no question at all.
+    assert.deepEqual(meAsked, []);
+    // An hour later the list is asked for again, once, naming no repository.
+    const teamsFile = join(home, 'ct', 'teams.json');
+    writeFileSync(teamsFile, JSON.stringify({ ...JSON.parse(readFileSync(teamsFile, 'utf8')), at: Date.now() - 2 * 3600_000 }));
+    await cli(['auto-send', id]);
+    await cli(['auto-send', id]);
+    assert.deepEqual(meAsked, ['/api/v1/me']);
 
     assert.match((await cli(['auto', 'sometimes'])).out, /Use \/keepplain:auto on/);
     // Codex has its own switch: turning Claude Code's off leaves it on, and the other way round.

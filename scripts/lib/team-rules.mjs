@@ -14,6 +14,8 @@ import { home, writePrivate } from './credentials.mjs';
 import { readUses } from './playbooks.mjs';
 
 export const CHECK_EVERY_MS = 6 * 60 * 60 * 1000;
+/** After a check that failed (offline, the site down, an answer without a version), the next waits this long. */
+export const RETRY_MS = 60 * 60 * 1000;
 
 const stateFile = (dir) => join(dir, 'team-rules.json');
 const keyOf = (site, team, stack) => `${site.replace(/\/+$/, '')}|${team}|${stack}`;
@@ -44,11 +46,25 @@ export function saveRulesState(site, team, stack, found, dir = home()) {
     writePrivate(stateFile(dir), JSON.stringify(state, null, 2) + '\n');
 }
 
-/** The blocks here whose last check is older than CHECK_EVERY_MS, or never happened. */
+/**
+ * The blocks here whose last check is older than CHECK_EVERY_MS, or never happened; not one whose last try failed less
+ * than RETRY_MS ago (changed 1.12.2026: a failure was asked again at every session's start).
+ */
 export function rulesCheckDue(site, root, dir = home(), now = Date.now()) {
     const state = readRulesState(dir);
 
-    return teamRuleUses(root).filter((use) => now - (state[keyOf(site, use.team, use.stack)]?.checked_at ?? 0) >= CHECK_EVERY_MS);
+    return teamRuleUses(root).filter((use) => {
+        const found = state[keyOf(site, use.team, use.stack)];
+        return now - (found?.checked_at ?? 0) >= CHECK_EVERY_MS && !(now - (found?.failed_at ?? -Infinity) < RETRY_MS);
+    });
+}
+
+/** Notes a check of one block that failed, keeping what the last good one found. */
+function noteFailed(site, use, dir, now) {
+    const state = readRulesState(dir);
+    const key = keyOf(site, use.team, use.stack);
+    state[key] = { ...(state[key] ?? { checked_at: 0 }), failed_at: now };
+    writePrivate(stateFile(dir), JSON.stringify(state, null, 2) + '\n');
 }
 
 /**
@@ -74,8 +90,8 @@ export function rulesNotice(site, root, command, dir = home()) {
 
 /**
  * Asks the site about each block here that is due, with If-None-Match: 304 keeps it, 200 is a newer version (and the
- * proposals merged since it, from the .json), 404 means the member no longer gets it. Errors leave the state as it
- * was, to be tried at the next start. $get is (path, headers) => Response, signed with this site's token.
+ * proposals merged since it, from the .json), 404 means the member no longer gets it. An error keeps what the last
+ * check found and waits RETRY_MS. $get is (path, headers) => Response, signed with this site's token.
  */
 export async function checkRules(site, root, get, dir = home(), now = Date.now()) {
     for (const use of rulesCheckDue(site, root, dir, now)) {
@@ -83,19 +99,25 @@ export async function checkRules(site, root, get, dir = home(), now = Date.now()
             const base = `/t/${use.team}/rules/${use.stack}`;
             const response = await get(`${base}.md?via=hook`, { 'If-None-Match': `"${use.hash}"` });
             if (response.status === 304) {
-                saveRulesState(site, use.team, use.stack, { hash: use.hash, changes: [] }, dir);
+                saveRulesState(site, use.team, use.stack, { hash: use.hash, changes: [], checked_at: now }, dir);
             } else if (response.status === 404) {
-                saveRulesState(site, use.team, use.stack, { gone: true }, dir);
+                saveRulesState(site, use.team, use.stack, { gone: true, checked_at: now }, dir);
             } else if (response.ok) {
                 const hash = /<!-- keepplain:team-[a-z0-9-]+@([A-Za-z0-9]+) -->/.exec(await response.text())?.[1];
-                if (!hash) continue;
+                if (!hash) {
+                    noteFailed(site, use, dir, now);
+                    continue;
+                }
                 let changes = [];
                 const listed = await get(`${base}.json?since=${encodeURIComponent(use.hash)}`, { Accept: 'application/json' });
                 if (listed.ok) changes = (await listed.json()).changes ?? [];
-                saveRulesState(site, use.team, use.stack, { hash, changes: changes.map(({ number, title }) => ({ number, title })) }, dir);
+                saveRulesState(site, use.team, use.stack, { hash, changes: changes.map(({ number, title }) => ({ number, title })), checked_at: now }, dir);
+            } else {
+                noteFailed(site, use, dir, now);
             }
         } catch {
-            // Offline, or the site is down: the next start asks again.
+            // Offline, or the site is down: asked again after RETRY_MS.
+            noteFailed(site, use, dir, now);
         }
     }
 }

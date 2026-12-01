@@ -38,7 +38,7 @@
  *
  * Git snapshots (lib/snapshots.mjs) are every agent's but Codex's: at the start, at each prompt and after each answer.
  */
-import { agentArgs, commandIn } from './agent.mjs';
+import { AGENTS, agentArgs, commandIn } from './agent.mjs';
 import { autoMode, catchUp, inBackground, removeStaleTemps, RUNNING_MODES, sessionAutoMode, settled, stillHeld, syncIfDue, trackSession, waitForSend } from './auto.mjs';
 import { pastDue } from './past.mjs';
 import { siteUrl } from './config.mjs';
@@ -66,7 +66,7 @@ import { repositoryFacts, rulesFetchDue, rulesOn, siteRuleCount } from './rules.
 import { rulesCheckDue, rulesNotice, teamRuleUses } from './team-rules.mjs';
 import { shareCheckDue, takeNotices } from './share.mjs';
 import { keepUnsaid, pruneUnsaid, showsMessages, takeUnsaid, unsaidContext } from './unsaid.mjs';
-import { currentHead, projectOf, repositoryRoot } from './git.mjs';
+import { currentHead, projectOf, repositoryOnDisk, repositoryRoot } from './git.mjs';
 import { usageCount, usageSendDue } from './usage-metrics.mjs';
 
 export const HOOK_EVENTS = ['session-start', 'prompt', 'reply', 'stop', 'stop-failure', 'tool', 'session-end'];
@@ -276,7 +276,7 @@ function sessionStart({ event, agent, site, id, agentArgs, memory = null }, emit
     // memory store serves (a memory agent under Bun), memory.line says how many site rules wait to be accepted; where it
     // does not (Node, Cursor, Pi), one pointer line says how many there are and to install the program — a count, never
     // the rule text, so nothing is fed before acceptance.
-    const rulesLine = memory != null ? memory?.line : rulesPointer({ event, site });
+    const rulesLine = memory != null ? memory?.line : rulesPointer({ event, site, agent });
     const messages = [teamRulesAtStart({ event, agent, site, agentArgs }), rulesLine, ...shareAtStart({ event, site, agentArgs })].filter(Boolean);
     const out = {};
     // Where a systemMessage is not shown (lib/unsaid.mjs), the lines wait for the model to say them at the next prompt.
@@ -358,10 +358,12 @@ async function memoryDecision({ event, agent, id }) {
 /**
  * A team's rules in this repository (team rules review, stage 33): one line when the team merged a proposal since the
  * block here was written, from what the last check found; and a new check in the background when it is due. Only for
- * repositories with a team's block, and only with this site's sign-in. No network here.
+ * repositories with a team's block, and only with this site's sign-in. No network here. Not while rules are off on this
+ * computer (`keepplain rules off`, KEEPPLAIN_RULES=0; changed 1.12.2026, the check went on): the block in the
+ * repository's files works as written, and the person is not told when the team changes it.
  */
 function teamRulesAtStart({ event, agent, site, agentArgs }) {
-    if (!event.cwd) return null;
+    if (!event.cwd || !rulesOn(site)) return null;
     const root = projectRoot(event.cwd);
     if (!teamRuleUses(root).length) return null;
     const notice = rulesNotice(site, root, commandIn(agent, 'use'));
@@ -377,23 +379,40 @@ function teamRulesAtStart({ event, agent, site, agentArgs }) {
  * is returned for the context here. The owner's decision (M2): rules are not fed anywhere until accepted; where there is
  * no memory store (the plugin under Node, Cursor, Pi) the site's rules are simply not fed. No network here; only with
  * this site's sign-in, and not when rules are turned off on this computer.
+ *
+ * Only where rules have something to apply to (changed 1.12.2026: any folder): a git repository, or a folder with a stack
+ * the plugin knows (lib/stacks.mjs). What the site is asked is the folder's stacks and owner; a folder with neither, the
+ * home folder or a scratch one, would only bring the rules for every session, which any repository's fetch brings too
+ * and the memory keeps for every session.
  */
 function rulesAtStart({ event, site, agentArgs }) {
     if (!event.cwd || !signedIn(site) || !rulesOn(site)) return;
     const root = projectRoot(event.cwd);
-    if (rulesFetchDue(site, root, repositoryFacts(root))) inBackground(['rules-fetch', `--cwd=${root}`, ...agentArgs]);
+    const facts = repositoryFacts(root);
+    if (!repositoryOnDisk(root) && !facts.stacks.length) return;
+    if (rulesFetchDue(site, root, facts)) inBackground(['rules-fetch', `--cwd=${root}`, ...agentArgs]);
 }
 
 /**
- * The one line an agent without a memory store is shown instead of silence (owner's decision, M2): it cannot feed the
- * site's rules until the person installs the program and accepts them, so it points there. Only a count, never the rule
- * text, so "not fed until accepted" holds. Null when there are no site rules, or signed out, or rules are off.
+ * The one line a session that gets no rules from the memory is shown instead of silence (owner's decision, M2). Only a
+ * count, never the rule text, so "not fed until accepted" holds. Null when there are no site rules, or signed out, or
+ * rules are off.
+ *
+ * What it says is what is so (changed 1.12.2026: it always said to install the program). Run by the plugin's scripts
+ * under Node, there is no memory: the program, installed, is what keeps and gives them. Run by the program, the memory
+ * is here: an agent it reads through a reader (Copilot CLI, Gemini CLI and the others: not a memory agent) is not given
+ * them in its sessions yet, and the line says where they are. A memory agent here gets the memory's own line; when
+ * that failed, nothing is said rather than something untrue.
  */
-function rulesPointer({ event, site }) {
+function rulesPointer({ event, site, agent }) {
     if (!event.cwd || !signedIn(site) || !rulesOn(site)) return null;
     const n = siteRuleCount(site, projectRoot(event.cwd));
+    if (!n) return null;
+    const rules = `${n} rule${n === 1 ? '' : 's'}`;
+    if (!globalThis.Bun) return `KeepPlain: you have ${rules} from the site. Install the KeepPlain program and accept ${n === 1 ? 'it' : 'them'} to use ${n === 1 ? 'it' : 'them'}.`;
+    if (memoryAgent(agent)) return null;
 
-    return n ? `KeepPlain: you have ${n} rule${n === 1 ? '' : 's'} from the site. Install the KeepPlain program and accept ${n === 1 ? 'it' : 'them'} to use ${n === 1 ? 'it' : 'them'}.` : null;
+    return `KeepPlain: you have ${rules} from the site. ${AGENTS[agent]?.name ?? 'This agent'} is not given them in its sessions yet; see ${n === 1 ? 'it' : 'them'} in Memory in the KeepPlain app, or with keepplain memory review --site.`;
 }
 
 /**

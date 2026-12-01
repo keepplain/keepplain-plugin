@@ -3,8 +3,9 @@
  * without its terminal screen, so the status line command never runs there. After each step of the model this reads
  * the two windows Claude Code holds from the last response (`$.session.usage().rateLimits`, 0.1 percent steps) and,
  * when a percent changed, hands the sample to `keepplain limits record --sample`, which keeps it on this computer.
- * Only after `keepplain limits install`: it asks once per session and does nothing otherwise. Nothing leaves the
- * computer.
+ * Only after `keepplain limits install`: it asks once per session and does nothing otherwise. The sample stays on this
+ * computer; with `keepplain limits share on`, `limits record` also starts, at most once a day, the sending of the
+ * fitted numbers (never the samples) to the person's account (scripts/limits/cli.mjs, claimShare).
  *
  * Claude Code takes one hooks module per plugin and refuses every hook of a plugin that names two, so this is not a
  * module of its own: handoff.tsx, the plugin's module, calls registerLimits. Its loader follows `$` and lets it go only

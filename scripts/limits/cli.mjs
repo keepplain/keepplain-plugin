@@ -140,13 +140,14 @@ function windowSummary(w) {
  *      dollars (fit.mjs, fitSteps); the weights against the price of the kept work together (its rise over its dollars),
  *      so that, spread by share, they come to 1.00. A window with no fit sends {enough: false, steps, reason, usable}:
  *      reason few, outside, unpriced, or ambiguous (the steps hold two answers: neither price is sent), and no number.
+ * The plan as a name (planFrom: pro, max_5x, max_20x…), not the account's raw tier (changed 1.12.2026: the site kept
+ * it and read it nowhere; the plan says what the medians are grouped by).
  */
-export function summary(report, { agent = 'claude', plan = null, tier = null, version = null } = {}) {
+export function summary(report, { agent = 'claude', plan = null, version = null } = {}) {
     return {
         method: 2,
         agent,
         plan,
-        tier,
         agent_version: version,
         samples: report.samples,
         responses: report.responses,
@@ -195,17 +196,18 @@ export function claimShare(dir = limitsDir(), now = Date.now()) {
 
 /**
  * The fitted numbers, sent through `send` (the keepplain file's request to the site), one share per agent with
- * samples: Claude Code's always (its own recorder), Codex's when its rollouts hold any. The state says how it went.
+ * samples: Claude Code's (its own recorder), Codex's when its rollouts hold any. None with samples: nothing is sent
+ * ({sent: false, payloads: []}; changed 1.12.2026, a share of nothing went). The state says how it went.
  */
 export async function shareNow(send, { dir = limitsDir(), claude = claudeDir(), env = process.env, now = Date.now(), fit = fitCommand, codex = codexDir(env) } = {}) {
     saveShare(dir, { triedAt: now });
     const payloads = [];
     const report = await fit([], { dir, claude });
     const version = [...readSamples(dir)].reverse().find((s) => s.v)?.v ?? null;
-    if (report.samples) payloads.push(summary(report, { ...planOf({ env }), version }));
+    if (report.samples) payloads.push(summary(report, { plan: planOf({ env }).plan, version }));
     const c = await fit([], { agent: 'codex', codex });
     if (c.samples) payloads.push(summary(c, { agent: 'codex', plan: codexPlan(c.plan), version: c.version }));
-    if (!payloads.length) payloads.push(summary(report, { ...planOf({ env }), version }));
+    if (!payloads.length) return { sent: false, url: null, payload: null, payloads: [], failed: [] };
     // Each agent's share goes on its own: one the site turns down does not hold back the other, nor make every hour
     // send the one that went again. The day counts as sent when one went; only when none did is it tried in an hour.
     let url = null;
@@ -469,6 +471,9 @@ export async function main(args = [], hooks = {}) {
         } catch (e) {
             if (what === 'on') e.message = `Sharing is on, but this send failed: ${e.message} It is tried again within the hour while you work; keepplain limits share off stops it.`;
             throw e;
+        }
+        if (!r.sent) {
+            return print({ ...r, on: what === 'on' || shareState().on }, `Nothing recorded yet, so nothing was sent.${what === 'on' ? ' Sharing is on: once a day, once there are samples (keepplain limits install records Claude Code; Codex keeps its own). keepplain limits share off stops it.' : ' keepplain limits install starts recording Claude Code; Codex keeps its own.'}`);
         }
         const line = (p) => {
             const w = p.seven_day.enough ? p.seven_day : p.five_hour.enough ? p.five_hour : null;

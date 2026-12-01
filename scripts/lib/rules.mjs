@@ -30,6 +30,11 @@ import { matchRules } from './rule-match.mjs';
 import { detectStacks } from './stacks.mjs';
 
 export const FETCH_EVERY_MS = 60 * 60 * 1000;
+/**
+ * After a fetch that failed (offline, the site down or answering what it should not), the next try waits this long, not
+ * the next session's start (changed 1.12.2026: every start asked again).
+ */
+export const RETRY_MS = 60 * 60 * 1000;
 
 /** Repositories not seen for this long are dropped from the file. */
 const FORGET_MS = 30 * 24 * 60 * 60 * 1000;
@@ -49,15 +54,18 @@ const repoKey = (site, root) => `${siteKey(site)}|${pathKey(root)}`;
 export function readRulesFile(dir = home()) {
     try {
         const state = JSON.parse(readFileSync(stateFile(dir), 'utf8'));
-        return state && typeof state === 'object' ? { off: state.off ?? {}, repos: state.repos ?? {} } : { off: {}, repos: {} };
+        return state && typeof state === 'object' ? { off: state.off ?? {}, repos: state.repos ?? {}, failed: state.failed ?? {} } : { off: {}, repos: {}, failed: {} };
     } catch {
-        return { off: {}, repos: {} };
+        return { off: {}, repos: {}, failed: {} };
     }
 }
 
 function writeRulesFile(state, dir, now = Date.now()) {
     for (const [key, entry] of Object.entries(state.repos)) {
         if (now - (entry.seen_at ?? entry.checked_at ?? 0) > FORGET_MS) delete state.repos[key];
+    }
+    for (const [key, at] of Object.entries(state.failed ?? {})) {
+        if (!(now - at < RETRY_MS)) delete state.failed[key];
     }
     writePrivate(stateFile(dir), JSON.stringify(state, null, 2) + '\n');
 }
@@ -122,9 +130,19 @@ export function siteRuleCount(site, root, dir = home()) {
  * repository without a stack the plugin knows is asked too: rules for every session (Everywhere) need none.
  */
 export function rulesFetchDue(site, root, facts = repositoryFacts(root), dir = home(), now = Date.now()) {
-    const entry = rulesEntry(site, root, dir);
+    const state = readRulesFile(dir);
+    const failed = state.failed[repoKey(site, root)];
+    if (failed && now - failed < RETRY_MS) return false;
+    const entry = state.repos[repoKey(site, root)] ?? null;
 
     return !entry || now - (entry.checked_at ?? 0) >= FETCH_EVERY_MS || !sameFacts(entry.facts, facts);
+}
+
+/** Notes a fetch for $root that failed: rulesFetchDue waits RETRY_MS before the next. */
+function noteFailed(site, root, dir, now) {
+    const state = readRulesFile(dir);
+    state.failed[repoKey(site, root)] = now;
+    writeRulesFile(state, dir, now);
 }
 
 /**
@@ -226,13 +244,23 @@ export async function fetchRules(site, root, get, dir = home(), now = Date.now()
     // with If-None-Match it would answer 304 until a rule is edited, and the rules would never reach the memory, where
     // sessions now get them from. Such an entry is fetched whole, once.
     const same = before && sameFacts(before.facts, facts) && before.hash && Array.isArray(before.records);
-    const response = await get(`/api/v1/rules?${query}`, { Accept: 'application/json', ...(same ? { 'If-None-Match': `"${before.hash}"` } : {}) });
+    let response;
+    try {
+        response = await get(`/api/v1/rules?${query}`, { Accept: 'application/json', ...(same ? { 'If-None-Match': `"${before.hash}"` } : {}) });
+    } catch (e) {
+        noteFailed(site, root, dir, now);
+        throw e;
+    }
 
     let entry;
     if (response.status === 304) entry = { ...before, checked_at: now };
     else if (response.status === 401 || response.status === 403) entry = { hash: '', text: '', full: '', matched: [], rules: 0, sections: [], team: null, facts, checked_at: now };
     else if (response.ok) {
-        const found = await response.json();
+        const found = await response.json().catch(() => null);
+        if (!found || typeof found !== 'object') {
+            noteFailed(site, root, dir, now);
+            return before ?? null;
+        }
         entry = {
             hash: typeof found.hash === 'string' ? found.hash : '',
             // For the start: the rules for every session. full: all of them (Cursor). matched: a stack's, for the prompts.
@@ -260,9 +288,11 @@ export async function fetchRules(site, root, get, dir = home(), now = Date.now()
             shown: before?.shown ?? null,
         };
     } else {
+        noteFailed(site, root, dir, now);
         return before ?? null;
     }
     const state = readRulesFile(dir);
+    delete state.failed[key];
     state.repos[key] = { ...entry, seen_at: now };
     writeRulesFile(state, dir, now);
 

@@ -447,6 +447,8 @@ test('share: the summary holds the fitted numbers and dates only', () => {
     const s = summary(r, { plan: 'max_20x', tier: 'default_claude_max_20x', version: '2.1.310' });
     assert.equal(s.method, 2);
     assert.equal(s.plan, 'max_20x');
+    // The plan says it; the account's raw tier stays here.
+    assert.equal('tier' in s, false);
     assert.ok(s.seven_day.enough);
     assert.ok(s.seven_day.dollars_per_percent > 0);
     assert.ok(s.seven_day.kinds.weights.read.weight > 0);
@@ -553,6 +555,15 @@ test('report: models without a list price are named, with how many answers', () 
     const r = report(samples, [...rows, { ...rows[5], model: 'codex-mini-latest' }, { ...rows[6], model: 'codex-mini-latest' }]);
     assert.deepEqual(r.unpriced, { 'codex-mini-latest': 2 });
     assert.match(render(r), /No list price for codex-mini-latest \(2 answers\)/);
+});
+
+test('share: nothing recorded, nothing sent, and the day not counted as sent', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ct-limits-share-'));
+    const none = { samples: 0, responses: 0, first: null, last: null, five_hour: { enough: false, intervals: 0 }, seven_day: { enough: false, intervals: 0 }, fiveHourWindowsPerWeek: null };
+    const sent = [];
+    const r = await shareNow(async (p) => (sent.push(p), { url: 'x' }), { dir, env: {}, fit: async (_a, { agent } = {}) => ({ ...none, agent }), now: 5 });
+    assert.deepEqual([sent.length, r.sent, r.payloads], [0, false, []]);
+    assert.equal(shareState(dir).sentAt, null);
 });
 
 test('share: an agent the site turns down does not hold back the other or the day', async () => {

@@ -1,14 +1,14 @@
 // Work memory over the local index (scripts/local/memory.mjs) and the MCP server that serves it (mcp.mjs), on sessions
 // laid out as Claude Code keeps them, in throwaway folders. Run with Bun.
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { after, before, test } from 'node:test';
 import { indexAll } from '../../scripts/local/index.mjs';
 import { attach, context, excerpt, search } from '../../scripts/local/memory.mjs';
-import { serve } from '../../scripts/local/mcp.mjs';
+import { serve, siteLibrary } from '../../scripts/local/mcp.mjs';
 import { readable, WITHHELD } from '../../scripts/local/safety.mjs';
 import { dbPath, openStore } from '../../scripts/local/store.mjs';
 
@@ -144,6 +144,58 @@ test('the MCP server: initialize, the tools, a call, an unknown tool', async () 
     assert.equal(JSON.parse(byId[3].result.content[0].text).tasks[0].matched_sessions[0].session_id, 'queue1');
     assert.equal(byId[4].error.code, -32602, 'no library without the site');
     assert.equal(replies.length, 4, 'no answer to a notification');
+});
+
+test("the library's tools: kept on disk a day, so an agent's start asks nothing; a failure is tried again, a sign-in asked for is kept", async () => {
+    const libHome = join(temp, 'lib-home');
+    mkdirSync(libHome, { recursive: true });
+    const TOOLS = [{ name: 'search_coding_agent_sessions', description: 'd', inputSchema: { type: 'object' } }, { name: 'not_ours', description: 'x' }];
+    let answer = 'ok';
+    const asked = [];
+    const request = async (_url, init) => {
+        asked.push(init.headers.Authorization ?? null);
+        if (answer === 'down') throw new Error('offline');
+        if (answer === '401') return new Response('{"error":"sign in"}', { status: 401, headers: { 'content-type': 'application/json' } });
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { tools: TOOLS } }), { headers: { 'content-type': 'application/json' } });
+    };
+    let clock = 1_000_000;
+    const lib = (token = 'kp_a') => siteLibrary({ site: 'https://kp.test', token, request, client: { name: 't', version: '1' }, home: libHome, now: () => clock });
+    const names = (r) => r.tools.map((t) => t.name);
+
+    assert.deepEqual(names(await lib().list()), ['search_coding_agent_sessions']);
+    // Another agent start, a new process: from the disk, not the site.
+    assert.deepEqual([names(await lib().list()), asked.length], [['search_coding_agent_sessions'], 1]);
+    // A day later the site is down: the list kept before, and the next tools/list asks again.
+    clock += 25 * 3600_000;
+    answer = 'down';
+    assert.deepEqual(await lib().list().then((r) => [names(r), r.retry]), [['search_coding_agent_sessions'], true]);
+    assert.equal(JSON.parse(readFileSync(join(libHome, 'library-tools.json'), 'utf8')).stale, true);
+    answer = 'ok';
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const replies = [];
+    output.on('data', (chunk) => replies.push(...chunk.toString().trim().split('\n').map((l) => JSON.parse(l))));
+    answer = 'down';
+    rmSync(join(libHome, 'library-tools.json'));
+    const done = serve({ home, input, output, version: 'test', library: lib() });
+    input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' })}\n`);
+    await new Promise((r) => setTimeout(r, 200));
+    answer = 'ok';
+    input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' })}\n`);
+    input.end();
+    await done;
+    const listed = (id) => replies.find((r) => r.id === id).result.tools.map((t) => t.name).includes('search_coding_agent_sessions');
+    assert.deepEqual([listed(1), listed(2)], [false, true], 'a failure is not kept as no tools for the process');
+    // Signed out, and the site wants a sign-in: kept as such, no question at the next start; a sign-in asks at once.
+    const before = asked.length;
+    answer = '401';
+    assert.deepEqual(names(await lib(null).list()), []);
+    assert.deepEqual(names(await lib(null).list()), []);
+    assert.equal(asked.length, before + 1);
+    assert.equal(asked.at(-1), null, 'no token sent signed out');
+    answer = 'ok';
+    assert.deepEqual(names(await lib('kp_b').list()), ['search_coding_agent_sessions']);
+    assert.equal(asked.length, before + 2);
 });
 
 test('blame from this computer: the session behind a commit, as the site answers it', async () => {

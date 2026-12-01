@@ -1,0 +1,134 @@
+[
+ {
+  "case": "a plain prompt: its first line",
+  "text": "Fix the failing cart test.\nThen run the suite again.",
+  "line": "Fix the failing cart test.",
+  "title": "Fix the failing cart test."
+ },
+ {
+  "case": "the Claude app's reply to a quote: the person's words after the quote",
+  "text": "<!-- reply 1 -->\n> Move the cookie setup out of the page\n> or into a file of its own\n\nmoved it, check again",
+  "line": "moved it, check again",
+  "title": "moved it, check again"
+ },
+ {
+  "case": "a reply of one word: that word, though it names nothing",
+  "text": "<!-- reply -->\n> The scarf is still in the examples\n\ngo",
+  "line": "go",
+  "title": null
+ },
+ {
+  "case": "a reply with no words of its own: the quote's first line, but no name (the quote is not the person's words)",
+  "text": "<!-- reply -->\n> Only the quote\n> and the rest of it",
+  "line": "Only the quote",
+  "title": null
+ },
+ {
+  "case": "a picture first: the line after it",
+  "text": "[image]\nThe button overlaps the footer on a phone",
+  "line": "The button overlaps the footer on a phone",
+  "title": "The button overlaps the footer on a phone"
+ },
+ {
+  "case": "what brackets hold is left out of the line",
+  "text": "[Image #1] the button   overlaps the footer",
+  "line": "the button overlaps the footer",
+  "title": "the button overlaps the footer"
+ },
+ {
+  "case": "a file named alone, then the words",
+  "text": "@\"~\\Downloads\\a b.pdf\"\nHere is the comic. It has a few problems.",
+  "line": "Here is the comic. It has a few problems.",
+  "title": "Here is the comic. It has a few problems."
+ },
+ {
+  "case": "files named and nothing else: the line as it is",
+  "text": "@notes.md @plan.md",
+  "line": "@notes.md @plan.md",
+  "title": null
+ },
+ {
+  "case": "a command",
+  "text": "/compact",
+  "line": "/compact",
+  "title": null
+ },
+ {
+  "case": "one word",
+  "text": "ok",
+  "line": "ok",
+  "title": null
+ },
+ {
+  "case": "a bare link, then what to do with it",
+  "text": "https://example.com/notes\nRead this page and sum it up",
+  "line": "Read this page and sum it up",
+  "title": "Read this page and sum it up"
+ },
+ {
+  "case": "a link with no scheme alone",
+  "text": "www.example.com",
+  "line": "www.example.com",
+  "title": null
+ },
+ {
+  "case": "one word before a list: the list's first line",
+  "text": "Needed:\n- move the jobs to Horizon\n- keep three retries",
+  "line": "- move the jobs to Horizon",
+  "title": "- move the jobs to Horizon"
+ },
+ {
+  "case": "Codex's frame: the request under its heading",
+  "text": "# Files mentioned by the user:\n\n## notes.md: /home/you/shop/notes.md\n\n## My request:\nTurn the notes into a plan.",
+  "line": "Turn the notes into a plan.",
+  "title": "Turn the notes into a plan."
+ },
+ {
+  "case": "Codex's frame with no request under it: nothing",
+  "text": "# Files mentioned by the user:\n\n## notes.md: /home/you/shop/notes.md\n",
+  "line": "",
+  "title": null
+ },
+ {
+  "case": "a handoff brief: its task, a reply in it read as any",
+  "text": "# Handoff from Claude Code\n\nThe session handed off: /home/you/shop.\n\n## Task\n\n<!-- reply -->\n> Count it by IP\n\nCount the throttle by email instead\n\n## Files changed\n\n- app/Throttle.php",
+  "line": "Count the throttle by email instead",
+  "title": "Count the throttle by email instead"
+ },
+ {
+  "case": "a handoff brief that found no prompt: nothing",
+  "text": "# Handoff from Codex\n\n## Task\n\n(no prompt found in the session)\n\n## Files changed\n\n- a.txt",
+  "line": "",
+  "title": null
+ },
+ {
+  "case": "spaces of any kind run together into one, and are trimmed",
+  "text": "  Fix the   cart　test ",
+  "line": "Fix the cart test",
+  "title": "Fix the cart test"
+ },
+ {
+  "case": "a byte order mark is a space, a next-line character is not (as JavaScript's \\s has them)",
+  "text": "﻿Fix\u0085the cart",
+  "line": "Fix\u0085the cart",
+  "title": "Fix\u0085the cart"
+ },
+ {
+  "case": "Windows line ends",
+  "text": "first line here\r\nsecond line",
+  "line": "first line here",
+  "title": "first line here"
+ },
+ {
+  "case": "a comment with words after it on its line: not a reply's mark",
+  "text": "<!-- note --> keep this one",
+  "line": "<!-- note --> keep this one",
+  "title": "<!-- note --> keep this one"
+ },
+ {
+  "case": "a quote the person typed, with no reply's mark: their words",
+  "text": "> quoted by hand\nmy answer to it",
+  "line": "> quoted by hand",
+  "title": "> quoted by hand"
+ }
+]

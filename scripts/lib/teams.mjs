@@ -1,0 +1,95 @@
+/**
+ * The person's teams as /api/v1/me lists them, kept on this computer (~/.keepplain/teams.json, private like the
+ * sign-in), for auto mode "team" to decide here whether a session's repository is a team's (changed 1.12.2026: each
+ * sync asked the site with the repository's address, ?remote=, for repositories of no team too).
+ *
+ * Kept whenever /api/v1/me is asked anyway (login, whoami, auto on, share auto, the import of past sessions), and asked
+ * again by auto mode when older than TEAMS_MS: at most once an hour, with no repository named. An hour, not a day: a
+ * session held as not a team's is looked at again as it grows and when it ends, so a repository just added to a team is
+ * picked up within the hour, the session going on included; `keepplain whoami` or `keepplain auto on` take it at once.
+ * A list of another site or sign-in (a hash of the token), or of a format this program does not know, is not used: it
+ * is asked for again.
+ *
+ * What a team's repositories are (TeamRouter::byRepository on the site): its GitHub owners', and beyond them the names
+ * the site lists for the person (`repositories`: the team's own repositories with the names they had, for a member who
+ * sees every session of the team, and the names the person's own sessions gave; never one only another member's
+ * session knows). So a repository the site knows of only from someone else's session is not a team's here: its session
+ * stays with the person, the safe side. A list the site cut short (`repositories_truncated`) is told in the log.
+ */
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { home, writePrivate } from './credentials.mjs';
+
+export const TEAMS_MS = 3600_000;
+/** The shape of teams.json; another one is asked for again. */
+const FORMAT = 1;
+
+const file = (dir) => join(dir, 'teams.json');
+const signedAs = (token) => (token ? createHash('sha256').update(token).digest('hex').slice(0, 16) : null);
+const lower = (list) => (Array.isArray(list) ? list.filter((x) => typeof x === 'string').map((x) => x.toLowerCase()) : null);
+
+/** Keeps the teams of /api/v1/me's answer $me for $site and the sign-in $token. */
+export function saveTeams(site, token, me, dir = home(), now = Date.now()) {
+    if (!token || !me || !Array.isArray(me.teams)) return;
+    const teams = me.teams.map((t) => ({
+        slug: t.slug,
+        name: t.name ?? null,
+        auto_capture: Boolean(t.auto_capture),
+        // The team changed what it sees and waits for the person to agree (TeamConsent): its sessions wait too.
+        consent_pending: Boolean(t.consent_pending),
+        consent_url: typeof t.consent_url === 'string' ? t.consent_url : null,
+        owners: lower(t.github_owners) ?? [],
+        // The full names a team has beyond its owners: null from a site that does not say them, so the owners decide.
+        repositories: lower(t.repositories),
+        truncated: Boolean(t.repositories_truncated ?? me.repositories_truncated),
+    }));
+    try {
+        writePrivate(file(dir), JSON.stringify({ format: FORMAT, site: site.replace(/\/+$/, ''), signed: signedAs(token), user: me.username ?? null, at: now, teams }, null, 2) + '\n');
+    } catch {
+        // Not written: auto mode asks again.
+    }
+}
+
+/** The teams kept for $site and the sign-in $token, when younger than TEAMS_MS: [{slug, name, auto_capture, …}], else null. */
+export function keptTeams(site, token, dir = home(), now = Date.now()) {
+    try {
+        const kept = JSON.parse(readFileSync(file(dir), 'utf8'));
+        if (kept?.format !== FORMAT || !token || kept.site !== site.replace(/\/+$/, '') || kept.signed !== signedAs(token) || !Array.isArray(kept.teams)) return null;
+        return now - kept.at >= 0 && now - kept.at < TEAMS_MS ? kept.teams : null;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * The one team among $teams whose repository $remote is (https://github.com/<owner>/<name>), as the site decides it
+ * (TeamRouter::byRepository): a team claiming its owner; none claiming it, a team naming the repository itself; none when
+ * no team or several do.
+ */
+export function teamOf(teams, remote) {
+    const owner = /^https:\/\/github\.com\/([A-Za-z0-9-]+)\//.exec(remote ?? '')?.[1]?.toLowerCase();
+    if (!owner) return null;
+    let matches = teams.filter((t) => t.owners.includes(owner));
+    const name = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)$/.exec(remote)?.[1]?.toLowerCase();
+    if (!matches.length && name) matches = teams.filter((t) => t.repositories?.includes(name));
+
+    return matches.length === 1 ? matches[0] : null;
+}
+
+/**
+ * Auto mode "team" for a session of $remote: {team} to send it there, or {why, log} to hold it — not a team's repository
+ * that asks for its sessions (with a word when a list was cut short), or a team that waits for the person's consent.
+ */
+export function teamDecision(teams, remote) {
+    const team = teamOf(teams, remote);
+    if (!team?.auto_capture) {
+        const cut = teams.some((t) => t.truncated) ? ' The site cut the list of a team\'s repositories short: one under the team\'s GitHub owners always counts.' : '';
+        return { why: 'not a team repository', log: `skipped: not a repository of a team that asks for automatic sending (looked at again when the session grows).${cut}` };
+    }
+    if (team.consent_pending) {
+        return { why: 'waiting for your consent', log: `skipped: the ${team.name ?? team.slug} team changed what it sees and waits for you to agree${team.consent_url ? `: ${team.consent_url}` : ''} (looked at again when the session grows; keepplain whoami takes your answer at once)` };
+    }
+
+    return { team };
+}

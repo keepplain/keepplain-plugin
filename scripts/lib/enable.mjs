@@ -38,6 +38,9 @@ import { autoMode, inBackground, setAutoMode } from './auto.mjs';
 import { manualHookLines as antigravityHookLines, manualServerLines as antigravityServerLines, installAntigravity, SKILLS as ANTIGRAVITY_SKILLS, uninstallAntigravity } from './antigravity-install.mjs';
 import { manualHookLines as cursorHookLines, installCursor, SKILLS as CURSOR_SKILLS, uninstallCursor } from './cursor-install.mjs';
 import { hooksOf, installedHooks, installHooks, manualHookLines, removeHooks, TRAILER } from './githooks.mjs';
+import { enabled as limitsEnabled, shareState as limitsShare, uninstall as uninstallLimits } from '../limits/cli.mjs';
+import { limitsDir } from '../limits/samples.mjs';
+import { rulesOn } from './rules.mjs';
 import { home, savedUsername, writePrivate } from './credentials.mjs';
 import { Failure } from './failure.mjs';
 import { describeProjects, findPast, PAST_DAYS, pastDays, pastState, pastSummary, queuePast, setPastState, teamOffers } from './past.mjs';
@@ -352,6 +355,11 @@ export async function disable({ interactive, flags, json = false }) {
         .map((root) => hooksOf(root))
         .filter((repo) => repo && !repo.shared && installedHooks(repo).length);
     const addedLibrary = readChoices().cursor?.mcp === 'added';
+    // The recording of Claude's limits (`keepplain limits install`): the status line in Claude Code's settings and the
+    // mark the hooks module asks, both outside the plugin, so taking the plugin out leaves them (changed 1.12.2026: the
+    // status line kept recording, and sharing went on, after disable). Taken off with Claude Code, as `limits
+    // uninstall` does: the person's own status line back, the samples kept.
+    const limits = (whole || agents.some((a) => a.id === 'claude-code')) && limitsEnabled();
     const plan = [
         ...state.filter((s) => s.ours).map((s) => {
             if (s.agent.id === 'cursor') return `Cursor: take the hooks and skills${addedLibrary ? ' and the library entry' : ''} out of ~/.cursor`;
@@ -362,6 +370,7 @@ export async function disable({ interactive, flags, json = false }) {
             return `${s.agent.name}: uninstall ${PLUGIN_ID} and its marketplace`;
         }),
         ...repos.map((repo) => `Git hooks: take ours out of ${repo.dir}`),
+        ...(limits ? [`Limits: stop recording Claude's usage limits and put your own status line back (the samples stay in ${limitsDir()})`] : []),
         ...(whole && existsSync(pluginDir()) ? [`Delete ${pluginDir()}`] : []),
     ];
     if (!plan.length) {
@@ -415,6 +424,10 @@ export async function disable({ interactive, flags, json = false }) {
         }
     }
     for (const repo of repos) removeHooks(repo);
+    if (limits) {
+        const undone = uninstallLimits();
+        say(`Limits: recording stopped${undone.restored ? `, your status line is back (${undone.restored})` : ''}; the samples stay in ${limitsDir()}. Connecting KeepPlain again does not start it: keepplain limits install does.`);
+    }
     if (whole && !failed.length) {
         rmSync(pluginDir(), { recursive: true, force: true });
         rmSync(choicesFile(), { force: true });
@@ -429,6 +442,13 @@ export function status({ site, version }) {
     const lines = [`keepplain ${version}: ${BINARY_VERSION ? selfProgram()[0] : `${selfProgram().join(' ')} (the scripts, under Node)`}`];
     const user = savedUsername(site);
     lines.push(`Site:         ${site}, ${user ? `signed in as @${user}` : 'not signed in (keepplain login)'}`);
+    lines.push(rulesOn(site)
+        ? 'Rules:        on: sessions ask the site for your rules and whether a team changed its block here (keepplain rules off stops it)'
+        : "Rules:        off: sessions ask the site nothing about rules; a team's block in a repository's files works as written, you are not told when the team changes it (keepplain rules on)");
+    const share = limitsShare();
+    lines.push(limitsEnabled()
+        ? `Limits:       recording Claude's usage limits on this computer (keepplain limits uninstall stops it); sharing ${share.on ? 'on: the fitted numbers go to your account once a day (keepplain limits share off)' : 'off'}`
+        : `Limits:       not recording${share.on ? "; sharing is on: once a day the end of a Codex turn sends Codex's numbers and those of what was recorded before (keepplain limits share off)" : ''}`);
     for (const agent of detectAgents()) {
         if (!agent.present) {
             lines.push(`${agent.name.padEnd(13)} not found`);

@@ -1,6 +1,6 @@
 // Generated from the site's resources/js/lib/transcriptTurns.ts by `npm run plugin:sync`. Do not edit here: change the site's
 // file and sync again. test/generated.test.mjs checks this hash of everything below, so an edit here fails the tests.
-// sha256:50252a1e614341e843ccee1a9f476f88e38864faa21f1d6cfa75d3eff2cde224
+// sha256:8249eb62b941bd9933e1c6387b81a1f952ffc71c5c4202e0e7c8b15274800310
 
 /**
  * The turns of a session, read in the browser for /transcript (docs/transcript-tool-brief.md): the page shows a session
@@ -200,6 +200,91 @@ export function personRequest(text) {
         text = at < 0 ? '' : text.slice(at + '</INSTRUCTIONS>'.length);
     }
     return text.replace(/^(?:\s*<(environment_context|user_instructions)>[\s\S]*?<\/\1>)+/u, '');
+}
+/** The head of a handoff brief the program writes (its buildBrief): "# Handoff from Claude Code". */
+const BRIEF_HEAD = /^# Handoff from [^\n]+\n/;
+/**
+ * The person's task in a handoff brief the program wrote, as the session the brief started has it for its first prompt:
+ * the text under its "## Task" heading ('' when the brief found no prompt in the session handed off); null when the
+ * text is no brief.
+ */
+export function briefTask(text) {
+    const s = text.replace(/\r\n/g, '\n');
+    if (!BRIEF_HEAD.test(s))
+        return null;
+    const task = /\n## Task\n\n([\s\S]*?)(?:\n## |$)/.exec(s);
+    return task && task[1].trim() !== '(no prompt found in the session)' ? task[1].trim() : '';
+}
+/** A line that is an HTML comment and nothing else: "<!-- reply 1 -->", the Claude app's mark of a reply to a quote. */
+const REPLY_MARK = /^<!--[\s\S]*?-->$/;
+/** A line that names files and nothing else: Claude Code's "@path", '@"a path with spaces"' for a file it attaches. */
+const MENTIONS = /^(?:@(?:"[^"\n]+"|\S+)\s*)+$/;
+/**
+ * The lines of a prompt that are the person's words, trimmed, empty ones left out: without the frame (briefTask,
+ * personRequest), nor a reply's mark and the quote right after it (its lines open with ">"), kept apart in `quote`
+ * without the ">".
+ */
+function personLines(text) {
+    const said = [];
+    const quote = [];
+    let quoted = false;
+    for (const raw of (briefTask(text) ?? personRequest(text)).split('\n')) {
+        const trimmed = raw.trim();
+        if (REPLY_MARK.test(trimmed)) {
+            quoted = true;
+            continue;
+        }
+        if (quoted && trimmed.startsWith('>')) {
+            const line = trimmed.replace(/^>\s*/, '');
+            if (line)
+                quote.push(line);
+            continue;
+        }
+        quoted = false;
+        if (trimmed)
+            said.push(trimmed);
+    }
+    return { said, quote };
+}
+/** A line of the person's as a name has it, when it says something (promptTitle), else null. */
+function saying(trimmed) {
+    const line = trimmed.replace(/\[[^\]\n]*\]/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!line || line.startsWith('/') || !/\s/.test(line) || /^(https?:\/\/|www\.)\S+$/i.test(line) || MENTIONS.test(line))
+        return null;
+    return line;
+}
+/**
+ * The first line of a prompt that says something, whole, or null (WorkMemory::promptTitle, the same rule,
+ * tests/Fixtures/slim/prompt-lines.json). The person's words only (personLines): not Codex's frame, not a handoff
+ * brief around its task, not the Claude app's reply mark and the quote after it. A line says something when it is more
+ * than one word once what brackets hold is left out ("[image]", "[Pasted text #1]"), and is not a /command, a bare link
+ * or files named alone ("@notes.md"). Spaces in it run together into one.
+ */
+export function promptTitle(text) {
+    for (const line of personLines(text).said) {
+        const said = saying(line);
+        if (said)
+            return said;
+    }
+    return null;
+}
+/**
+ * What a prompt is about in one line, whole (each caller cuts it): the line that says something (promptTitle); in a
+ * prompt where none does, the first line of the person's words ("ok", "/compact", "@plan.md"), else the first line of
+ * the quote it replies to; '' for a prompt with neither. The label of a prompt in the viewer's list of them and the
+ * session's title from its first prompt (transcriptHtml.ts, a copy there, since that file stands alone in the desktop
+ * app), a draft's name before it has a title (SessionParts::firstPrompt through WorkMemory::promptLine), and the
+ * program's labels and names of prompts and sessions. A message from another session is not a prompt: its first line
+ * is its label.
+ */
+export function promptLine(text) {
+    const { said, quote } = personLines(text);
+    for (const line of said) {
+        const named = saying(line);
+        if (named)
+            return named;
+    }
+    return (said[0] ?? quote[0] ?? '').replace(/\s+/g, ' ');
 }
 /** Which of the waiting calls a result answers: the one its `of` names, else the first (pairCalls). */
 function answered(waiting, of) {

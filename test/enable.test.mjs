@@ -243,6 +243,28 @@ test('disable takes it all off and keeps the sign-in; refresh lays it out again 
     assert.match((await cli(['disable', '--yes'])).out, /is not installed here; nothing to take off/);
 });
 
+test("disable stops the recording of Claude's limits too: the person's status line back, the samples kept, status says so", async () => {
+    // The person's own status line, then limits recording wired in front of it.
+    writeFileSync(join(dir, 'claude', 'settings.json'), JSON.stringify({ statusLine: { type: 'command', command: 'my-line.sh' } }));
+    await cli(['enable', '--yes']);
+    assert.equal((await cli(['limits', 'install'])).ok, true);
+    writeFileSync(join(dir, 'ct', 'limits', 'samples.jsonl'), '{"at":1}\n');
+    assert.match(JSON.parse(readFileSync(join(dir, 'claude', 'settings.json'), 'utf8')).statusLine.command, /limits record|cli\.mjs" record/);
+    assert.match((await cli(['status'])).out, /Limits: +recording Claude's usage limits on this computer/);
+
+    const off = await cli(['disable', '--yes']);
+    assert.equal(off.ok, true, off.out);
+    assert.match(off.out, /- Limits: stop recording Claude's usage limits and put your own status line back/);
+    assert.match(off.out, /Limits: recording stopped, your status line is back \(my-line\.sh\); the samples stay in .*Connecting KeepPlain again does not start it: keepplain limits install does\./);
+    assert.equal(JSON.parse(readFileSync(join(dir, 'claude', 'settings.json'), 'utf8')).statusLine.command, 'my-line.sh');
+    assert.equal(existsSync(join(dir, 'ct', 'limits', 'enabled')), false);
+    assert.ok(existsSync(join(dir, 'ct', 'limits', 'samples.jsonl')), 'the samples stay');
+    assert.match((await cli(['status'])).out, /Limits: +not recording/);
+    // Connecting again leaves it off: the person turned it on, on its own.
+    await cli(['enable', '--yes']);
+    assert.equal(JSON.parse(readFileSync(join(dir, 'claude', 'settings.json'), 'utf8')).statusLine.command, 'my-line.sh');
+});
+
 /** The JSON lines a --json command printed. */
 const events = (out) => out.split('\n').filter((l) => l.startsWith('{')).map((l) => JSON.parse(l));
 

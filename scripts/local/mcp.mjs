@@ -12,7 +12,9 @@
  * `keepplain memory chat on` it names the record's number for the person's `keep N`.
  */
 import { execFileSync } from 'node:child_process';
-import { statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { context, excerpt, NOTICE, search, attach } from './memory.mjs';
 import { getMemory, KINDS, markTurn, noteOpened, remember, reviseMemory, SCOPES } from './memory-records.mjs';
@@ -24,6 +26,7 @@ import { detectStacks } from '../lib/stacks.mjs';
 import { currentHead, projectOf } from '../lib/git.mjs';
 import { privacyScan } from '../lib/privacy-settings.mjs';
 import { currentCursorSession } from '../lib/cursor.mjs';
+import { writePrivate } from '../lib/credentials.mjs';
 
 const PROTOCOL = '2025-06-18';
 
@@ -347,9 +350,17 @@ export async function serve({ home, input = process.stdin, output = process.stdo
                 } else if (method === 'ping') {
                     send({ jsonrpc: '2.0', id, result: {} });
                 } else if (method === 'tools/list') {
-                    if (library && libraryTools === null) libraryTools = await library.list().catch(() => []);
+                    // Once a process when the list came (siteLibrary keeps it on disk); after a failure, the list kept
+                    // before (or none) for this answer, and the next tools/list asks again (changed 1.12.2026: a
+                    // failure was kept as no tools for the whole process).
+                    let given = libraryTools;
+                    if (library && libraryTools === null) {
+                        const got = await library.list().catch(() => ({ tools: [], retry: true }));
+                        given = got.tools;
+                        if (!got.retry) libraryTools = got.tools;
+                    }
                     const chat = chatFor(agent, home);
-                    send({ jsonrpc: '2.0', id, result: { tools: [...[...MEMORY, ...RECORDS].map((tool) => listed(tool, chat)), ...(libraryTools ?? [])] } });
+                    send({ jsonrpc: '2.0', id, result: { tools: [...[...MEMORY, ...RECORDS].map((tool) => listed(tool, chat)), ...(given ?? [])] } });
                 } else if (method === 'tools/call') {
                     const name = params?.name;
                     if (RECORDS.some((t) => t.name === name)) send({ jsonrpc: '2.0', id, result: await callRecord(home, name, params.arguments, { agent }) });
@@ -370,11 +381,20 @@ export async function serve({ home, input = process.stdin, output = process.stdo
     }
 }
 
+/** How long the library's list of tools kept on disk is used before the site is asked again. */
+export const LIBRARY_TOOLS_MS = 24 * 3600_000;
+
 /**
  * The library's tools through the site's MCP server: its tools/list (for their own descriptions and schemas) and
  * tools/call, with $token when this computer is signed in. $request is lib/http.mjs's.
+ *
+ * The list is kept on disk ($home/library-tools.json, LIBRARY_TOOLS_MS), for this site and this sign-in (a hash of the
+ * token, or none), so an agent's start does not ask the site (changed 1.12.2026: every `keepplain mcp` process asked at
+ * its first tools/list). A site that wants a sign-in (401: its MCP server in closed beta) is kept so too, as no tools.
+ * list() answers {tools, retry}: retry when the site could not be asked or answered wrong, so a later tools/list of the
+ * same process asks again; then the list kept before, if any, is used, marked stale in the file.
  */
-export function siteLibrary({ site, token, request, client }) {
+export function siteLibrary({ site, token, request, client, home = null, now = () => Date.now() }) {
     const post = async (method, params) => {
         const response = await request(`${site}/mcp`, {
             method: 'POST',
@@ -384,15 +404,59 @@ export function siteLibrary({ site, token, request, client }) {
         });
         const body = await response.text();
         const event = body.split(/\r?\n/).filter((l) => l.startsWith('data:')).map((l) => l.slice(5).trim()).find((e) => e.startsWith('{'));
+        let answer = null;
+        try {
+            answer = JSON.parse((response.headers.get('content-type') ?? '').includes('event-stream') ? event ?? '' : body);
+        } catch {
+            if (response.ok) throw new Error(`The library answered ${response.status} with no JSON.`);
+        }
 
-        return JSON.parse((response.headers.get('content-type') ?? '').includes('event-stream') ? event ?? '' : body);
+        return { status: response.status, answer };
     };
+    const file = home ? join(home, 'library-tools.json') : null;
+    const signed = token ? createHash('sha256').update(token).digest('hex').slice(0, 16) : null;
+    const kept = () => {
+        try {
+            const k = JSON.parse(readFileSync(file, 'utf8'));
+            return k && k.site === site && k.signed === signed ? k : null;
+        } catch {
+            return null;
+        }
+    };
+    const keep = (k) => {
+        if (!file) return;
+        try {
+            writePrivate(file, JSON.stringify({ site, signed, ...k }, null, 2) + '\n');
+        } catch {
+            // A folder that cannot be written: asked again next time.
+        }
+    };
+    const tools = (k) => (k?.needs_sign_in ? [] : Array.isArray(k?.tools) ? k.tools : []);
 
     return {
-        list: async () => ((await post('tools/list', {})).result?.tools ?? []).filter((t) => LIBRARY.includes(t.name)),
+        list: async () => {
+            const before = file ? kept() : null;
+            if (before && now() - before.at >= 0 && now() - before.at < LIBRARY_TOOLS_MS && !before.stale) return { tools: tools(before), retry: false };
+            try {
+                const { status, answer } = await post('tools/list', {});
+                // Without a token, a site that wants one: kept as no tools, asked again after LIBRARY_TOOLS_MS.
+                if (status === 401 && !token) {
+                    keep({ at: now(), needs_sign_in: true });
+                    return { tools: [], retry: false };
+                }
+                if (status < 200 || status >= 300 || !Array.isArray(answer?.result?.tools)) throw new Error(`The library answered ${status}.`);
+                const listed = answer.result.tools.filter((t) => LIBRARY.includes(t.name));
+                keep({ at: now(), tools: listed });
+                return { tools: listed, retry: false };
+            } catch {
+                if (before) keep({ ...before, stale: true });
+                return { tools: tools(before), retry: true };
+            }
+        },
         call: async (name, args) => {
             try {
-                const answer = await post('tools/call', { name, arguments: args, _meta: { 'io.modelcontextprotocol/clientInfo': client } });
+                const { answer } = await post('tools/call', { name, arguments: args, _meta: { 'io.modelcontextprotocol/clientInfo': client } });
+                if (!answer) return error('The library did not answer.');
                 return answer.result ?? error(String(answer.error?.message ?? 'The library did not answer.'));
             } catch (e) {
                 return error(`Could not reach the KeepPlain library: ${e?.message ?? e}`);

@@ -29,6 +29,7 @@ const requests = [];
 const server = createServer((req, res) => {
     const url = new URL(req.url, 'http://x');
     requests.push({ url: req.url, auth: req.headers.authorization ?? null, etag: req.headers['if-none-match'] ?? null });
+    if (answer === 'fail') return res.writeHead(503).end();
     if (url.pathname !== '/api/v1/rules') return res.writeHead(404).end();
     if (req.headers.authorization !== `Bearer ${TOKEN}`) return res.writeHead(401, { 'Content-Type': 'application/json' }).end('{}');
     if (req.headers['if-none-match'] === '"abc123abc123"' && answer === 'rules') return res.writeHead(304, { ETag: '"abc123abc123"' }).end();
@@ -82,9 +83,9 @@ beforeEach(() => {
 const signedIn = { KEEPPLAIN_TOKEN: TOKEN };
 const state = () => (existsSync(join(home, 'ct', 'rules.json')) ? JSON.parse(readFileSync(join(home, 'ct', 'rules.json'), 'utf8')) : { repos: {} });
 const entry = () => Object.values(state().repos)[0];
-const startHook = (extra = {}, [program, args] = hookCommand('session-start')) => new Promise((resolve, reject) => {
+const startHook = (extra = {}, [program, args] = hookCommand('session-start'), cwd = join(repo, 'app')) => new Promise((resolve, reject) => {
     const child = execFile(program, args, { env: { ...env, ...extra } }, (error, stdout) => (error ? reject(error) : resolve(stdout)));
-    child.stdin.end(JSON.stringify({ session_id: '0b5e2c1a-7d4f-4e2b-9a3c-6f1d8e2b4a70', conversation_id: '0b5e2c1a-7d4f-4e2b-9a3c-6f1d8e2b4a70', cwd: join(repo, 'app'), workspace_roots: [join(repo, 'app')], hook_event_name: 'SessionStart', source: 'startup' }));
+    child.stdin.end(JSON.stringify({ session_id: '0b5e2c1a-7d4f-4e2b-9a3c-6f1d8e2b4a70', conversation_id: '0b5e2c1a-7d4f-4e2b-9a3c-6f1d8e2b4a70', cwd, workspace_roots: [cwd], hook_event_name: 'SessionStart', source: 'startup' }));
 });
 const cli = (args, extra = {}) => run(...coders(['rules', ...args]), { env: { ...env, ...extra }, cwd: join(repo, 'app') }).then(({ stdout }) => ({ ok: true, out: stdout }), (e) => ({ ok: false, out: e.stdout + e.stderr }));
 
@@ -212,15 +213,43 @@ test('a team block already in the repository is named, so the site leaves it out
 });
 
 test('off on this computer, by the environment, or signed out: nothing asked, nothing added', async () => {
-    // The words say what off does since M2: the site is not asked; the rules accepted already stay (the memory has them).
+    // A team's block in the repository's files: its check is a question about rules too.
+    mkdirSync(join(repo, '.keepplain'));
+    writeFileSync(join(repo, '.keepplain', 'uses.json'), JSON.stringify([{ team: 'acme', stack: 'laravel', hash: 'a1a1', format: 'rule', agent: 'claude', path: 'CLAUDE.md' }]));
+    // The words say what off does: the site is not asked at all; the rules accepted already stay (the memory has them),
+    // and the team's block works as written, the person just not told of a change.
     const off = await cli(['off'], signedIn);
     assert.equal(off.ok, true);
-    assert.match(off.out, /the site is not asked for them, and nothing new from it waits in the memory\. The rules you accepted already stay in force/);
+    assert.match(off.out, /a session asks .* nothing about rules, and nothing new from it waits in the memory\. The rules you accepted already stay in force .* a team's block in a repository's files works as written; you are just not told when the team changes it/);
+    // Never checked: due, so only the switch keeps the check from going.
+    rmSync(join(home, 'ct', 'team-rules.json'), { force: true });
     assert.equal(await startHook(signedIn), '');
     assert.equal(await startHook({ ...signedIn, KEEPPLAIN_RULES: '0' }), '');
     assert.equal(await startHook(), '');
+    // What an earlier check found is not said either: off, the person is not told of a change.
+    writeFileSync(join(home, 'ct', 'team-rules.json'), JSON.stringify({ [`${env.KEEPPLAIN_URL}|acme|laravel`]: { hash: 'b2b2', changes: [], checked_at: Date.now() } }));
+    assert.equal(await startHook(signedIn), '');
+    await cli(['on'], signedIn);
+    assert.match(await startHook(signedIn), /The acme team changed its rules for laravel/, 'on, it is said');
+    // That start's own fetch in the background: let it finish before counting again.
+    await waitFor(() => requests.some((r) => r.url.startsWith('/api/v1/rules')) && entry());
+    await cli(['off'], signedIn);
+    requests.length = 0;
+    rmSync(join(home, 'ct', 'team-rules.json'), { force: true });
+    rmSync(join(home, 'ct', 'rules.json'), { force: true });
+    await cli(['off'], signedIn);
+    // `rules` with nothing kept: says it is off and how to ask, and asks nothing; --refresh is the person asking.
+    const shown = await cli([], signedIn);
+    assert.match(shown.out, /Rules are off on this computer: a session asks .* nothing about rules, and nothing is kept for this repository\.\n.*rules on turns them on; .*rules --refresh asks the site once now/);
+    // The check itself, as a hook from before the switch would start it: nothing either.
+    await run(...coders(['team-rules-check', `--cwd=${repo}`]), { env: { ...env, ...signedIn } });
     await new Promise((r) => setTimeout(r, 300));
-    assert.equal(requests.filter((r) => r.url.startsWith('/api/v1/rules')).length, 0);
+    assert.deepEqual(requests.map((r) => r.url), [], 'not the rules, not the team block');
+    assert.ok((await cli(['--refresh'], signedIn)).out.includes('Rules are off on this computer'));
+    assert.equal(requests.filter((r) => r.url.startsWith('/api/v1/rules')).length, 1);
+    requests.length = 0;
+    rmSync(join(repo, '.keepplain'), { recursive: true });
+    rmSync(join(home, 'ct', 'rules.json'), { force: true });
 
     const on = await cli(['on'], signedIn);
     // On: asked hourly; here (Node, no memory store) a session is only told how many, never given the text.
@@ -252,6 +281,41 @@ test('`rules` shows what the site has for this repository, and why; not that a s
     assert.equal(await startHook(signedIn), '');
     rmSync(join(repo, 'composer.json'));
     assert.match((await cli(['--refresh'], signedIn)).out, /No stack found .*: only your rules for every session apply here\./);
+});
+
+test('a failed ask waits an hour, not the next start: the rules and a team block alike', async () => {
+    rmSync(join(home, 'ct', 'team-rules.json'), { force: true });
+    mkdirSync(join(repo, '.keepplain'));
+    writeFileSync(join(repo, '.keepplain', 'uses.json'), JSON.stringify([{ team: 'acme', stack: 'laravel', hash: 'a1a1', format: 'rule', agent: 'claude', path: 'CLAUDE.md' }]));
+    answer = 'fail';
+    await startHook(signedIn);
+    await waitFor(() => requests.some((r) => r.url.startsWith('/t/')) && requests.some((r) => r.url.startsWith('/api/v1/rules')));
+    await waitFor(() => Object.keys(state().failed ?? {}).length === 1 && JSON.parse(readFileSync(join(home, 'ct', 'team-rules.json'), 'utf8'))[Object.keys(JSON.parse(readFileSync(join(home, 'ct', 'team-rules.json'), 'utf8')))[0]]?.failed_at);
+    const asked = requests.length;
+    answer = 'rules';
+    await startHook(signedIn);
+    await startHook(signedIn);
+    await new Promise((r) => setTimeout(r, 500));
+    assert.equal(requests.length, asked, 'nothing asked again within the hour');
+    // The person asking is never held back.
+    assert.equal((await cli(['--refresh'], signedIn)).ok, true);
+    assert.equal(requests.length, asked + 1);
+    rmSync(join(home, 'ct', 'team-rules.json'), { force: true });
+});
+
+test('asked only where rules apply: a git repository or a folder with a stack, not the home or a scratch folder', async () => {
+    const scratch = realpathSync(mkdtempSync(join(tmpdir(), 'ct-scratch-')));
+    await startHook(signedIn, hookCommand('session-start'), scratch);
+    await new Promise((r) => setTimeout(r, 400));
+    assert.equal(requests.length, 0, 'a folder of nothing: not asked');
+    writeFileSync(join(scratch, 'composer.json'), JSON.stringify({ require: { 'laravel/framework': '^12.0' } }));
+    await startHook(signedIn, hookCommand('session-start'), scratch);
+    await waitFor(() => requests.length === 1);
+    assert.equal(new URL(requests[0].url, 'http://x').searchParams.get('stacks'), 'laravel,php');
+    // A git repository with no stack: its rules for every session, and its team's by its owner.
+    rmSync(join(repo, 'composer.json'));
+    await startHook(signedIn);
+    await waitFor(() => requests.length === 2);
 });
 
 test('the line for the person names each stack and whose rules', () => {

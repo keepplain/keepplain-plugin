@@ -121,7 +121,8 @@ import { AUTO_MODES, autoMode, autoSession, catchUp, currentSize, inBackground, 
 import { siteUrl } from './lib/config.mjs';
 import { clearPendingLogin, forgetToken, home as credentialsHome, pendingLogin, savedToken, savedUsername, savePendingLogin, saveToken, writePrivate } from './lib/credentials.mjs';
 import { Failure } from './lib/failure.mjs';
-import { fileRepository, folderGitContexts, gitContext, normalizeRemote, projectOf, repositoryRoot, worktrees } from './lib/git.mjs';
+import { fileRepository, folderGitContexts, gitContext, githubRemote, normalizeRemote, projectOf, repositoryRoot, worktrees } from './lib/git.mjs';
+import { keptTeams, saveTeams, teamDecision } from './lib/teams.mjs';
 import { placeNested } from './lib/places.mjs';
 import { AGENT_IDS, AGENTS, agentArgs, agentId, commandIn, hasPluginOptions } from './lib/agent.mjs';
 import { detectAgents } from './lib/detect.mjs';
@@ -990,7 +991,7 @@ async function destination(git) {
 
     if (token) {
         try {
-            const me = await api('GET', '/api/v1/me', undefined, true, 5000);
+            const me = await fetchMe(5000);
             teams = me.teams ?? [];
             // Settings → GitHub on the site: the SessionStart hook's share auto mode starts or stops from here (lib/share.mjs).
             if (me.share) rememberAuto(site, Boolean(me.share.auto_pr));
@@ -1029,7 +1030,7 @@ async function login() {
     const wait = args.includes('--wait');
     if (token && !wait) {
         try {
-            const me = await api('GET', '/api/v1/me');
+            const me = await fetchMe();
             if (JSON_OUT) return emit({ event: 'connected', username: me.username, already: true });
             console.log(`Already connected to ${site} as @${me.username}. To connect again, run: logout, then login.`);
             return;
@@ -1509,10 +1510,10 @@ async function useTeamRules(team, stack) {
 /**
  * `keepplain team-rules-check --cwd=<repository>`: what the SessionStart hook starts in the background when a team's
  * block in the repository was not checked for a while (team rules review, stage 33). Asks the site with this site's
- * sign-in, notes what it found for the next start; prints nothing and never fails.
+ * sign-in, notes what it found for the next start; prints nothing and never fails. Nothing while rules are off here.
  */
 async function teamRulesCheck() {
-    if (!token) return;
+    if (!token || !rulesOn(site)) return;
     try {
         await checkRules(site, projectRoot(option('cwd') || process.cwd()), (path, headers) => signedGet(path, headers, 5000));
     } catch {
@@ -1566,8 +1567,8 @@ async function rules(mode) {
     if (mode === 'on' || mode === 'off') {
         setRulesOn(site, mode === 'on');
         console.log(mode === 'on'
-            ? `Rules are on: once an hour a session here asks ${site} for your rules for its repository's stacks, and your team's where the team turns that on. ${waiting}`
-            : `Rules are off on this computer: the site is not asked for them, and nothing new from it waits in the memory. The rules you accepted already stay in force; archive one in the memory to stop it. ${run('rules')} on turns them back on.`);
+            ? `Rules are on: once an hour a session here asks ${site} for your rules for its repository's stacks, and your team's where the team turns that on; in a repository with a team's block of rules (${run('use')} --team), a session asks every 6 hours whether the team changed it. ${waiting}`
+            : `Rules are off on this computer: a session asks ${site} nothing about rules, and nothing new from it waits in the memory. The rules you accepted already stay in force (archive one in the memory to stop it), and a team's block in a repository's files works as written; you are just not told when the team changes it. ${run('rules')} on turns them back on.`);
         return;
     }
     if (mode) throw new Failure(`${run('rules')} takes on or off, or nothing to show the rules here.`);
@@ -1575,6 +1576,13 @@ async function rules(mode) {
     const root = projectRoot(process.cwd());
     const facts = repositoryFacts(root);
     let entry = rulesEntry(site, root);
+    const off = !rulesOn(site);
+    // Off: the site is asked only when the person asks for it (--refresh); otherwise what was kept, if anything.
+    if (off && !entry && !args.includes('--refresh')) {
+        console.log(`Rules are off on this computer: a session asks ${site} nothing about rules, and nothing is kept for this repository.`);
+        console.log(`${run('rules')} on turns them on; ${run('rules')} --refresh asks the site once now.`);
+        return;
+    }
     if (args.includes('--refresh') || !entry) {
         try {
             entry = await fetchRules(site, root, (path, headers) => signedGet(path, headers, 8000));
@@ -1609,7 +1617,7 @@ async function rules(mode) {
 Once accepted, the rules for ${[...new Set(entry.matched.map((r) => r.label))].join(', ')} come with the prompts they matter for, matched on this computer; the rules for every session, at the start.`);
         console.log(`\nChange them: ${entry.url ?? `${site}/rules`}`);
     }
-    if (!rulesOn(site)) console.log(`\nRules are off on this computer: the site is not asked for them. ${run('rules')} on turns them on.`);
+    if (off) console.log(`\nRules are off on this computer: a session asks the site nothing about rules (a team's block in the repository's files works as written; you are not told when the team changes it). ${run('rules')} on turns them on.`);
     else console.log(`\n${waiting} A change on the site is asked for within the hour. To stop asking the site: ${run('rules')} off`);
 }
 
@@ -1734,7 +1742,7 @@ async function shareAutoMode(mode) {
     if (mode && !['on', 'off'].includes(mode)) throw new Failure(`Use: ${run('share')} auto on, or ${run('share')} auto off.`);
     const on = mode
         ? (await api('PATCH', '/api/v1/share/settings', json({ auto_pr: mode === 'on' }))).auto_pr
-        : Boolean((await api('GET', '/api/v1/me')).share?.auto_pr);
+        : Boolean((await fetchMe()).share?.auto_pr);
     rememberAuto(site, on);
     console.log(on
         ? `On: when a session starts in a public repository on github.com, the plugin puts each Build you published from it in the last two weeks into its pull request, with your gh, and tells you at the next start. Only you publish a session. Turn it off with: ${run('share')} auto off`
@@ -1929,7 +1937,7 @@ async function auto(mode) {
     }
     if (!token) throw notConnected();
 
-    const me = await api('GET', '/api/v1/me');
+    const me = await fetchMe();
     const asking = (me.teams ?? []).filter((t) => t.auto_capture);
     setAutoMode(site, chosen, AGENT.id);
     if (chosen === 'push') {
@@ -1938,7 +1946,7 @@ async function auto(mode) {
         console.log(`Auto mode is on. ${AGENT.name} sessions on this computer are sent to ${site} as @${me.username} by themselves, every five minutes while they run and once more ${ends}: to your team's space when the repository is one of your team's, else to your private Builds, where only you see them. Nothing is published. Keys, tokens and other secrets the privacy check recognises are redacted on this computer before a session is sent; anything it does not recognise goes as it is, so read a draft before you publish it. Moments are suggested once a session is over.${trust}`);
     } else {
         console.log(asking.length
-            ? `Auto mode is on for team repositories. Sessions in repositories of ${asking.map((t) => `${t.name} (${t.github_owners.map((o) => `${o}/*`).join(', ')})`).join('; ')} are sent to the team while they run and ${ends}. Everything else stays on this computer.${trust}`
+            ? `Auto mode is on for team repositories. Sessions in repositories of ${asking.map((t) => `${t.name} (${t.github_owners.map((o) => `${o}/*`).join(', ')})`).join('; ')} are sent to the team while they run and ${ends}. Everything else stays on this computer. Which repositories are the team's is decided here, from the list of your teams the site gives, asked for again at most once an hour and never naming a repository. A team's repository under another owner counts once a team admin adds that owner to the team or the repository to the team's GitHub App; ${run('whoami')} takes the new list at once.${trust}`
             : `Auto mode is on for team repositories, but none of your teams asks for it yet, so nothing will be sent until one does.${trust}`);
     }
     console.log(`Turn it off with ${run('auto')} off. What it sent is listed in ${logFile()}.`);
@@ -1987,7 +1995,7 @@ async function autoForSession(endsOne, trust) {
     }
     if (!token) throw notConnected();
 
-    const me = await api('GET', '/api/v1/me');
+    const me = await fetchMe();
     const path = autoSession(site, id)?.path ?? sessionPath(AGENT.id, id, env, hookNotes(id)?.transcript_path ?? null);
     trackSession(site, id, { own: 'on', agent: AGENT.id, path: path ?? undefined });
     console.log(`Auto mode is on for this session. It is sent to ${site} as @${me.username} by itself, every five minutes while it runs and once more ${endsOne}: to your team's space when the repository is one of your team's, else to your private Builds, where only you see them. Nothing is published. Keys, tokens and other secrets the privacy check recognises are redacted on this computer before it is sent; anything it does not recognise goes as it is, so read the draft before you publish it. Other sessions follow the auto mode for this computer (${computerSays}).${trust}`);
@@ -2051,6 +2059,33 @@ async function autoSend(id, { final = true, caughtUp = false, push = false, past
     // How much its subagents had written when it was read: what a later sync compares (lib/auto.mjs, syncDue).
     const tracked = AGENT.id === 'claude-code' ? (autoSession(site, id)?.path ?? sessionPath('claude-code', id, env)) : null;
     const subBytes = tracked ? subagentBytes(tracked) : null;
+
+    // Auto mode "team": whether the repository is a team's that asks for its sessions, decided here from the teams kept
+    // on this computer (lib/teams.mjs; changed 1.12.2026: the site was asked with the repository's address at every
+    // sync, and the session packed first). Nothing of a repository leaves the computer for it, and a session of no team's
+    // repository is not packed: its folder is read from the start of its file.
+    // A list that cannot be had is a failed try, as a send the site did not take (giveUp): the next sync, the end or the
+    // next start try again. Not held: a session that ended while the site was away would then never go.
+    let teams = null;
+    if (mode === 'team') {
+        teams = keptTeams(site, token);
+        if (!teams) {
+            try {
+                await fetchMe(15000);
+            } catch (e) {
+                return giveUp(`skipped: the list of your teams could not be refreshed (${e.message}); nothing was sent or asked about the repository`);
+            }
+            teams = keptTeams(site, token);
+            if (!teams) return giveUp('skipped: the site did not list your teams; nothing was sent or asked about the repository');
+        }
+        const folder = earlyFolder(id, tracked);
+        const early = folder ? teamDecision(teams, githubRemote(folder)) : null;
+        if (early && !early.team) {
+            const size = currentSize(autoSession(site, id)) ?? (tracked ? statSync(tracked, { throwIfNoEntry: false })?.size : null) ?? 0;
+            return hold(size, early.why, early.log);
+        }
+    }
+
     let session;
     try {
         session = await prepare(id, false, past, { live: !final });
@@ -2061,24 +2096,10 @@ async function autoSend(id, { final = true, caughtUp = false, push = false, past
 
     let space = null;
     if (mode === 'team') {
-        const remote = session.git?.remote ?? null;
-        let me;
-        try {
-            me = await api('GET', `/api/v1/me${remote ? `?remote=${encodeURIComponent(remote)}` : ''}`, undefined, true, 15000);
-        } catch (e) {
-            return giveUp(`failed: ${e.message}`);
-        }
-        const teams = me.teams ?? [];
-        const owner = remote?.match(/^https:\/\/github\.com\/([^/]+)\//)?.[1]?.toLowerCase();
-        // The site says whose repository it is (repository_team), knowing the names a renamed or moved one had, which a
-        // clone made before keeps; a site from before that answers without it, and the owner alone decides.
-        const asking = remote && 'repository_team' in me
-            ? teams.filter((t) => t.auto_capture && t.slug === me.repository_team)
-            : owner ? teams.filter((t) => t.auto_capture && (t.github_owners ?? []).includes(owner)) : [];
-        if (asking.length !== 1) {
-            return hold(session.session.bytes, 'not a team repository', 'skipped: not a repository of a team that asks for automatic sending (looked at again when the session grows)');
-        }
-        space = asking[0].slug;
+        // The repository the session's git facts name, decided again by the same list: no question to the site.
+        const decided = teamDecision(teams, session.git?.remote ?? null);
+        if (!decided.team) return hold(session.session.bytes, decided.why, decided.log);
+        space = decided.team.slug;
     }
 
     // Past sessions go private, as the question said, whatever the repository: those the person shares with a team move
@@ -2121,6 +2142,27 @@ async function autoSend(id, { final = true, caughtUp = false, push = false, past
             return giveUp(`failed: ${e.message}`, e);
         }
     }
+}
+
+/**
+ * The folder a session ran in, before it is packed: what its agent's hooks noted (Cursor, Antigravity, the sidecar of a
+ * Claude Code session), else the start of its file (lib/sessions.mjs, sessionCwd). Null when none says.
+ */
+function earlyFolder(id, tracked) {
+    if (['cursor', 'antigravity'].includes(AGENT.id)) return hookNotes(id)?.cwd ?? null;
+    const sidecar = CODEX ? null : readSidecar(id);
+    if (sidecar?.cwd) return sidecar.cwd;
+    const path = tracked ?? autoSession(site, id)?.path ?? sessionPath(AGENT.id, id, env);
+
+    return path ? sessionCwd({ agent: AGENT.id, path, id }) : null;
+}
+
+/** GET /api/v1/me: whose sign-in this is and their teams, the teams kept for auto mode "team" (lib/teams.mjs). */
+async function fetchMe(timeoutMs = null) {
+    const me = await api('GET', '/api/v1/me', undefined, true, timeoutMs);
+    saveTeams(site, token, me);
+
+    return me;
 }
 
 /**
@@ -2259,7 +2301,7 @@ async function askYes(question, fallback = true) {
 async function myAccount() {
     if (!token) return null;
     try {
-        return await api('GET', '/api/v1/me', undefined, true, 15000);
+        return await fetchMe(15000);
     } catch {
         return null;
     }
@@ -2654,7 +2696,7 @@ async function localMcp() {
     const client = { name: AGENT.id === 'pi' ? 'pi-coding-agent' : AGENT.client, version: VERSION };
     // --agent, when the agent's own entry names it (Antigravity's, lib/antigravity-install.mjs): what the server tells
     // the agent about confirming a record turns on whether that agent's chat can take the person's reply.
-    await serve({ home: credentialsHome(), version: VERSION, library: siteLibrary({ site, token, request, client }), agent: option('agent') ?? null });
+    await serve({ home: credentialsHome(), version: VERSION, library: siteLibrary({ site, token, request, client, home: credentialsHome() }), agent: option('agent') ?? null });
 }
 
 /** The Stop hook's suggestion to share a session that used the library (lib/nudge.mjs): on by default. */
@@ -2713,7 +2755,7 @@ async function handoff(what) {
 
 async function whoami() {
     if (!token) throw notConnected();
-    const me = await api('GET', '/api/v1/me');
+    const me = await fetchMe();
     if (me.share) rememberAuto(site, Boolean(me.share.auto_pr));
     if (JSON_OUT) return emit({ site, username: me.username, token_name: me.token?.name ?? null, teams: (me.teams ?? []).map((t) => ({ slug: t.slug, name: t.name })) });
     console.log(`Connected to ${site} as @${me.username} (token "${me.token.name}").`);
