@@ -43,7 +43,8 @@ import { sessionSubagents, subagentTurnCount, transcriptTurns, unplacedSubagents
 import { UsageCounter } from '../lib/usage.mjs';
 import { usageCount } from '../lib/usage-metrics.mjs';
 import { keepCutoff, keepDays } from './cli.mjs';
-import { changesOf, commandFolders, commandWrites, gitPath, isShellCall, QUIET_MS, requestBefore, shellCommand, subagentChanges } from './changes.mjs';
+import { changesOf, commandFolders, commandWrites, gitPath, isShellCall, outsideChange, QUIET_MS, requestBefore, shellCommand, subagentChanges } from './changes.mjs';
+import { promptTitleOf } from './titles.mjs';
 import { snapshotDir, snapshotIntervals } from '../lib/snapshots.mjs';
 import { forgetTree, openTree, recordTree, treeFacts } from './tree-store.mjs';
 import { codexParent, linkSessions, readAppSessions, scratchpadOwner, StartCalls, startCursors, startedByUnnamed } from './children.mjs';
@@ -51,7 +52,7 @@ import { agentOf, chainSubagents, countSubagents, readSubagentLines, slimmedSuba
 import { clearIndex, dbPath, failureKind, kindsOf, openStore, packJson, packTurns, schemaOf, SCHEMA, stillOurs, readThrough, runEnded, runStarted, unpackJson, unpackTurns, upgraded, upgradeOf } from './store.mjs';
 import { groupTasks, taskChoices } from './tasks.mjs';
 import { priceTable } from './pricing.mjs';
-import { HourlyUsage, KEYS as USAGE_KEYS, LONG_KEYS, recountDue } from './usage-hours.mjs';
+import { FAST_KEYS, HourlyUsage, KEYS as USAGE_KEYS, LONG_KEYS, recountDue } from './usage-hours.mjs';
 import { isPrompt, isRequest, sessionTitle, transcriptStats } from './viewer.mjs';
 import { indexText } from './words.mjs';
 
@@ -686,6 +687,12 @@ export async function indexSession(db, s, { stat = statSync(s.path), titles = ne
     const subs = subagentRows(read.subagents, read.turns);
     const subPassages = subs.rows.flatMap((r) => (r.view ? passagesOf(r.view.turns).map((p) => ({ ...p, agent: r.id })) : []));
     const subChanges = placeChanges(subs.rows.flatMap((r) => (r.view ? subagentChanges(r.view.turns, read.turns, r.cursor, r.id) : [])), read.folders, project);
+    // The files it changed outside its folders, its own (not those a continued session copied) and its subagents' (the
+    // same rule as sessions.files lists them: changes.mjs, outsideChange), counted once: sessions.list's count without
+    // its turns. And the name a list gives it from the person's words (titles.mjs).
+    const outsideKeys = new Set();
+    for (const t of [...read.turns.filter((x) => !x.rewound), ...subs.views.flatMap((v) => v.turns)]) if (t.change && outsideChange(t.change)) outsideKeys.add(`${t.change.root ?? ''}/${t.change.path}`);
+    const promptTitle = promptTitleOf(read.turns, { firstFrom: first?.from ?? null, launcherKind });
     const subStats = subs.views.length ? (({ calls, files, subagents: n, subagent_calls, subagent_files }) => ({ calls, files, subagents: n, subagent_calls, subagent_files }))(transcriptStats(read.turns, subs.views)) : null;
     // What the plugin's git snapshots saw change between its turns (readTree): from the store that keeps their facts for
     // good (tree-store.mjs), the snapshots themselves gone after 14 days.
@@ -707,10 +714,10 @@ export async function indexSession(db, s, { stat = statSync(s.path), titles = ne
         const link = db.query('select parent, parent_kind, parent_cursor, root from sessions where id = ?').get(s.id);
         const kept = seen;
         forget(db, s.id);
-        db.query('insert into sessions (id, agent, path, cwd, project, title, first_prompt, first_from, started_at, ended_at, turns, prompts, messages, source_mtime, source_size, indexed_at, index_ms, signals, continues, fork_of, first_uuid, redacted, home_paths, launcher, launcher_kind, spawned, subagents, sub_bytes, sub_stats, parent, parent_kind, parent_cursor, root) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+        db.query('insert into sessions (id, agent, path, cwd, project, title, first_prompt, first_from, started_at, ended_at, turns, prompts, messages, source_mtime, source_size, indexed_at, index_ms, signals, continues, fork_of, first_uuid, redacted, home_paths, launcher, launcher_kind, spawned, subagents, sub_bytes, sub_stats, parent, parent_kind, parent_cursor, root, files_outside, prompt_title) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
             .run(s.id, s.agent, s.path, cwd ?? null, project, title, firstPrompt?.slice(0, 2000) ?? null, first?.from ?? null, times.length ? Math.min(...times) : null, times.length ? Math.max(...times) : null, read.turns.length, counted.prompts, counted.messages,
                 Math.floor(stat.mtimeMs), stat.size, indexedAt, indexedAt - t0, JSON.stringify(signals), read.continues, read.forkOf, read.uuids[0] ?? null, read.redacted ?? 0, read.homePaths ?? 0,
-                launcher, launcherKind, spawned, subagents, subBytes, subStats ? JSON.stringify(subStats) : null, link?.parent ?? null, link?.parent_kind ?? null, link?.parent_cursor ?? null, link?.root ?? null);
+                launcher, launcherKind, spawned, subagents, subBytes, subStats ? JSON.stringify(subStats) : null, link?.parent ?? null, link?.parent_kind ?? null, link?.parent_cursor ?? null, link?.root ?? null, outsideKeys.size, promptTitle);
         const start = db.query('insert into session_starts (session, ref, cursor) values (?, ?, ?)');
         for (const x of starts) start.run(s.id, x.ref, x.cursor);
         if (read.uuids.length) db.query('insert into session_uuids (session, data) values (?, ?)').run(s.id, packJson(read.uuids));
@@ -828,7 +835,7 @@ function appNeighbours(db, id) {
     return { before: null, after: null };
 }
 
-const USAGE_COLUMNS = ['session', 'hour', 'model', ...USAGE_KEYS, 'above', 'split', ...LONG_KEYS, 'subagent'];
+const USAGE_COLUMNS = ['session', 'hour', 'model', ...USAGE_KEYS, 'above', 'split', ...LONG_KEYS, ...FAST_KEYS, 'speed', 'subagent'];
 
 /** A session's token rows (HourlyUsage.rows) into the index; $subagent 1: its subagents' calls (lib/subagents.mjs). */
 function insertUsage(db, id, rows, subagent = 0) {

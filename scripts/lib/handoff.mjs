@@ -24,6 +24,7 @@ import { cursorPrompt } from './cursor.mjs';
 import { piPrompt } from './pi.mjs';
 import { isCodexPrompt, promptText, transcriptStream } from './session.mjs';
 import { slimLine } from './slim.mjs';
+import { pairCalls, transcriptTurns } from './turns.mjs';
 
 /** The percent of a window past which the handoff is offered. */
 export const DEFAULT_THRESHOLD = 90;
@@ -350,10 +351,27 @@ function rawPrompt(d) {
     return d.type === undefined ? cursorPrompt(d) : null;
 }
 
+/** The head of a brief buildBrief writes: "# Handoff from Claude Code". */
+const BRIEF_HEAD = /^# Handoff from [^\n]+\n/;
+
+/**
+ * The person's task in a brief buildBrief wrote, as the session it started has it for its first prompt: the text of its
+ * "## Task" (the first prompt of the session handed off), without the brief around it; null for a text that is no such
+ * brief. The brief is KeepPlain's words, not the person's: a list names the session by the task (titles.mjs).
+ */
+export function briefTask(text) {
+    const s = String(text ?? '').replace(/\r\n/g, '\n');
+    if (!BRIEF_HEAD.test(s)) return null;
+    const task = /\n## Task\n\n([\s\S]*?)(?:\n## |$)/.exec(s);
+
+    return task && task[1].trim() !== '(no prompt found in the session)' ? task[1].trim() : '';
+}
+
 /**
  * The brief of a session, a couple of screens of Markdown, built from the session's file with no model: the task (the
  * first prompt), what the person asked along the way, the files changed, the commands run and which failed, the last
- * answer (where it stopped), and the state of the repository. {text, prompts, files, commands}.
+ * answer (where it stopped), and the state of the repository. {text, prompts, files, commands}. Its task is read back
+ * by briefTask.
  */
 export async function buildBrief({ agent, id, path, cwd = null, env = process.env, now = Date.now() }) {
     const prompts = [];
@@ -361,7 +379,8 @@ export async function buildBrief({ agent, id, path, cwd = null, env = process.en
     const commands = [];
     let lastAnswer = '';
     let lastPrompt = '';
-    let pending = [];
+    // The session's lines as slimmed, for its calls and their results paired as every view pairs them (pairCalls).
+    const slimmed = [];
     let folder = cwd;
     const ctx = {};
     try {
@@ -386,29 +405,28 @@ export async function buildBrief({ agent, id, path, cwd = null, env = process.en
             }
             const s = slimLine(d, ctx);
             if (!s) continue;
+            slimmed.push(JSON.stringify(s));
             const p = parts(s);
             if (!p) continue;
             if (p.role === 'assistant' && p.text.trim()) lastAnswer = p.text.trim();
-            for (const call of p.calls) {
-                for (const c of call.changes) noteFile(files, c);
-                const command = shellCommand(call);
-                if (command) {
-                    const entry = { command, failed: false };
-                    commands.push(entry);
-                    pending.push(entry);
-                }
-            }
-            for (const result of p.results) {
-                for (const c of result.changes) noteFile(files, c);
-                const entry = pending.shift();
-                if (entry && result.failed) entry.failed = true;
-                else if (!entry && result.failed && commands.length) commands.at(-1).failed = true;
-            }
-            if (p.role !== 'tool') pending = p.calls.length ? pending : [];
+            for (const call of p.calls) for (const c of call.changes) noteFile(files, c);
+            for (const result of p.results) for (const c of result.changes) noteFile(files, c);
         }
     } catch {
         // unreadable: the brief says what it has
     }
+    // The commands it ran and which of them failed: each call with its own result (pairCalls: by the call's id where the
+    // file has one; Claude Code writes the results of calls made together as they finish, so by their order a failed
+    // command was told of another's failure). Before, any result was the oldest waiting command's, a Read's too.
+    const turns = transcriptTurns(slimmed.join('\n'), { fewest: 1 }) ?? [];
+    const resultOf = new Map([...pairCalls(turns)].map(([result, call]) => [call, turns[result]]));
+    turns.forEach((t, i) => {
+        if (!t.call || t.rewound) return;
+        const command = shellCommand({ name: t.call, input: t.text.slice(t.call.length + 1) });
+        if (!command) return;
+        const result = resultOf.get(i);
+        commands.push({ command, failed: Boolean(result && (result.flags.includes('tool_error') || /^(Exit code: [1-9]|Script failed)/.test(result.text))) });
+    });
 
     const target = { id: agent };
     const lines = [`# Handoff from ${agentName(agent)}`, ''];

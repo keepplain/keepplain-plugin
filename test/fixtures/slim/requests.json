@@ -1,0 +1,52 @@
+[
+ {
+  "case": "Codex's IDE context: the request is under its heading",
+  "text": "# Context from my IDE setup:\n\n## Active file: src/cart.ts\n\n## Open tabs:\n- cart.ts: src/cart.ts\n\n## My request for Codex:\nCount the throttle by email, not by IP.",
+  "request": "\nCount the throttle by email, not by IP."
+ },
+ {
+  "case": "files the person mentioned: the request is under \"## My request:\"",
+  "text": "# Files mentioned by the user:\n\n## notes.md: /home/you/shop/notes.md\n\n## My request:\nTurn the notes into a plan for the week.",
+  "request": "\nTurn the notes into a plan for the week."
+ },
+ {
+  "case": "files the person pasted: the request is under \"## My request:\"",
+  "text": "# Files pasted by the user:\n\n## schema.sql\nCREATE TABLE orders (id int, created_at timestamp);\n\n## My request:\nAdd an index on orders.created_at",
+  "request": "\nAdd an index on orders.created_at"
+ },
+ {
+  "case": "a pasted file that has the heading in it: the request is after the last one",
+  "text": "# Files pasted by the user:\n\n## TEMPLATE.md\n## My request:\n(write your request here)\n\n## My request for Codex:\nFill the template for the release notes.",
+  "request": "\nFill the template for the release notes."
+ },
+ {
+  "case": "Codex's frame with no request under it: nothing asked",
+  "text": "# Files mentioned by the user:\n\n## notes.md: /home/you/shop/notes.md\n",
+  "request": ""
+ },
+ {
+  "case": "the person's own Markdown heading: left as it is",
+  "text": "# Plan\nMove the jobs to Horizon and keep the retries at three.",
+  "request": "# Plan\nMove the jobs to Horizon and keep the retries at three."
+ },
+ {
+  "case": "a heading that only starts like Codex's: left as it is",
+  "text": "# Files mentioned in the review\nRename them to kebab case.",
+  "request": "# Files mentioned in the review\nRename them to kebab case."
+ },
+ {
+  "case": "Codex's AGENTS.md instructions and environment before the first request",
+  "text": "# AGENTS.md instructions for /home/you/shop\n\n<INSTRUCTIONS>\nUse pnpm.\n</INSTRUCTIONS>\n<environment_context>\n  <cwd>/home/you/shop</cwd>\n</environment_context>\nAdd tests for the cart total.",
+  "request": "\nAdd tests for the cart total."
+ },
+ {
+  "case": "an environment block alone before the request",
+  "text": "<environment_context>\n  <cwd>/home/you/shop</cwd>\n</environment_context>\n<user_instructions>\nAnswer briefly.\n</user_instructions>\nWhy is the cart test flaky?",
+  "request": "\nWhy is the cart test flaky?"
+ },
+ {
+  "case": "a plain request: as it is",
+  "text": "Fix the failing cart test.",
+  "request": "Fix the failing cart test."
+ }
+]

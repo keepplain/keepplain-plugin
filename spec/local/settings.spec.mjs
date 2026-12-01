@@ -35,6 +35,8 @@ writeFileSync(join(home, 'rules.json'), JSON.stringify({
     repos: {
         [`${SITE}|f:/work/shop`]: { rules: 3, records: [{ id: '1' }, { id: '2' }, { id: '3' }], sections: [{ scope: 'personal', stack: 'laravel', label: 'Laravel', rules: 1 }, { scope: 'team', stack: 'laravel', label: 'Laravel', rules: 1 }, { scope: 'personal', stack: null, label: 'Everywhere', rules: 1 }, { scope: 'personal', stack: 'vue', label: 'Vue', rules: 0 }], team: { name: 'Acme', slug: 'acme', applies: true }, facts: { stacks: ['laravel', 'php'], owner: 'acme', have: [] }, checked_at: NOW - 2 * H },
         [`${SITE}|f:/work/blog`]: { rules: 1, sections: [{ scope: 'personal', stack: null, label: 'Everywhere', rules: 1 }], team: null, facts: { stacks: [], owner: null, have: [] }, checked_at: NOW - H },
+        // Asked, never answered: no checked_at.
+        [`${SITE}|f:/work/new`]: { rules: 0, sections: [], facts: { stacks: ['go'] } },
         ['https://keepplain.com|f:/work/shop']: { rules: 9, sections: [], facts: { stacks: ['laravel'] }, checked_at: NOW },
     },
 }));
@@ -84,13 +86,37 @@ test('keepplain privacy check --stdin: the same check, the text on stdin only', 
     assert.deepEqual(r, await ok('privacy.check', { text: TEXT }));
 });
 
+test('privacy check: at most 200,000 characters by both ways; a long Cyrillic text and UTF-16 from PowerShell come through whole', { timeout: 120_000 }, async () => {
+    assert.equal((await call('privacy.check', { text: 'a'.repeat(200_001) })).error.code, -32602);
+    assert.equal((await ok('privacy.check', { text: 'a'.repeat(200_000) })).text.length, 200_000);
+    const cli = (input) => JSON.parse(execFileSync(process.execPath, [KEEPPLAIN, 'privacy', 'check', '--stdin', '--json'], { env, input, encoding: 'utf8', maxBuffer: 1 << 24 }).trim().split('\n').at(-1));
+    assert.throws(() => execFileSync(process.execPath, [KEEPPLAIN, 'privacy', 'check', '--stdin'], { env, input: 'a'.repeat(200_001), stdio: 'pipe' }), /at most 200000 characters/);
+    // Two bytes a letter, over many reads of stdin: a letter cut between two of them is no U+FFFD.
+    const russian = 'Привет мир, Globex '.repeat(10_000);
+    const r = cli(russian);
+    assert.equal(r.text, russian.replaceAll('Globex', '[REDACTED:TERM]'));
+    // What PowerShell 5.1's Out-File writes: UTF-16 with its BOM.
+    const utf16 = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('Отчёт для Globex', 'utf16le')]);
+    assert.equal(cli(utf16).text, 'Отчёт для [REDACTED:TERM]');
+});
+
 test('rules.status: the rules the site gave for each repository of this computer, the latest check first; on or off', { timeout: 60_000 }, async () => {
     const r = await ok('rules.status');
     assert.equal(r.on, true);
-    assert.deepEqual(r.repositories.map((x) => [x.root, x.rules, x.stacks]), [['f:/work/blog', 1, []], ['f:/work/shop', 3, ['laravel', 'php']]]);
+    assert.deepEqual(r.repositories.map((x) => [x.root, x.rules, x.stacks]), [['f:/work/blog', 1, []], ['f:/work/shop', 3, ['laravel', 'php']], ['f:/work/new', 0, ['go']]]);
+    assert.equal(r.repositories[2].checked_at, null);
     assert.equal(r.checked_at, new Date(NOW - H).toISOString());
     const shop = r.repositories[1];
     assert.deepEqual([shop.team, shop.sections.map((x) => `${x.label}:${x.scope}:${x.rules}`)], [{ name: 'Acme', slug: 'acme', applies: true }, ['Laravel:personal:1', 'Laravel:team:1', 'Everywhere:personal:1']]);
     execFileSync(process.execPath, [KEEPPLAIN, 'rules', 'off', '--json'], { env, encoding: 'utf8' });
     assert.deepEqual([(await ok('rules.status')).on, (await ok('rules.status')).off_by], [false, 'computer']);
+    execFileSync(process.execPath, [KEEPPLAIN, 'rules', 'on', '--json'], { env, encoding: 'utf8' });
+    // Off for this run by the environment, whatever the computer says: a server of its own with KEEPPLAIN_RULES=0.
+    const other = spawn(process.execPath, [KEEPPLAIN, 'serve', '--stdio'], { cwd: temp, env: { ...env, KEEPPLAIN_RULES: '0' }, stdio: ['pipe', 'pipe', 'pipe'] });
+    const line = once(createInterface({ input: other.stdout }), 'line');
+    other.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'rules.status', params: {} })}\n`);
+    const { result } = JSON.parse((await line)[0]);
+    other.stdin.end();
+    await once(other, 'exit');
+    assert.deepEqual([result.on, result.off_by, (await ok('rules.status')).on], [false, 'environment', true]);
 });

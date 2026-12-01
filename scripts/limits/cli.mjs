@@ -102,7 +102,8 @@ const round = (v, digits = 4) => (typeof v === 'number' && Number.isFinite(v) ? 
 const iso = (ms) => (Number.isFinite(ms) ? new Date(ms).toISOString() : null);
 
 function windowSummary(w) {
-    if (!w?.enough) return { enough: false, steps: w?.intervals ?? 0, ...(w?.absent ? { absent: true } : {}) };
+    // No fit: why, and how many steps it could have used; never a number of a window that holds two answers.
+    if (!w?.enough) return { enough: false, steps: w?.intervals ?? 0, ...(w?.absent ? { absent: true } : {}), ...(w?.reason ? { reason: w.reason, usable: w.usable ?? 0 } : {}) };
     const part = (p) =>
         p
             ? {
@@ -130,10 +131,19 @@ function windowSummary(w) {
     };
 }
 
-/** What `limits share` sends: the report's fitted numbers, the plan and the Claude Code version. Nothing per session. */
+/**
+ * What `limits share` sends: the report's fitted numbers, the plan and the Claude Code version. Nothing per session.
+ * method, how the numbers were made; a site keeps the medians of one method apart from another's:
+ *   1  (until 1.12.2026) dollars_per_percent by least squares on the kept steps, after a start at the median price;
+ *      the weights of kinds and models against that.
+ *   2  (1.12.2026) dollars_per_percent is what a typical 1% of the work costs: L1, a median of the steps' prices by their
+ *      dollars (fit.mjs, fitSteps); the weights against the price of the kept work together (its rise over its dollars),
+ *      so that, spread by share, they come to 1.00. A window with no fit sends {enough: false, steps, reason, usable}:
+ *      reason few, outside, unpriced, or ambiguous (the steps hold two answers: neither price is sent), and no number.
+ */
 export function summary(report, { agent = 'claude', plan = null, tier = null, version = null } = {}) {
     return {
-        method: 1,
+        method: 2,
         agent,
         plan,
         tier,
@@ -342,12 +352,31 @@ const WHO = { claude: { agent: 'Claude Code', api: 'Claude API', plan: 'Claude p
 
 function windowText(w, title, who = WHO.claude) {
     if (w.absent) return [`${title}: none. ${who.agent} got no such window for this account, so the plan has none now.`];
-    if (!w.enough) return [`${title}: not enough yet (${w.intervals} step(s) of the size needed; work some more and run it again).`];
+    if (!w.enough) {
+        // Why: too few steps of the percent yet; or steps enough, none of them priceable (no list price for the models
+        // that ran here) or none with work on this computer (the percent rose elsewhere). Only the first passes with
+        // work; the reason says what would help.
+        const steps = `${w.intervals} step${w.intervals === 1 ? '' : 's'} of 1%`;
+        if (w.reason === 'unpriced') return [`${title}: none of the ${steps} can be fitted: ${w.unpricedSteps} had work here only by models without a list price (named below), ${w.outside} none at all. A price for those models would do; more work with them will not.`];
+        if (w.reason === 'ambiguous') {
+            const { dollars: byD, steps: byS } = w.readings;
+            return [
+                `${title}: no one answer yet: the steps say two things.`,
+                `  By the dollars of the work here: 1% ≈ ${money(byD.dollarsPerPercent)} (90%: ${money(byD.low)} to ${money(byD.high)}), from ${byD.steps} steps with ${money(byD.dollars)} of it.`,
+                `  By the steps: 1% ≈ ${money(byS.dollarsPerPercent)} (90%: ${money(byS.low)} to ${money(byS.high)}), from ${byS.steps} steps with ${money(byS.dollars)} of it.`,
+                `  Either most of the percent rose by use elsewhere (${who.elsewhere}) while you worked here (then the first), or the plan counted much of the work here for little (then the second). More work in ${who.agent} here, with no use elsewhere at the same time, tells them apart.`,
+            ];
+        }
+        if (w.reason === 'outside') return [`${title}: none of the ${steps} can be fitted: ${w.usable ? `only ${w.usable} had work on this computer, 3 are needed;` : 'not one had work on this computer:'} the percent rose by use elsewhere (${who.elsewhere}). Work in ${who.agent} here is what it is fitted on.`];
+        return [`${title}: not enough yet: ${steps} so far, 3 are needed. Work some more and run it again.`];
+    }
     const out = [
         `${title}`,
-        `  1% ≈ ${money(w.m0.dollarsPerPercent)} at ${who.api} list prices (90%: ${money(w.m0.low)} to ${money(w.m0.high)}); the whole window ≈ ${money(w.m0.dollarsPerPercent * 100)}`,
-        `  1% ≈ ${big(w.tokensPerPercent)} tokens at your mix of models and kinds`,
-        `  Fitted on ${w.kept} steps (${w.risen.toFixed(1)}% in all, ${day(w.from)} to ${day(w.to)}), typical miss ${pct(w.m0.error)}; left out: ${w.outside} with no local work (use elsewhere), ${w.outliers} far off`,
+        // The price of a typical step of the work, not of all of it (fit.mjs: L1, a median of the steps' prices by their
+        // dollars); the window is a hundred such, said as that, not as a sum of what was spent.
+        `  A typical 1% of your work ≈ ${money(w.m0.dollarsPerPercent)} at ${who.api} list prices (90%: ${money(w.m0.low)} to ${money(w.m0.high)}); the whole window, 100 such, ≈ ${money(w.m0.dollarsPerPercent * 100)}`,
+        `  A typical 1% ≈ ${big(w.tokensPerPercent)} tokens at your mix of models and kinds`,
+        `  Fitted on ${w.kept} steps (${w.risen.toFixed(1)}% in all, ${day(w.from)} to ${day(w.to)}), typical miss ${pct(w.m0.error)}; left out: ${w.outside} with no local work (use elsewhere), ${w.unpricedSteps ? `${w.unpricedSteps} with work only by models without a list price, ` : ''}${w.outliers} far off`,
     ];
     if (w.weightSteps && w.kept < w.weightSteps) out.push(`  Token kinds and models: from ${w.weightSteps} steps (${w.kept} so far); fewer fit noise.`);
     for (const [label, part] of [['Token kinds', w.kinds], ['Models', w.families]]) {
@@ -443,7 +472,7 @@ export async function main(args = [], hooks = {}) {
         }
         const line = (p) => {
             const w = p.seven_day.enough ? p.seven_day : p.five_hour.enough ? p.five_hour : null;
-            return `  ${p.agent === 'codex' ? 'Codex' : 'Claude Code'}: plan ${p.plan ?? 'unknown'}, ${p.samples} samples${w ? `, 1% ≈ ${money(w.dollars_per_percent)}` : ', not enough steps for a fit yet'}`;
+            return `  ${p.agent === 'codex' ? 'Codex' : 'Claude Code'}: plan ${p.plan ?? 'unknown'}, ${p.samples} samples${w ? `, a typical 1% ≈ ${money(w.dollars_per_percent)}` : ', not enough steps for a fit yet'}`;
         };
         return print(
             { ...r, on: what === 'on' || shareState().on },

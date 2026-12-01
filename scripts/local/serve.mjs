@@ -170,13 +170,19 @@
  *   is its repository's); here: whether root is on this computer. Pass key wherever a method takes project.
  * SessionItem: {id, agent, agent_name, title|null, title_from: agent|prompt|message|scheduled|null, project:
  *   IndexProject|null, cwd|null, started_at, ended_at, at, turns, prompts, messages, task: {id, title}|null, task_link,
- *   doubt: {task, title, score}|null, first_prompt_title|null, files_changed, tokens}. New 1.12.2026 (sessions.list, its
- *   trees too): first_prompt_title, the first line of the person's first prompt that says something, the person's own
- *   words, never a summary: not "[image]" and the like (what brackets hold is left out), not a /command, not one word,
- *   not a bare link, cut at 120 characters; null when no line of it does, or when the session began with another
- *   session's message or a scheduled run (its later prompts are not looked at: the index keeps the first). files_changed:
- *   how many different files its changes name, its subagents' with them (as sessions.files lists them); tokens: what
- *   its usage counted, subagents' with it (sessions.get's tokens.total).
+ *   doubt: {task, title, score}|null, first_prompt_title|null, files_changed, files_outside, tokens}. New 1.12.2026
+ *   (sessions.list, its trees too): first_prompt_title, the first line of the person's prompts that says something, the
+ *   person's own words, never a summary: of the first prompt, else the next one's (changed 1.12.2026, schema 24: only the
+ *   first was looked at); not "[image]" and the like (what brackets hold is left out), not a /command, not one word, not
+ *   a bare link, cut at 120 characters; not the frame around the person's words (Codex's IDE context and the files
+ *   mentioned or pasted: the request after "## My request:"; a KeepPlain handoff brief: its task; the Claude app's reply
+ *   to a quote: the comment and the quoted lines). null when no prompt has such a line, or when the session's first
+ *   message was not the person's: another session's, a scheduled run's, or that of the agent or program that started it
+ *   (started_by kind subagent, a Codex guardian; program). files_changed: how many different files it changed in its
+ *   folders, as sessions.files lists them in files (its subagents' with them, what the git snapshots saw a command write
+ *   too; one path in two of its folders is two files); files_outside (new 1.12.2026): how many outside them, as
+ *   sessions.files lists them in outside. Their sum is the count the session's head shows. tokens: what its usage
+ *   counted, subagents' with it (sessions.get's tokens.total).
  *   agent: claude-code, codex, cursor, pi, antigravity or a reader's id; agent_name to show. title: the agent's own name
  *   for the session (title_from agent), else the viewer's title: the first line of its first prompt (prompt; a stop
  *   before it is none), in a session another one ran the first message it was sent (message), else a scheduled task's
@@ -335,7 +341,7 @@
  * sessions.projects {} → {projects: [IndexProject & {sessions, tasks, last_at}]}: the projects the index has sessions
  *   of, the last active first. A session in no project (a scratch folder, the home folder) is in no list by project.
  * sessions.list {project?: key, agent?: agent | [agent], since?: time, until?: time, task?: id, sort?: "active" |
- *   "started" | "prompts", query?: text, limit?: 1..500 (default 100), offset?: 0..} → {sessions: [SessionItem], total,
+ *   "started" | "prompts", query?: text (0..200), limit?: 1..500 (default 100), offset?: 0..} → {sessions: [SessionItem], total,
  *   found}. Newest first (by at); since and until (an ISO time or milliseconds) bound at, until excluded. Without
  *   filters, every session of the index: there is no limit of days. A session indexed while the person scrolls comes
  *   first and moves the rest down by one; total says how many there are. New 1.12.2026: sort, what the list is ordered
@@ -452,9 +458,11 @@
  *   next_cursor: n|null} (new 1.12.2026): the session's turns whose text holds query, in any case of any letters (as
  *   it is, not by words: "логин" finds "ЛОГИНА"), in order. A turn once, at its first match: cursor its place (open
  *   it: sessions.turns {id, cursor}), offset the match's place in its text, excerpt the text around it on one line (an
- *   ellipsis where it goes on) and mark where in excerpt the match is, to mark it. in: the person's prompt, another
- *   session's message, the agent's reply, its call (the tool and its input), what a tool gave back (a change's diff
- *   too). rewound: the turn a continued session copied. total: how many turns hold it; the items from cursor on, limit
+ *   ellipsis where it goes on) and mark where in excerpt the match is, to mark it. in, by who wrote the turn: the
+ *   person's (prompt; a stop too), another speaker's message (another session's, a subagent's report, the app's, a
+ *   scheduled task's), the agent's reply, its call (the tool and its input), what a tool gave back (a change's diff
+ *   too). rewound: a turn of the version an edit in the Claude app went back on, which this session starts with (changed
+ *   1.12.2026: such a prompt, and a stop, was "output", and so was a message of a speaker not a session). total: how many turns hold it; the items from cursor on, limit
  *   of them; next_cursor, passed as cursor, the next ones. The session's own turns, not its subagents'. From the index
  *   alone, no model. -32002 for an unknown id.
  * sessions.calls {id, failed?: true|false, cursor?: n, limit?: 1..500 (default 100)} → {session_id, calls, failed,
@@ -475,7 +483,8 @@
  *   sub_cursor its own turn: sessions.subagent), and what the git snapshots saw a command of the agent's write
  *   (by_command, path from its repository's root, dir that root; cursor the command's turn). outside: a file outside
  *   the session's folders, its path hidden ("…/notes.md"). diff null: none kept (withheld says why); truncated: a part
- *   of it, as the index kept it or cut here at 200,000 characters. An answer stops growing once its diffs pass 2
+ *   of it, as the index kept it: at most 300 lines and 20,000 characters (lib/slim.mjs; changed 1.12.2026: "cut here at
+ *   200,000", which no diff of the index reaches). An answer stops growing once its diffs pass 2
  *   million characters (one change at least): next_offset, passed as offset, the rest. -32002 for an unknown id.
  *
  * tasks.list {project?: key, limit?: 1..500 (default 100), offset?: 0..} → {tasks: [TaskItem & {recent:
@@ -516,6 +525,9 @@
  *   rebuild: the index emptied, in place, and every session read again (the agents' links to tasks and the person's
  *   answers stay); it reads as an empty index that fills up while it goes. The first build reads the oldest first (the
  *   grouping needs a conversation's earlier part before its continuation), a later one the newest first.
+ *   A run that could not be started is -32603 with why (data {why: "not_started"}; changed 1.12.2026: it answered
+ *   started true and run null, and nothing followed). On Windows it is started through Windows PowerShell where Windows
+ *   keeps it (lib/detached.mjs), whatever PATH says.
  *
  * Decisions of the index (the person's; refused with -32001 in an agent's environment, as the memory's):
  * tasks.decide {session: id, task: id, same: boolean} → {session: SessionItem, task: TaskItem|null, regrouped}. The
@@ -598,12 +610,12 @@
  *   refused (-32602). The index is not cleared while an index run holds it: -32004 why indexing. Show storage.usage first:
  *   index.gone is what a clear of the index loses for good.
  * storage.restore {parts: ["worktree"]} (new 30.11.2026) → {restored: [{part: "worktree", sessions, gone, intervals,
- *   run: {pid}|null, ms}], usage}. Brings back what the git snapshots saw of the cleared sessions whose snapshots are
- *   still there (14 days): their facts written again from the snapshots and their mark taken away. sessions: how many
- *   came back; gone: cleared, their snapshots gone, not to be brought back (they stay cleared); intervals: the stretches
- *   written. The index reads those sessions again in a run of its own started at once (run; index.progress and
- *   index.finished follow): Blame's answers by a command or by hand come back as it reads them (about half a second a
- *   session). -32004 why indexing while an index run holds the index; -32602 for any other part.
+ *   run: {pid, error?}|null, ms}], usage}. Brings back what the git snapshots saw of the cleared sessions whose
+ *   snapshots are still there (14 days): their facts written again from the snapshots and their mark taken away.
+ *   sessions: how many came back; gone: cleared, their snapshots gone, not to be brought back (they stay cleared);
+ *   intervals: the stretches written. The index reads those sessions again in a run of its own started at once (run;
+ *   index.progress and index.finished follow): Blame's answers by a command or by hand come back as it reads them (about
+ *   half a second a session). run.error (new 1.12.2026), with pid null: why that run could not be started. -32004 why indexing while an index run holds the index; -32602 for any other part.
  * storage.keep {days: null | 30 | 90 | 365} → as storage.keep {}. Sets the keeping time. A shorter one is applied at
  *   once, in a process of its own (`keepplain index prune`; storage.pruned when it is done), or by the run this server
  *   has on its way (storage.pruned {by_run} after it), and again at every index run and every start of this server.
@@ -612,7 +624,7 @@
  *
  * ── Statistics: tokens and cost ─────────────────────────────────────────────────────────────────────────────────────
  * The tokens are counted as the site counts a session's (lib/usage.mjs, from the site's sessionUsage.ts): read from the
- * session's file when it is indexed, per model and per hour they were spent in. Of each model call: input (what was not
+ * session's file when it is indexed, per model and per quarter hour they were spent in (since schema 24; per hour before). Of each model call: input (what was not
  * read from the cache), cache_write (put in the cache), cache_read (read from it), output. Codex counts its input with the
  * cached part in it; here it is apart, as for the others. A session continued from another counts only its own part.
  * A Claude Code session's subagents (the Agent tool, workflows: transcripts of their own beside its file) spent tokens
@@ -638,7 +650,12 @@
  *   long_context_unknown (the model has a threshold, the counts do not say which calls passed it: Hermes's totals; all at
  *   the lower prices; also a session counted before its model had a threshold, until it is counted again),
  *   long_threshold_changed (counted at another threshold than the table's now: priced by the split as counted, until it
- *   is counted again, or for good when its file is gone). A session counted at another threshold than the table has now,
+ *   is counted again, or for good when its file is gone); new 1.12.2026 (schema 24: the index keeps the calls of fast
+ *   mode apart, and whether the agent said the speed): fast_unknown (the model has a fast price, its agent did not say
+ *   which calls ran fast: all at the normal price), fast_price_unknown (calls in fast mode of a model the table has no
+ *   fast price for: at the normal price), priced_by_family (the model took another model's entry, its family's price:
+ *   gpt-5.1-codex-mini as gpt-5-1 before the table had its own). A call in fast mode is at the fast price, its cache at
+ *   the normal cache's share of the input, across its whole context (never long). A session counted at another threshold than the table has now,
  *   its file still there, is counted again at the next run of everything (index.run; Run.recounted), not by the agents'
  *   hooks: a threshold of a common model can mean hundreds of sessions and minutes of work (752 sessions, 155 s here).
  * PriceSource: {from: "site" (the site answered the last time it was asked) | "saved" (the table it last sent: it did not
@@ -661,17 +678,19 @@
  *   input, output, cache_read, cache_write_5m, cache_write_1h}}, null where the provider sells no such price (a missing
  *   cache price is the input's, a missing hour the five minutes', a missing long one the lower one's); price_key, the
  *   model as the table names it ("claude-opus-5-5"); price_entry, the key of the entry it is priced by (the longest key
- *   price_key starts with), null with no price. price_entry other than price_key: the model is priced as its family
- *   ("claude-opus-4-8" by "claude-opus-4"), which the screen should say ("priced as Opus 4"). recount_waiting: the
+ *   price_key starts with), null with no price. by_family (new 1.12.2026, lib/usage.mjs byFamily): the model is priced
+ *   as its family ("claude-opus-4-8" by "claude-opus-4"), which the screen should say ("priced as Opus 4"); a model's
+ *   own key without its date is no family (price_entry other than price_key does not say it, by_family does). recount_waiting: the
  *   sessions of the whole index (not only the period) counted at another threshold than the table's (not those of a
  *   model whose entry has no threshold now: all of it is at the lower prices, the cost is right), which the next run
  *   of everything counts again; their cost has the notes meanwhile. Shown after a restart too: it is read from the index
  *   and the table, not kept from a notification. Everything the screen shows for a period, at once: the
- *   lists by the most tokens first. since and until (an ISO time or ms, until excluded) take the hours that start in
- *   them; without them, everything the index has. A date alone ("2026-11-01") is that day's start in tz (since 28.11.2026;
+ *   lists by the most tokens first. since and until (an ISO time or ms, until excluded) take the quarter hours that
+ *   start in them; without them, everything the index has. A date alone ("2026-11-01") is that day's start in tz (since 28.11.2026;
  *   it was UTC's midnight). project, agent and model narrow every list (model as models[].model
  *   gives it: the id the agent wrote). tz, the time zone the days are the person's days in (default this computer's): an
- *   hour belongs to the day it starts in. name: the model as people say it ("Opus 5.5"). without_tokens: the sessions of
+ *   quarter hour belongs to the day it starts in, so a day of any time zone is whole (by the hour, before schema 24, up
+ *   to 45 minutes went to the day beside it in a zone like +5:45). name: the model as people say it ("Opus 5.5"). without_tokens: the sessions of
  *   the period (by their last activity) with no counts at all (not given with model). -32005 without an index.
  *   Changed on 28.11.2026: usd is by the rule above (it was cache writes as input, one price a model), price is the whole
  *   entry (it was {input, cache_read, output}, the same keys still there), and cache_write_5m, cache_write_1h,

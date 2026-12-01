@@ -10,6 +10,7 @@
 
 import { posix } from 'node:path';
 import { placeFrom, withinPlace } from '../lib/paths.mjs';
+import { personRequest } from '../lib/turns.mjs';
 import { isRequest } from './viewer.mjs';
 
 /** SessionSlimmer::SHELL_TOOLS: the tools that run a shell command. */
@@ -25,6 +26,17 @@ const REQUEST_CHARS = 400;
 const REQUEST_MIN = 20;
 const IMAGE = String.raw`\[image\]\s*(?:<image_files>[\s\S]*?</image_files>)?`;
 const CLIENT_TEXT = /^(<(?:command-|local-command|system-reminder|environment_context|user_instructions|user_shell_command|turn_aborted|bash-|task-notification)|# AGENTS\.md instructions|\[Request interrupted|\[Withheld unsafe|Caveat: The messages below|This session is being continued from a previous conversation)/u;
+
+/**
+ * Whether a change is of a file outside the session's folders and any repository, or above them, its path hidden
+ * ("…/notes.md"): changeOf makes no row of changes of it, its turns keep it. The one rule for the rows, the count the
+ * index keeps (sessions.files_outside) and what sessions.files lists outside.
+ */
+export function outsideChange(c) {
+    const path = gitPath(c.path);
+
+    return c.outside === true || path.startsWith('…') || `/${path}`.includes('/../');
+}
 
 /** A path as git names it in its repository: forward slashes, no leading "./" or "/". */
 export const gitPath = (path) => String(path).trim().replace(/\\/g, '/').replace(/^(\.\/)+/, '').replace(/^\/+/, '').slice(0, 500);
@@ -129,7 +141,7 @@ function changeOf(turn, committing, printed) {
         const path = gitPath(change.path);
         // Outside the session's folders and any repository, or above them. One in an added folder or another repository
         // goes with the name of its folder (root): the index places it by its whole path (lib/places.mjs).
-        if (change.outside || path.startsWith('…') || `/${path}`.includes('/../')) return null;
+        if (outsideChange(change)) return null;
         // Its marks as the site's FileChange has them: taken from the call's input (a subagent's), the old content not
         // known (a file written over), not confirmed by the tool's answer.
         const count = (n) => (Number.isInteger(n) && n >= 0 ? n : null);
@@ -532,18 +544,13 @@ export function subjectOf(command) {
     return subject.split('\n')[0].slice(0, 200).trim();
 }
 
-/** WorkMemory::requestOf: what the person asked in a user turn, or null when it asks nothing new. */
+/**
+ * WorkMemory::requestOf: what the person asked in a user turn, or null when it asks nothing new. Without the frame their
+ * agent put around it (lib/turns.mjs, personRequest: the site's one rule, its cases in test/fixtures/slim/requests.json),
+ * then not a client's own text, not pictures alone, not a word.
+ */
 export function requestOf(input) {
-    let text = input;
-    if (text.startsWith('# Context from my IDE setup')) {
-        const at = text.indexOf('## My request for Codex:');
-        text = at < 0 ? '' : text.slice(at + '## My request for Codex:'.length);
-    }
-    if (text.startsWith('# AGENTS.md instructions')) {
-        const at = text.indexOf('</INSTRUCTIONS>');
-        text = at < 0 ? '' : text.slice(at + '</INSTRUCTIONS>'.length);
-    }
-    text = text.replace(/^(?:\s*<(environment_context|user_instructions)>[\s\S]*?<\/\1>)+/u, '');
+    let text = personRequest(String(input ?? ''));
     text = text.trim().replace(new RegExp(`^(?:\\s*${IMAGE})+|(?:\\s*${IMAGE})+\\s*$`, 'giu'), '').trim();
     if (CLIENT_TEXT.test(text)) return null;
 

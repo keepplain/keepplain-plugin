@@ -20,8 +20,9 @@ import { startDetached } from '../lib/detached.mjs';
 import { keepDays, localOn, setLocal } from './cli.mjs';
 import { RpcError, WAY } from './rpc.mjs';
 import { visible } from './safety.mjs';
-import { dbPath, indexStateOf, NewerStore, openStore, ranOf, stillOurs, unpackJson, upgradeOf } from './store.mjs';
-import { isShellCall, shellCommand } from './changes.mjs';
+import { dbPath, indexStateOf, NewerStore, openStore, ranOf, speedIndexes, stillOurs, unpackJson, upgradeOf } from './store.mjs';
+import { pairCalls } from '../lib/turns.mjs';
+import { isShellCall, outsideChange, shellCommand } from './changes.mjs';
 import { chooseTask, groupTasks, taskChoices, withdrawChoice } from './tasks.mjs';
 import { isMessage, isPrompt, sameBlock, transcriptStats } from './viewer.mjs';
 import { priceTable, usageCost } from './pricing.mjs';
@@ -58,9 +59,8 @@ const LIST_MAX = 500;
 const FIND_LIMIT = 50;
 const EXCERPT_BEFORE = 60;
 const EXCERPT_AFTER = 140;
-/** The characters of a call's result sessions.calls gives (output_head), and of one diff sessions.changes gives. */
+/** The characters of a call's result sessions.calls gives (output_head). */
 const OUTPUT_HEAD = 300;
-const DIFF_CHARS = 200_000;
 /** How often a running index run's state is read for the app's progress. */
 const WATCH_MS = 500;
 
@@ -110,11 +110,13 @@ export async function heldIndex(s) {
             closeIndex(s);
             throw e;
         }
+        // The indexes for speed, made when the base is free: while a run held it, they were not waited for.
+        if (!s.index.speed) s.index.speed = speedIndexes(s.index.db);
         return s.index.db;
     }
     closeIndex(s);
     const { db } = await openStore(file);
-    s.index = { db, ino: stat.ino, catalog: null };
+    s.index = { db, ino: stat.ino, catalog: null, speed: speedIndexes(db) };
     // An index an update of the program emptied (this opening, or another process's): read again at once, in a run of
     // its own (Run.upgrade), whatever the app asked.
     await readAgainAfterUpdate(s, db);
@@ -133,7 +135,11 @@ async function readAgainAfterUpdate(s, db) {
     const now = starting(s) ?? runView(s.home);
     if (going(now) || now?.status === 'starting') watchRuns(s);
     else if (engine.upgradeGoing(s.home)) watchRuns(s);
-    else engine.upgradeStarted(s.home, startRun(s, { upgrade: note }).pid);
+    else {
+        // Not started (lib/detached.mjs says why): tried again at the next opening, nothing noted as started.
+        const child = startRun(s, { upgrade: note });
+        if (child.pid) engine.upgradeStarted(s.home, child.pid);
+    }
 
     return note;
 }
@@ -145,7 +151,8 @@ export function startRun(s, { rebuild = false, upgrade = null } = {}) {
     child.startedAt = Date.now();
     child.rebuild = rebuild;
     child.upgrade = upgrade ? { from: upgrade.from, to: upgrade.to } : null;
-    watchRuns(s, child);
+    // One that never began has nothing to watch: whoever started it says why (child.error).
+    if (child.pid) watchRuns(s, child);
 
     return child;
 }
@@ -225,7 +232,7 @@ export async function catalog(s, db) {
 
 // Who started a session and how many it started (children.mjs): read with every session a list gives, from "sessions"
 // itself (never aliased where SESSION is selected).
-const SESSION = `id, agent, cwd, project, title, first_prompt, first_from, started_at, ended_at, source_mtime, turns, prompts, messages, task, task_link, maybe_task, task_score,
+const SESSION = `id, agent, cwd, project, title, first_prompt, first_from, prompt_title, files_outside, started_at, ended_at, source_mtime, turns, prompts, messages, task, task_link, maybe_task, task_score,
     parent, parent_kind, parent_cursor, subagents, (select count(*) from sessions c where c.parent = sessions.id) as children,
     (select coalesce(p.title, '') || char(10) || coalesce(p.first_prompt, '') from sessions p where p.id = sessions.parent) as parent_named`;
 const AT = 'coalesce(ended_at, started_at, source_mtime)';
@@ -234,43 +241,27 @@ const AT = 'coalesce(ended_at, started_at, source_mtime)';
 const SORTS = { active: AT, started: 'coalesce(started_at, source_mtime)', prompts: 'prompts' };
 
 /**
- * The first line of the person's first prompt that says something (SessionItem.first_prompt_title): not "[image]" and
- * the like (what brackets hold is left out), not a /command, not one word, not a bare link, cut as a title; null when no
- * line does, or when what the session began with is not the person's (another session's message, a scheduled run).
- */
-export function promptTitle(row) {
-    if (row.first_from !== 'prompt') return null;
-    for (const raw of String(row.first_prompt ?? '').split('\n')) {
-        const line = raw.replace(/\[[^\]\n]*\]/g, ' ').replace(/\s+/g, ' ').trim();
-        if (!line || line.startsWith('/') || !/\s/.test(line) || /^(https?:\/\/|www\.)\S+$/i.test(line)) continue;
-        return visible(line.slice(0, 120));
-    }
-
-    return null;
-}
-
-/**
  * Whether a session (a row with title, first_prompt, first_from, task, project) holds $query, any case: in its title as
  * the lists show it, its task's title, its project's name or folder.
  */
 function holds(row, cat, query) {
     const project = row.project ? cat.projects.get(row.project) : null;
-    const said = [row.title, firstLine(row.first_prompt), promptTitle(row), row.task ? cat.tasks.get(row.task) : null, project?.name, project?.root];
+    const said = [row.title, firstLine(row.first_prompt), row.prompt_title, row.task ? cat.tasks.get(row.task) : null, project?.name, project?.root];
 
     return said.some((text) => text && String(text).toLocaleLowerCase().includes(query));
 }
 
 /**
  * The counts a page of sessions carries, read for its sessions only (files_changed, tokens): {id: {files, tokens}}. The
- * different files their changes name (subagents' with them, as sessions.files lists them), the tokens their usage counted
- * (sessions.get's tokens.total).
+ * different files their changes name in their folders (subagents' with them, the git snapshots' too: as sessions.files
+ * lists them; one path in two folders is two files), the tokens their usage counted (sessions.get's tokens.total).
  */
 function pageCounts(db, ids) {
     const out = new Map(ids.map((id) => [id, { files: 0, tokens: 0 }]));
     for (let i = 0; i < ids.length; i += 500) {
         const part = ids.slice(i, i + 500);
         const marks = part.map(() => '?').join(',');
-        for (const r of db.query(`select session, count(distinct value) as n from changes where kind = 'file' and session in (${marks}) group by session`).all(...part)) out.get(r.session).files = r.n;
+        for (const r of db.query(`select session, count(*) as n from (select distinct session, dir, value from changes where kind = 'file' and session in (${marks})) group by session`).all(...part)) out.get(r.session).files = r.n;
         for (const r of db.query(`select session, sum(input + output + cache_read + cache_write) as t from usage where session in (${marks}) group by session`).all(...part)) out.get(r.session).tokens = r.t ?? 0;
     }
 
@@ -298,7 +289,10 @@ function sessionItem(row, cat) {
     return {
         id: row.id, agent: row.agent, agent_name: agentName(row.agent),
         title: visible(row.title || firstLine(row.first_prompt)) || null, title_from: row.title ? 'agent' : row.first_prompt ? row.first_from ?? 'prompt' : null,
-        first_prompt_title: promptTitle(row),
+        // The name from the person's words, kept at the index's reading (titles.mjs).
+        first_prompt_title: row.prompt_title ?? null,
+        // Beside files_changed (in its folders: withCounts), the files it changed outside them, counted at its reading.
+        files_outside: row.files_outside ?? 0,
         project: row.project ? cat.projects.get(row.project) ?? { key: row.project, name: null, root: null, here: false } : null, cwd: row.cwd ?? null,
         started_at: iso(row.started_at), ended_at: iso(row.ended_at), at: iso(row.ended_at ?? row.started_at ?? row.source_mtime), turns: row.turns,
         prompts: row.prompts ?? 0, messages: row.messages ?? 0,
@@ -657,7 +651,8 @@ export const INDEX_METHODS = {
             if (p.tree !== undefined && typeof p.tree !== 'boolean') throw new RpcError(-32602, 'tree is true (each session under the one that started it) or false.');
             const sort = p.sort ?? 'active';
             if (!Object.hasOwn(SORTS, sort)) throw new RpcError(-32602, `sort is ${Object.keys(SORTS).join(', ')}.`);
-            if (p.query !== undefined && p.query !== null && typeof p.query !== 'string') throw new RpcError(-32602, 'query is a text to look for.');
+            // As long as sessions.find takes (string: 200); an empty one or spaces is none.
+            if (p.query !== undefined && p.query !== null && (typeof p.query !== 'string' || p.query.length > 200)) throw new RpcError(-32602, 'query is a text to look for, of at most 200 characters.');
             const query = typeof p.query === 'string' && p.query.trim() ? p.query.trim().toLocaleLowerCase() : null;
             const sql = where.length ? `where ${where.join(' and ')}` : '';
             // The query compared in JavaScript, any case of any letters (SQLite's lower() knows only Latin's).
@@ -671,7 +666,7 @@ export const INDEX_METHODS = {
             let rows;
             let found = total;
             if (match) {
-                const took = db.query(`select id, title, first_prompt, first_from, task, project from sessions ${sql} ${order}`).all(...binds).filter(match);
+                const took = db.query(`select id, title, first_prompt, first_from, prompt_title, task, project from sessions ${sql} ${order}`).all(...binds).filter(match);
                 found = took.length;
                 const ids = took.slice(offset, offset + limit).map((r) => r.id);
                 const byId = new Map(ids.length ? db.query(`select ${SESSION} from sessions where id in (${ids.map(() => '?').join(',')})`).all(...ids).map((r) => [r.id, r]) : []);
@@ -818,11 +813,10 @@ export const INDEX_METHODS = {
             const items = [];
             let chars = 0;
             for (let k = offset; k < all.length && items.length < limit && (items.length === 0 || chars < TURNS_CHARS); k++) {
+                // A diff as the index keeps it: lib/slim.mjs cuts one at 300 lines and 20,000 characters (truncated).
                 const item = all[k];
-                const cut = item.diff !== null && item.diff.length > DIFF_CHARS;
-                const diff = cut ? item.diff.slice(0, DIFF_CHARS) : item.diff;
-                chars += diff?.length ?? 0;
-                items.push({ ...item, diff, ...(cut ? { truncated: true } : {}) });
+                chars += item.diff?.length ?? 0;
+                items.push(item);
             }
             const end = offset + items.length;
 
@@ -961,7 +955,9 @@ export const INDEX_METHODS = {
                 watchRuns(s);
                 return { started: false, run: now };
             }
-            startRun(s, { rebuild: Boolean(p.rebuild) });
+            const child = startRun(s, { rebuild: Boolean(p.rebuild) });
+            // A run that never began is no run started: why, not started true with no run (the app's check, finding 9).
+            if (!child.pid) throw new RpcError(-32603, `The index run could not be started: ${child.error ?? 'the program gave no process.'}`, { why: 'not_started' });
 
             return { started: true, run: starting(s) };
         },
@@ -980,7 +976,7 @@ export const INDEX_METHODS = {
  */
 function sessionTrees(db, cat, sql, binds, { limit, offset, key = AT, match = null }) {
     const trees = new Map();
-    for (const m of db.query(`select id, coalesce(root, id) as root, title, first_prompt, first_from, task, project from sessions ${sql}`).all(...binds)) {
+    for (const m of db.query(`select id, coalesce(root, id) as root, title, first_prompt, first_from, prompt_title, task, project from sessions ${sql}`).all(...binds)) {
         if (match && !match(m)) continue;
         const t = trees.get(m.root) ?? { root: m.root, ids: new Set() };
         t.ids.add(m.id);
@@ -1107,8 +1103,13 @@ async function sessionIndex(s, id) {
     return db;
 }
 
-/** Where in the session a turn of sessions.find is: the person's prompt, another session's message, the agent's reply, its call, or what a tool gave back. */
-const placeOf = (t) => (isPrompt(t) ? 'prompt' : isMessage(t) ? 'message' : t.role === 'assistant' ? 'reply' : t.call ? 'call' : 'output');
+/**
+ * Where in the session a turn of sessions.find is, by who wrote it: the person (prompt: a stop and a version an edit
+ * went back on too, that one marked rewound beside), another speaker (message: another session, a subagent's report,
+ * the app, a scheduled task: lib/turns.mjs, origin), the agent's reply, its call, or what a tool gave back. Not by
+ * isPrompt, which counts prompts and leaves those out.
+ */
+const placeOf = (t) => (t.role === 'user' ? (t.origin ? 'message' : 'prompt') : t.role === 'assistant' ? 'reply' : t.call ? 'call' : 'output');
 
 /** Text $text, its runs of spaces and line ends one space, without what does not show. */
 const flat = (text) => visible(text.replace(/\s+/g, ' '));
@@ -1134,28 +1135,14 @@ const head = (text, max) => {
 };
 
 /**
- * The calls of $turns, each with its result as the viewer pairs them (lib/turns.mjs, readTurns: toolItems): the results
- * answer the calls in order within a run of tool turns, which ends at a turn that is not a tool's or where rewound
- * changes; a call whose result had nothing to read (no_output) has none in the turns.
+ * The calls of $turns, each with its result as every view pairs them (lib/turns.mjs, pairCalls: a result by the id of
+ * its call where the file has one, else the first call waiting in its run of tool turns; changed 1.12.2026: by order
+ * only, so a quick Read made second got the Bash's output). A call whose result had nothing to read (no_output) has none.
  */
 function callsOf(turns) {
-    const calls = [];
-    let waiting = [];
-    let rewound = false;
-    turns.forEach((t, cursor) => {
-        if (t.role !== 'tool' || Boolean(t.rewound) !== rewound) waiting = [];
-        rewound = Boolean(t.rewound);
-        if (t.call) {
-            const call = { cursor, t, result: null };
-            calls.push(call);
-            if (!t.flags?.includes('no_output')) waiting.push(call);
-        } else if (t.reply) {
-            const call = waiting.shift();
-            if (call) call.result = { cursor, t };
-        }
-    });
+    const resultOf = new Map([...pairCalls(turns)].map(([result, call]) => [call, result]));
 
-    return calls;
+    return turns.flatMap((t, cursor) => (t.call ? [{ cursor, t, result: resultOf.has(cursor) ? { cursor: resultOf.get(cursor), t: turns[resultOf.get(cursor)] } : null }] : []));
 }
 
 /** The input's field that says what a call was about, of the tools that have one, in this order. */
@@ -1202,8 +1189,7 @@ export function changeTurns(db, id) {
     return found;
 }
 
-/** Whether a change is of a file outside the session's folders, its path hidden (changes.mjs, fileOf: no row of changes). */
-export const outsideChange = (c) => c.outside === true || String(c.path).startsWith('…') || `/${c.path}`.includes('/../');
+export { outsideChange };
 
 /**
  * A session's changes of files in its order (sessions.changes): those of its turns and its subagents' (changeTurns), and

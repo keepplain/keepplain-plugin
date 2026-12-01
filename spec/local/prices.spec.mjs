@@ -132,7 +132,9 @@ test('the bill: five minutes and an hour of cache at their prices, a call past t
     const t0 = Date.parse('2026-11-20T10:00:00Z');
     const file = claudeSession(w, 'bill', [
         // The shared case "an hour of cache costs twice the input": 0.274 dollars.
-        { at: t0, model: 'claude-opus-5-5', usage: { input_tokens: 1000, output_tokens: 2000, cache_read_input_tokens: 100000, cache_creation_input_tokens: 30000, cache_creation: { ephemeral_5m_input_tokens: 10000, ephemeral_1h_input_tokens: 20000 } } },
+        { at: t0, model: 'claude-opus-5-5', usage: { input_tokens: 1000, output_tokens: 2000, cache_read_input_tokens: 100000, cache_creation_input_tokens: 30000, cache_creation: { ephemeral_5m_input_tokens: 10000, ephemeral_1h_input_tokens: 20000 }, speed: 'standard' } },
+        // The same call in fast mode: twice the price, cache and all (lib/usage.mjs, the fast tier).
+        { at: t0 + 60_000, model: 'claude-opus-5-5', usage: { input_tokens: 1000, output_tokens: 2000, cache_read_input_tokens: 100000, cache_creation_input_tokens: 30000, cache_creation: { ephemeral_5m_input_tokens: 10000, ephemeral_1h_input_tokens: 20000 }, speed: 'fast' } },
         // Two calls of one message, their numbers only in iterations (the message's own are zero): the first's prompt is
         // 1 140 000 tokens, past Haiku 5.5's 100 000; the second's is 100 000 exactly, not past it.
         {
@@ -153,23 +155,25 @@ test('the bill: five minutes and an hour of cache at their prices, a call past t
         const stats = await app.ok('stats.usage', { tz: 'UTC' });
         const haiku = stats.models.find((m) => m.model === 'claude-haiku-5-5');
         const opus = stats.models.find((m) => m.model === 'claude-opus-5-5');
-        // Opus: 1000 × 4 + 2000 × 20 + 100000 × 0.2 + 10000 × 5 + 20000 × 8.
-        assert.ok(close(opus.usd, 0.274), String(opus.usd));
+        // Opus: 1000 × 4 + 2000 × 20 + 100000 × 0.2 + 10000 × 5 + 20000 × 8, and the fast call twice that.
+        assert.ok(close(opus.usd, 0.274 * 3), String(opus.usd));
         // Which entry priced it: its own; a model the table has only the family of says so; one with none, none.
         assert.deepEqual([opus.price_key, opus.price_entry], ['claude-opus-5-5', 'claude-opus-5-5']);
         const family = stats.models.find((m) => m.model === 'claude-opus-4-8');
         assert.deepEqual([family.price_key, family.price_entry, family.price], ['claude-opus-4-8', 'claude-opus-4', PRICES.models['claude-opus-4']]);
         const unknown = stats.models.find((m) => m.model === 'mystery-model-2');
         assert.deepEqual([unknown.price_key, unknown.price_entry, unknown.usd], ['mystery-model-2', null, null]);
-        assert.deepEqual([opus.cache_write, opus.cache_write_5m, opus.cache_write_1h, opus.notes], [30000, 10000, 20000, []]);
+        assert.deepEqual([opus.cache_write, opus.cache_write_5m, opus.cache_write_1h, opus.notes], [60000, 20000, 40000, []]);
         // Haiku: the long call at the upper prices (200000 × 0.5 + 2000 × 2.5 + 900000 × 0.05 + 40000 × 1), the other at
         // the lower (50000 × 0.1 + 1000 × 0.5 + 40000 × 0.01 + 10000 × 0.2).
         assert.ok(close(haiku.usd, (190000 + 7900) / 1e6), String(haiku.usd));
         assert.deepEqual([haiku.input, haiku.output, haiku.cache_read, haiku.cache_write, haiku.long_tokens], [250000, 3000, 940000, 50000, 1142000], 'the calls counted from iterations');
         assert.deepEqual(haiku.price, PRICES.models['claude-haiku-5-5'], 'its prices whole, the long ones too');
         // And Opus 4.8 at Opus 4's: 10 × 5 + 10 × 25.
-        assert.ok(close(stats.total.usd, 0.274 + 0.1979 + 0.0003), String(stats.total.usd));
-        assert.deepEqual(stats.total.notes, []);
+        assert.ok(close(stats.total.usd, 0.274 * 3 + 0.1979 + 0.0003), String(stats.total.usd));
+        // Opus 4.8 priced as the family's (Opus 4): the figure says so, and so does the model (by_family).
+        assert.deepEqual(stats.total.notes, ['priced_by_family']);
+        assert.deepEqual([opus.by_family, stats.models.find((m) => m.model === 'claude-opus-4-8').by_family], [false, true]);
         // What the index kept, hour by hour, is what the site makes of the whole file.
         const site = usageCost(usageOfJsonl(readFileSync(file, 'utf8'), PRICES.models), PRICES.models);
         assert.ok(close(stats.total.usd, site.usd), `${stats.total.usd} ≠ ${site.usd}`);

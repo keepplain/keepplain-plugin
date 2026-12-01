@@ -1,6 +1,6 @@
 // Generated from the site's resources/js/lib/sessionUsage.ts by `npm run plugin:sync`. Do not edit here: change the site's
 // file and sync again. test/generated.test.mjs checks this hash of everything below, so an edit here fails the tests.
-// sha256:06eac3464db70be1c008d1d7c7db180600b2b64ebbaaad36dffb0e974d470aee
+// sha256:27cc1a4012118a8d275c04613439e7364722af607b514eb60482747791f29f7e
 
 /**
  * The tokens a session spent, per model (plan: private and team Builds, phase 3), and what they cost at list prices.
@@ -39,30 +39,42 @@
  *                                                Present only when the counter knew the model's threshold (from the price
  *                                                table it was given) and saw each call (not Hermes's totals); present
  *                                                with zeros when no call passed it.
+ *     fast?: {input, output, cache_read, cache_write, cache_write_5m?, cache_write_1h?}
+ *                                              — the calls the agent said ran in fast mode (Claude Code: usage.speed
+ *                                                "fast"): a part of the counts above, like long. A fast call is never also
+ *                                                in long: fast pricing covers the whole context window. Present when the
+ *                                                agent said the speed of the model's calls (Claude Code since it writes
+ *                                                usage.speed), with zeros when none was fast; absent: not said.
  * }}}. A count of the older form (the four only) is this form without what it did not know: everything reads both.
  *
  * Price table (GET /api/v1/pricing → models; ModelPricing::table): {"<key>": {input, output, cache_read, cache_write_5m,
- * cache_write_1h, long: {above, input, output, cache_read, cache_write_5m, cache_write_1h} | null}}, dollars per million
- * tokens, null where the provider sells no such price. A model takes the entry of the longest key its own key
- * (priceKey: "gpt-6.1-sol" → "gpt-6-1-sol", "Opus 5.5" → "claude-opus-5-5") starts with; none: no price, the cost is
- * unknown, never guessed.
+ * cache_write_1h, long: {above, input, output, cache_read, cache_write_5m, cache_write_1h} | null, fast?: {input, output,
+ * cache_read?, cache_write_5m?, cache_write_1h?} | null}}, dollars per million tokens, null where the provider sells no
+ * such price; fast: the fast mode's prices, absent or null where the model has none. A model takes the entry of the
+ * longest key its own key (priceKey: "gpt-6.1-sol" → "gpt-6-1-sol", "Opus 5.5" → "claude-opus-5-5") starts with; none:
+ * no price, the cost is unknown, never guessed.
  *
  * Cost of one model's counts u at entry p, in dollars:
  *   tiers: normal = p; long = p.long, a kind it does not name at p's price. In each tier a missing cache_read or
  *          cache_write_5m price is the input price, a missing cache_write_1h the tier's cache_write_5m (the long tier
- *          takes p's cache_write_1h only when it names no cache_write_5m either).
- *   parts: when p has a long tier and u.long is there, long part = u.long and normal part = u − u.long (field by field);
- *          otherwise all of u is the normal part.
+ *          takes p's cache_write_1h only when it names no cache_write_5m either). fast = p.fast's input and output; its
+ *          cache_read, cache_write_5m, cache_write_1h, unless it names them, the normal tier's × (fast input / normal
+ *          input): the provider's cache multipliers on top of the fast price.
+ *   parts: fast part = u.fast, when p has a fast price and u.fast is there; long part = u.long, when p has a long tier
+ *          and u.long is there; normal part = u − u.long − u.fast (field by field).
  *   part × tier = input·input + output·output + cache_read·cache_read + w5m·cache_write_5m + w1h·cache_write_1h
  *                 + unknown·cache_write_5m, where w5m, w1h = the part's cache_write_5m, cache_write_1h (0 if absent),
  *                 unknown = cache_write − w5m − w1h;
- *   cost = (normal part × normal tier + long part × long tier) / 1e6, summed over the models that have a price.
+ *   cost = (normal part × normal tier + long part × long tier + fast part × fast tier) / 1e6, summed over the models
+ *          that have a price. Fast calls of a model with no fast price (p.fast absent or null) stay in the normal part.
  * Writes of no known lifetime are priced at 5 minutes: that is what the APIs write when the caller names none (an
  * Anthropic cache_control without a ttl, OpenAI's default), and the figure says so: note cache_ttl_unknown whenever the
- * 1-hour price differs. Notes (what the figure could not know): cache_ttl_unknown; long_context_unknown (the model has
+ * 1-hour price differs. Notes (what the figure could not know): priced_by_family (the model took another model's
+ * entry, a shorter key than its own or its own without a date: the family's price, not known for it); cache_ttl_unknown; long_context_unknown (the model has
  * a threshold, the counts do not say which calls passed it: all at the normal price); long_threshold_changed (counted
- * at another threshold than the table's now: priced by the split as counted). unpriced: the models with tokens and no
- * price, left out of usd.
+ * at another threshold than the table's now: priced by the split as counted); fast_unknown (the model has a fast price,
+ * the counts do not say which calls ran fast: all at the normal price); fast_price_unknown (fast calls of a model the
+ * table has no fast price for: at the normal price). unpriced: the models with tokens and no price, left out of usd.
  *
  * The threshold is the provider's: a call is long when its whole prompt, cached and written included, is over it, and
  * then all of that call (its output too) is paid at the long prices. So LiteLLM's cost code reckons it (prompt_tokens =
@@ -89,9 +101,15 @@ function addInto(a, b) {
 }
 /** The prompt of one call: what it sent, cached and written included (what the long-context threshold is about). */
 const prompt = (c) => c.input + c.cache_read + c.cache_write;
-/** One Claude Code model call (a message's usage, or one of its iterations), with the cache split when it is given. */
-function claudeCall(u) {
-    const call = { input: count(u.input_tokens), output: count(u.output_tokens), cache_read: count(u.cache_read_input_tokens), cache_write: count(u.cache_creation_input_tokens) };
+/**
+ * One Claude Code model call (a message's usage, or one of its iterations), with the cache split when it is given, and
+ * its speed (usage.speed: "standard", "fast"; an iteration without one ran at its message's).
+ */
+function claudeCall(u, message = u) {
+    const speed = typeof u.speed === 'string' ? u.speed : typeof message.speed === 'string' ? message.speed : undefined;
+    const call = {
+        ...(speed !== undefined ? { speed } : {}), input: count(u.input_tokens), output: count(u.output_tokens), cache_read: count(u.cache_read_input_tokens), cache_write: count(u.cache_creation_input_tokens)
+    };
     const split = u.cache_creation;
     if (split && typeof split === 'object') {
         const w5m = count(split.ephemeral_5m_input_tokens);
@@ -125,6 +143,11 @@ export function priceKey(model) {
 }
 /** ModelPricing::rates: the entry of the longest key the model's key starts with; null when there is none. */
 export function priceOf(table, model) {
+    const best = pricedAs(table, model);
+    return best === null ? null : table[best];
+}
+/** ModelPricing::pricedAs: the key of the entry a model takes (priceOf); null when it has no price. */
+export function pricedAs(table, model) {
     const key = priceKey(model);
     if (key === null || !table)
         return null;
@@ -132,7 +155,16 @@ export function priceOf(table, model) {
     for (const prefix of Object.keys(table))
         if (key.startsWith(prefix) && (best === null || prefix.length > best.length))
             best = prefix;
-    return best === null || table[best].input == null ? null : table[best];
+    return best === null || table[best].input == null ? null : best;
+}
+/**
+ * ModelPricing::byFamily: whether a model takes another model's entry, the key it is priced as being neither its own nor
+ * its own without a date ("claude-opus-5-5-20261101"): its price is the family's, not known for it (gpt-5.1-codex-mini
+ * priced as gpt-5-1). Its cost says so: priced_by_family.
+ */
+export function byFamily(model, priced) {
+    const own = priceKey(model) ?? '';
+    return priced !== own && priced !== own.replace(/-(\d{8}|\d{4}-\d{2}-\d{2})$/, '');
 }
 export class UsageCounter {
     messages = new Map();
@@ -194,7 +226,7 @@ export class UsageCounter {
                 return;
             const id = typeof m.id === 'string' && m.id ? m.id : `line-${this.messages.size}`;
             const iterations = Array.isArray(u.iterations) ? u.iterations.filter((i) => i && typeof i === 'object') : [];
-            this.messages.set(id, { model: modelName(m.model), calls: iterations.length ? iterations.map(claudeCall) : [claudeCall(u)], perCall: true });
+            this.messages.set(id, { model: modelName(m.model), calls: iterations.length ? iterations.map((i) => claudeCall(i, u)) : [claudeCall(u)], perCall: true });
             return;
         }
         const p = d.payload;
@@ -244,11 +276,17 @@ export class UsageCounter {
     result() {
         const models = {};
         const long = {};
+        const fast = {};
         const unchecked = new Set();
         for (const { model, calls, perCall } of this.messages.values()) {
             const above = this.threshold(model);
             for (const call of calls) {
                 addInto((models[model] ??= zero()), call);
+                // A fast call is paid at the fast price across its whole context: never also long.
+                if (call.speed !== undefined)
+                    addInto((fast[model] ??= zero()), call.speed === 'fast' ? call : zero());
+                if (call.speed === 'fast')
+                    continue;
                 if (perCall && above !== null && prompt(call) > above)
                     addInto((long[model] ??= zero()), call);
             }
@@ -273,6 +311,8 @@ export class UsageCounter {
             const above = this.threshold(model);
             if (above !== null && !unchecked.has(model))
                 u.long = { above, ...(long[model] ?? zero()) };
+            if (fast[model])
+                u.fast = fast[model];
         }
         const total = (u) => u.input + u.output + u.cache_read + u.cache_write;
         const kept = Object.entries(models)
@@ -306,6 +346,16 @@ function tier(p, long) {
     const read = pick('cache_read');
     return { input, output: Number(pick('output')), cache_read: read == null ? input : Number(read), cache_write_5m: w5m, cache_write_1h: w1h };
 }
+/**
+ * The fast tier (ModelPricing::fastTier): its own input and output; a cache price it does not name is the normal tier's
+ * times the fast input over the normal one, the provider's cache multipliers on top of the fast price.
+ */
+function fastTier(f, normal) {
+    const input = Number(f.input);
+    const ratio = normal.input > 0 ? input / normal.input : 1;
+    const own = (k) => (f[k] != null ? Number(f[k]) : normal[k] * ratio);
+    return { input, output: Number(f.output), cache_read: own('cache_read'), cache_write_5m: own('cache_write_5m'), cache_write_1h: own('cache_write_1h') };
+}
 /** Dollars × 1e6 for one part of a model's counts at one tier's prices (ModelPricing::partCost). */
 function partCost(u, r, notes) {
     const w5m = u.cache_write_5m ?? 0;
@@ -322,15 +372,26 @@ export function usageCost(usage, table) {
     const unpriced = [];
     const notes = [];
     for (const [model, u] of Object.entries(usage?.models ?? {})) {
-        const p = priceOf(table, model);
-        if (p === null) {
+        const priced = pricedAs(table, model);
+        if (priced === null) {
             models[model] = null;
             if ((u.input ?? 0) + (u.output ?? 0) + (u.cache_read ?? 0) + (u.cache_write ?? 0) > 0)
                 unpriced.push(model);
             continue;
         }
+        const p = table[priced];
+        if (byFamily(model, priced))
+            notes.push('priced_by_family');
         const normal = tier(p, null);
         const long = p.long ? tier(p, p.long) : null;
+        const counted = u.fast && typeof u.fast === 'object' ? u.fast : null;
+        if (counted !== null && !p.fast && FIELDS.some((f) => (counted[f] ?? 0) > 0))
+            notes.push('fast_price_unknown');
+        // The model has a fast price, the counts do not say which calls ran fast: all at the normal price.
+        if (counted === null && p.fast)
+            notes.push('fast_unknown');
+        const fast = counted !== null && p.fast ? fastTier(p.fast, normal) : null;
+        const fastPart = fast !== null ? counted : null;
         let longPart = null;
         if (long !== null && p.long) {
             if (!u.long || typeof u.long !== 'object')
@@ -343,8 +404,8 @@ export function usageCost(usage, table) {
         }
         const normalPart = {};
         for (const f of [...FIELDS, ...SPLIT])
-            normalPart[f] = Math.max(0, (u[f] ?? 0) - (longPart?.[f] ?? 0));
-        const cost = partCost(normalPart, normal, notes) + (longPart !== null && long !== null ? partCost(longPart, long, notes) : 0);
+            normalPart[f] = Math.max(0, (u[f] ?? 0) - (longPart?.[f] ?? 0) - (fastPart?.[f] ?? 0));
+        const cost = partCost(normalPart, normal, notes) + (longPart !== null && long !== null ? partCost(longPart, long, notes) : 0) + (fastPart !== null && fast !== null ? partCost(fastPart, fast, notes) : 0);
         models[model] = cost / 1_000_000;
         usd = (usd ?? 0) + cost / 1_000_000;
     }

@@ -4,12 +4,9 @@
  * (rules.status). Both read what is on this computer; nothing is written, nothing is asked of the site.
  */
 import { siteUrl } from '../lib/config.mjs';
-import { checkText } from '../lib/privacy-settings.mjs';
+import { CHECK_MAX, checkText } from '../lib/privacy-settings.mjs';
 import { readRulesFile, rulesOn } from '../lib/rules.mjs';
 import { RpcError } from './rpc.mjs';
-
-/** The longest text privacy.check takes: a pasted log or a page of a session, not a whole session file. */
-const CHECK_MAX = 200_000;
 
 const iso = (ms) => (Number.isFinite(ms) && ms > 0 ? new Date(ms).toISOString() : null);
 
@@ -29,17 +26,19 @@ export const SETTINGS_METHODS = {
         run: (s) => {
             const site = (s.site ?? siteUrl(null, false, s.env)).replace(/\/+$/, '');
             const state = readRulesFile(s.home);
-            // The repositories asked for this site (rules.json: "<site>|<path>"), the latest check first.
+            // The repositories asked for this site (rules.json: "<site>|<path>"), the latest check first, one never
+            // checked last.
+            const when = (e) => (Number.isFinite(e.checked_at) && e.checked_at > 0 ? e.checked_at : -Infinity);
             const repositories = Object.entries(state.repos)
                 .filter(([key]) => key.slice(0, key.lastIndexOf('|')) === site)
+                .sort(([, a], [, b]) => (when(b) === when(a) ? 0 : when(b) - when(a)))
                 .map(([key, e]) => ({
                     root: key.slice(key.lastIndexOf('|') + 1), stacks: e.facts?.stacks ?? [], owner: e.facts?.owner ?? null,
                     rules: Array.isArray(e.records) ? e.records.length : Number(e.rules) || 0,
                     sections: (e.sections ?? []).filter((x) => x.rules).map(({ scope, stack, label, rules }) => ({ scope: scope === 'team' ? 'team' : 'personal', stack: stack ?? null, label: label ?? null, rules })),
                     team: e.team ? { name: e.team.name ?? null, slug: e.team.slug ?? null, applies: Boolean(e.team.applies) } : null,
                     off_on_site: e.off === true, checked_at: iso(e.checked_at),
-                }))
-                .sort((a, b) => String(b.checked_at).localeCompare(String(a.checked_at)));
+                }));
             const on = rulesOn(site, s.home, s.env);
 
             return {

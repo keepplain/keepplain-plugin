@@ -28,12 +28,12 @@ import { existsSync, lstatSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { KEEP_DAYS, keepDays, setKeepDays } from './cli.mjs';
 import { memoryPath } from './memory-store.mjs';
-import { modelName, PRICES_PATH, priceEntry, priceKey, priceOf, priceTable, pricesOnline, refreshPrices, setPricesOnline, usageCost } from './pricing.mjs';
+import { byFamily, modelName, PRICES_PATH, priceEntry, priceKey, priceOf, priceTable, pricesOnline, refreshPrices, setPricesOnline, usageCost } from './pricing.mjs';
 import { RpcError } from './rpc.mjs';
 import { agentName, catalog, closeIndex, heldIndex, index as builtIndex, ourIndex, program, runUnderway, runView, startRun, watchRuns } from './serve-index.mjs';
 import { clearIndex, dbPath, openStore } from './store.mjs';
 import { clearedTimes, clearFacts, openTree, restoreFacts, treePath, treeUsage } from './tree-store.mjs';
-import { countsOf, KEYS as USAGE_KEYS, LONG_KEYS, recountDue } from './usage-hours.mjs';
+import { countsOf, FAST_KEYS, KEYS as USAGE_KEYS, LONG_KEYS, recountDue } from './usage-hours.mjs';
 
 const HOUR = 3_600_000;
 const DAY = 86_400_000;
@@ -290,7 +290,7 @@ async function restoreTheTree(s) {
     }
     const run = back.length && existsSync(dbPath(s.home)) ? startRun(s) : null;
 
-    return { sessions: back.length, gone, intervals, run: run ? { pid: run.pid ?? null } : null, ms: Math.round(performance.now() - t0) };
+    return { sessions: back.length, gone, intervals, run: run ? { pid: run.pid ?? null, ...(run.pid ? {} : { error: run.error ?? 'the program gave no process.' }) } : null, ms: Math.round(performance.now() - t0) };
 }
 
 async function clearTheTree(s, { all = false } = {}) {
@@ -492,7 +492,13 @@ function kindsOf(sums, models) {
             if (n === 0) continue;
             tokens += n;
             const long = Object.fromEntries(LONG_KEYS.map((k) => [k.slice(5), r[k]]));
-            const u = r.split ? { ...counts, long: { above: r.above, input: 0, output: 0, cache_read: 0, cache_write: 0, ...of(long) } } : counts;
+            const fast = Object.fromEntries(FAST_KEYS.map((k) => [k.slice(5), r[k]]));
+            const u = {
+                ...counts,
+                ...(r.split ? { long: { above: r.above, input: 0, output: 0, cache_read: 0, cache_write: 0, ...of(long) } } : {}),
+                // The kind's part of the fast calls, where the agent said their speed (its fast price, or fast_unknown).
+                ...(r.speed ? { fast: { input: 0, output: 0, cache_read: 0, cache_write: 0, ...of(fast) } } : {}),
+            };
             const cost = usageCost({ models: { [r.model]: u } }, models);
             if (cost.usd !== null) {
                 usd += cost.usd;
@@ -560,7 +566,7 @@ async function usageStats(s, p) {
         where.push('s.project = ?');
         binds.push(p.project);
     }
-    // An hour counts in the period when it starts in it.
+    // A quarter hour (usage-hours.mjs, BUCKET) counts in the period when it starts in it.
     if (since !== null) {
         where.push('u.hour >= ?');
         binds.push(Math.ceil(since / HOUR) * HOUR);
@@ -572,13 +578,13 @@ async function usageStats(s, p) {
     const sql = where.length ? `where ${where.join(' and ')}` : '';
     // The cost is linear in the counts, so a row of sums costs what its rows cost together: summed by what the screen
     // shows, and by the threshold the calls were told apart at (a cost of its own: long_threshold_changed).
-    const sums = [...USAGE_KEYS, ...LONG_KEYS].map((k) => `sum(u.${k}) as ${k}`).join(', ');
+    const sums = [...USAGE_KEYS, ...LONG_KEYS, ...FAST_KEYS].map((k) => `sum(u.${k}) as ${k}`).join(', ');
     // subagent: the calls of Claude Code's subagents, a part of their session's (lib/subagents.mjs): told apart, the
     // same sums otherwise.
-    const rows = db.query(`select u.hour, u.model, u.above, u.split, u.subagent, s.agent, s.project, ${sums} from usage u join sessions s on s.id = u.session ${sql}
-        group by u.hour, u.model, s.agent, s.project, u.above, u.split, u.subagent`).all(...binds);
+    const rows = db.query(`select u.hour, u.model, u.above, u.split, u.speed, u.subagent, s.agent, s.project, ${sums} from usage u join sessions s on s.id = u.session ${sql}
+        group by u.hour, u.model, s.agent, s.project, u.above, u.split, u.speed, u.subagent`).all(...binds);
     const sessions = db.query(`select count(distinct u.session) as n from usage u join sessions s on s.id = u.session ${sql}`).get(...binds).n;
-    // The sessions of each day: those with a model call in an hour of it (by hour and session: thousands of rows a year).
+    // The sessions of each day: those with a model call in a quarter hour of it (by quarter and session: thousands of rows a year).
     const daySessions = new Map();
     const hourDay = new Map();
     for (const r of db.query(`select u.hour, u.session from usage u join sessions s on s.id = u.session ${sql} group by u.hour, u.session`).all(...binds)) {
@@ -604,10 +610,10 @@ async function usageStats(s, p) {
     const byPrice = new Map();
     for (const r of rows) {
         if (!prices.has(r.model)) prices.set(r.model, priceOf(table.models, r.model));
-        const key = `${r.model}\0${r.split ? r.above : ''}`;
-        if (!byPrice.has(key)) byPrice.set(key, { model: r.model, above: r.above, split: r.split, ...Object.fromEntries([...USAGE_KEYS, ...LONG_KEYS].map((k) => [k, 0])) });
+        const key = `${r.model}\0${r.split ? r.above : ''}\0${r.speed}`;
+        if (!byPrice.has(key)) byPrice.set(key, { model: r.model, above: r.above, split: r.split, speed: r.speed, ...Object.fromEntries([...USAGE_KEYS, ...LONG_KEYS, ...FAST_KEYS].map((k) => [k, 0])) });
         const sum = byPrice.get(key);
-        for (const k of [...USAGE_KEYS, ...LONG_KEYS]) sum[k] += r[k] ?? 0;
+        for (const k of [...USAGE_KEYS, ...LONG_KEYS, ...FAST_KEYS]) sum[k] += r[k] ?? 0;
         const cost = usageCost({ models: { [r.model]: countsOf(r) } }, table.models);
         const priced = { usd: cost.usd, notes: cost.notes, long: Boolean(prices.get(r.model)?.long) };
         if (!dayOf.has(r.hour)) dayOf.set(r.hour, day(r.hour));
@@ -656,7 +662,7 @@ async function usageStats(s, p) {
         total: { ...spend(total), subagents: part(sub) }, sessions, kinds: kindsOf([...byPrice.values()], table.models),
         days: [...days].map(([date, t]) => ({ date, ...spend(t), sessions: daySessions.get(date)?.size ?? 0 })).sort((a, b) => (a.date < b.date ? -1 : 1)),
         projects: [...projects].map(([key, t]) => ({ project: key ? cat.projects.get(key) ?? { key, name: null, root: null, here: false } : null, ...spend(t) })).sort(byTokens),
-        models: [...models].map(([model, t]) => ({ model, name: modelName(model), price_key: priceKey(model), price_entry: priceEntry(table.models, model), price: prices.get(model) ?? null, ...spend(t), subagents: part(subModels.get(model)) })).sort(byTokens),
+        models: [...models].map(([model, t]) => ({ model, name: modelName(model), price_key: priceKey(model), price_entry: priceEntry(table.models, model), by_family: priceEntry(table.models, model) !== null && byFamily(model, priceEntry(table.models, model)), price: prices.get(model) ?? null, ...spend(t), subagents: part(subModels.get(model)) })).sort(byTokens),
         agents: [...agents].map(([agent, t]) => ({ agent, agent_name: agentName(agent), ...spend(t) })).sort(byTokens),
         without_tokens: { sessions: without.reduce((n, r) => n + r.n, 0), agents: without.map((r) => ({ agent: r.agent, agent_name: agentName(r.agent), sessions: r.n })) },
         prices: table.source,

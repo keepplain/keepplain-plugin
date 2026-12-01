@@ -20,7 +20,7 @@ One file, no Node.js, no sudo. `enable` says what it found and asks before it ch
 
 **Find what you already solved.** Your agent searches the sessions you sent to KeepPlain and opens the turn with the answer. `/keepplain:resume` picks a task up in another agent.
 
-**Stop correcting it twice.** Once a day a model reads your sessions and suggests the mistakes that came back in two conversations or more. Add one in a click and your agents get it at the start of a session or with the prompt it matters for. [Rules](#rules-in-every-session)
+**Stop correcting it twice.** Once a day a model reads your sessions and suggests the mistakes that came back in two conversations or more. Add one in a click, accept it in KeepPlain's memory, and your agents get it at the start of a session or with the prompt it matters for. [Rules](#rules-in-every-session)
 
 **Keep going at the limit.** Past 90% of Claude's 5-hour or weekly limit, you get a button to continue in Codex or Pi. The brief is built on your computer without a model, and it needs no sign-in. [Handoff](#continue-in-another-agent)
 
@@ -164,7 +164,7 @@ The commands are the same in every agent, typed its way: `/keepplain:build` in C
 | `/keepplain:logout` | Forgets the token on this computer (revoke it on the site under Settings → Agent plugins). |
 | `/keepplain:lookup <task>` | Searches the KeepPlain library for sessions of a similar task and shows what came back. The agent also does this by itself (see below). |
 | `/keepplain:use <link>` | Shows a published Build's playbook as a skill for this agent: the whole text, where it goes and what changed since the version here. Asks, then writes it. `--as rule` or `--as prompt` for the other two forms; `--team <team> --stack <stack>` for your team's rules (see [Playbooks](#playbooks)). |
-| `/keepplain:rules` | Shows the rules this repository's sessions get at their start, and why: its stacks, whose repository it is (see [Rules in every session](#rules-in-every-session)). `on` or `off` switches them for this computer; `--refresh` asks the site now. |
+| `/keepplain:rules` | Shows the rules the site has for this repository, and why: its stacks, whose repository it is. A session gets them once you accept them in the memory (see [Rules in every session](#rules-in-every-session)). `on` or `off` switches asking the site for them on this computer; `--refresh` asks the site now. |
 | `/keepplain:handoff [agent]` | A brief of this session for another agent on this computer, in your clipboard and a file, with the command that starts that agent on it (see [Continue in another agent](#continue-in-another-agent)). `on`, `off` or a percent sets the offer the plugin makes by itself when a limit is near. |
 
 Sending the same session again updates its draft until you publish it.
@@ -314,15 +314,15 @@ When the usage limit of the agent you are in is nearly used up, the plugin offer
 
 Where your agent went wrong before, so you stop correcting it the same way twice. Your own rules are on the site at [/rules](https://keepplain.com/rules): once a day a model reads your sessions together and suggests only the mistakes that came back in two conversations or more and are not one task's own; you add one in one click, for the stacks you pick or for every session, or write your own. A team's rules are the ones its members merged through proposals.
 
-First the task, then the rules for it. The `SessionStart` hook adds the rules for every session (Everywhere) to the session's context, the way a `CLAUDE.md` is read. A stack's rules come with the prompt they matter for: the prompt hook (`UserPromptSubmit` in Claude Code and Codex, the extension in Pi) matches each prompt on this computer against the rules' keywords and words, and adds the ones it is about, each once a session. The prompt goes nowhere and is not kept. Cursor's prompt hook cannot add context, so Cursor gets every rule at the start. Nothing is written into the repository.
+First the task, then the rules for it, and only the ones you accepted. In the background the `SessionStart` hook asks the site for the rules of the repository's stacks (`keepplain rules-fetch`), and the KeepPlain program puts the new and changed ones into its memory as candidates: no session gets one until you accept it (`keepplain memory review --site`, or Memory in the app). An accepted rule is a record of the memory, and the memory gives it as it gives its other records: the ones for every session (Everywhere) at the start, the way a `CLAUDE.md` is read; a stack's rules with the prompt they matter for, matched on this computer against their keywords and words (the prompt goes nowhere and is not kept), each once a session. Claude Code, Codex, Cursor, Pi and Antigravity get them, when the KeepPlain program connected them (`keepplain enable`: their hooks then run the program). Without the program (the plugin's scripts under Node) there is no memory: the start says only how many rules the site has for the repository, never their text. Nothing is written into the repository.
 
 The same hook (Claude Code, Codex, Pi and Antigravity, with a sign-in) adds one line when a prompt asks where code came from ("откуда взялся X", "who added this", "why was this changed", "в каком коммите"): git shows what changed, the session the change was made in shows why, so the agent asks `search_my_work` with the files and the commit (its `Agent-Session` trailer and its subject, the first line of its message) after `git log` or `git blame`. Matched on this computer, like the rules; the prompt goes nowhere.
 
 - **Which stacks**: from the repository's manifests (`composer.json`, `package.json`, `pyproject.toml`, `requirements.txt`, `Gemfile`, `go.mod`, `Cargo.toml`, Gradle and Maven, .NET projects, `pubspec.yaml`, `Package.swift`, a `Dockerfile` or a compose file), at its root and one folder down. A repository without them gets no rules.
 - **Whose**: your own everywhere. In a repository of one of your teams (its GitHub owner is the team's), also the team's, first, when an owner or admin turned on "Add the rules to every session" in the team's settings. A rule both have is said once, in the team's words. A team block the repository already has in its own files (`use --team`) is not said again.
-- **When**: the hook never goes to the network. It reads what the last fetch kept and starts a new one in the background when that is an hour old or the repository's stacks changed, so a change on the site reaches the next session after it. The first session in a repository starts without rules.
-- **What you see**: one line at the start when the rules here change ("KeepPlain added 3 rules to this session: Laravel (2 yours, 1 from Acme)"), and `/keepplain:rules` for the text. In Cursor the line is left out (it has no channel for it); in Pi the rules go into the system prompt.
-- **Off**: `keepplain rules off` on this computer, or `KEEPPLAIN_RULES=0` for a shell.
+- **When**: the hook never goes to the network. It starts a fetch in the background when the last one is an hour old or the repository's stacks changed, so a change on the site waits in the memory soon after the next session in the repository starts.
+- **What you see**: one line at the start while rules from the site wait ("KeepPlain: 3 rules from the site wait to be accepted before any session gets them. Review: keepplain memory review --site"), and `/keepplain:rules` for what the site has for this repository and why.
+- **Off**: `keepplain rules off` on this computer, or `KEEPPLAIN_RULES=0` for a shell: the site is not asked, and nothing new from it waits in the memory. The rules you accepted stay records of the memory and keep coming; archive one in the memory to stop it.
 
 ### Who wrote each line
 
@@ -435,7 +435,6 @@ Nothing else is read as a credential. Your GitHub sign-in stays with your `gh`, 
 | `kept.json`, `privacy.json` | Hashes of values you chose to send; your words to hide | Until you edit them |
 | `share.json` | Whether the share auto mode is on, when each repository was last checked, what it did since the last start | Checks 30 days; the notes until the next start shows them |
 | `rules.json` | Per repository (by its path): the stacks and owner asked about, the rules' text the site answered, when; and whether rules are off on this computer | Each repository 30 days after its last session; the switch until you change it |
-| `rules-given.json` | Per session: the ids of the stack rules its prompts were given, so each comes once. Not the prompts | 7 days |
 | `enable.json`, `plugin/`, `update.json`, `nudge.json`, `handoff.json` | `enable`'s answers, the plugin it lays out, the update check, the suggestion switch, the handoff switch and percent | Until `disable` or the next `enable`/`update` |
 | `handoff/<agent>-<id>.md`, `handoffs/` | The brief of a session for another agent; which limit windows a session was told about | 14 days |
 | `limits/` | `limits install` and after: `samples.jsonl` (the time, the first 8 characters of the session id and both windows' percent and reset, when a percent changed or ten minutes passed), `last.json`, `enabled`, `chain.json` and `settings.json.bak` (the status line you had), `module/` (the status line's copy of the code), `share.json` (sending on or off, when it last went) | Until you delete the folder; `uninstall` keeps the samples |
@@ -458,7 +457,7 @@ The preview writes `<temp folder>/keepplain/<session>.jsonl.gz` and `.json` (a p
 | Token | `/keepplain:login` saves one per site; `KEEPPLAIN_TOKEN`, or in Claude Code the plugin option `token` (kept as a secret), overrides it (for CI, or a token made in Settings by hand) | none |
 | Data folder | `KEEPPLAIN_HOME` | `~/.keepplain` |
 | Suggestion to share a session that used the library | `KEEPPLAIN_NUDGE=0` turns it off for a shell; `keepplain.mjs nudge off` for this computer | on |
-| Rules in every session | `KEEPPLAIN_RULES=0` turns them off for a shell; `keepplain rules off` for this computer | on |
+| Asking the site for your rules | `KEEPPLAIN_RULES=0` turns it off for a shell; `keepplain rules off` for this computer (the rules you accepted stay in the memory) | on |
 | Offer to continue in another agent when a limit is near | `KEEPPLAIN_HANDOFF=0` turns it off for a shell; `keepplain handoff off` for this computer; `keepplain handoff <percent>` or `KEEPPLAIN_HANDOFF_AT` moves the percent | on, at 90% |
 | Proxy | `HTTPS_PROXY` (`HTTP_PROXY` for an `http://` site, `ALL_PROXY` for both), `NO_PROXY` for hosts that go direct. Lower-case names work too. An `http://` or `https://` proxy, with `user:password@` if it asks; SOCKS5 proxies are supported too (socks://, socks5://, socks5h://). In Codex, if a variable does not reach the plugin, add it to `set` as above | none: direct |
 

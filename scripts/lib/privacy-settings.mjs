@@ -91,6 +91,9 @@ export function privacyScan() {
     return new PrivacyScan({ terms: terms(), names: userNames(), keep: (value) => kept.has(sha256(value)) });
 }
 
+/** The longest text checkText takes (privacy.check, `keepplain privacy check`): a pasted log or a page of a session. */
+export const CHECK_MAX = 200_000;
+
 /**
  * A text the person gives, checked as a session is ($scan: privacyScan, with their words, user name and kept values),
  * for the app's "Try it on a text" beside the words to hide and `keepplain privacy check`: {text: as it would go,

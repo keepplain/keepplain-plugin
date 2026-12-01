@@ -1,0 +1,26 @@
+[
+ [
+  "Read {\"file_path\":\"notes.md\"}",
+  "1→first line of the notes"
+ ],
+ [
+  "Bash {\"command\":\"ls -la\"}",
+  "total 726\ndrwxr-xr-x  app"
+ ],
+ [
+  "Grep {\"pattern\":\"throttle\"}",
+  "app/Http/Kernel.php:12: throttle"
+ ],
+ [
+  "Bash {\"command\":\"npm test\"}",
+  "Tests: 12 passed"
+ ],
+ [
+  "Write {\"file_path\":\"/home/you/shop/notes",
+  "@@ -0,0 +1,1 @@\n+Throttle by email."
+ ],
+ [
+  "Bash {\"command\":\"git status\"}",
+  "On branch main"
+ ]
+]

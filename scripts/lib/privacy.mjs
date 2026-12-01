@@ -1,6 +1,6 @@
 // Generated from the site's resources/js/lib/privacyScan.ts by `npm run plugin:sync`. Do not edit here: change the site's
 // file and sync again. test/generated.test.mjs checks this hash of everything below, so an edit here fails the tests.
-// sha256:c00f8bc20bee840c97ccee7174ea0ebcba626e5c20e8101ada70ee57d599d677
+// sha256:d93d80fccabed5379c02453416dcdb84b5d83f53fdd87ce64ed5e5f61e30bf1c
 
 /**
  * The privacy check that runs where the session lives (plan: local-first privacy, stage 2): in the browser before an
@@ -17,6 +17,16 @@
  * "Send it as it is" for a finding is decided here too. Only a SHA-256 of such a value goes to the server, so its
  * scanner leaves the value alone.
  */
+/** A word in any case, as a pattern ("key" → [Kk][Ee][Yy]): Node 20 has no inline (?i:…). */
+const anyCase = (word) => [...word].map((c) => (/[a-z]/.test(c) ? `[${c.toUpperCase()}${c}]` : c)).join('');
+/**
+ * The last word of a name that holds a secret, in any case: password=, aws_secret_access_key =, "apiKey":,
+ * "SecretAccessKey":, clientSecret:. The name ends with it, so max_tokens, tokenizer, access_token_ttl, secret_santa and
+ * password_min_length, whose last word is another, are no such names (SecretScanner::FIELD_WORDS).
+ */
+const FIELD_WORDS = ['secret', 'token', 'password', 'passwd', 'api_?key', 'apikey', 'private_?key', 'access_?key', 'auth_?key']
+    .map((w) => w.split('_?').map(anyCase).join('_?'))
+    .join('|');
 /** An id as Claude writes it. On its own it says nothing (a session has one too): ACCOUNT_ID names the places. */
 const UUID = '[0-9A-Fa-f]{8}-(?:[0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}(?![0-9A-Fa-f])';
 /** Between two parts of a path: a separator, doubled or doubled twice inside JSON, or the dash of a project folder's name. */
@@ -78,11 +88,22 @@ const RULES = [
     // Between quotes the value runs to the closing one: a password may have a space, a #, a comma or a semicolon in it,
     // where a value with no quotes ends (a # , ; stays in that one only with more of the value right after it).
     { type: 'SECRET_ASSIGNMENT', pattern: /(?:\b|(?<=\\[nrt]))[A-Z0-9_]{0,64}(?:SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|PRIVATE_KEY|ACCESS_KEY|AUTH_KEY)[A-Z0-9_]{0,64}(?:\\*["'])?\s*[:=]\s*(?:\\*"([^"\\\s]*(?:(?:[ \t]|\\\\|\\(?=[^\s"\\nrt]))[^"\\\s]*)*)\\?"|\\*'([^'\\\s]*(?:(?:[ \t]|\\\\|\\(?=[^\s'\\nrt]))[^'\\\s]*)*)\\?'|(?:\\*["'])?((?:[^\s"'#,;\\]+|[#,;](?=[^\s"'\\])|\\\\|\\(?=[^\s"'\\nrt]))*))/g, group: [1, 2, 3] },
+    // The same with a name not all in capitals, whose last word is a secret's (FIELD_WORDS): the way configs, JSON and
+    // command lines write it. Such names are common words in code too, so the value is judged harder (strict,
+    // isNotAFieldValue), and = or : is not == => or :: (a comparison, an array's arrow, a class's member). Without quotes
+    // the value also ends at an &, where a URL's next parameter starts, and closing brackets after it are not its own.
+    {
+        type: 'SECRET_ASSIGNMENT',
+        pattern: new RegExp(String.raw `(?:\b|(?<=\\[nrt]))(?=[A-Za-z0-9_]*[a-z])[A-Za-z0-9_]{0,64}?(?:${FIELD_WORDS})(?:\\*["'])?\s*(?::(?!:)|=(?![=>]))\s*(?:\\*"([^"\\\s]*(?:(?:[ \t]|\\\\|\\(?=[^\s"\\nrt]))[^"\\\s]*)*)\\?"|\\*'([^'\\\s]*(?:(?:[ \t]|\\\\|\\(?=[^\s'\\nrt]))[^'\\\s]*)*)\\?'|(?:\\*["'])?((?:[^\s"'#,;&\\]+|[#,;](?=[^\s"'\\])|\\\\|\\(?=[^\s"'\\nrt]))*))`, 'g'),
+        group: [1, 2, 3],
+        strict: true,
+    },
     // The user part of scheme://user@host is not an address: the first branch takes it whole and it is left as it is.
-    // The address starts where PHP's \b[A-Za-z0-9._%+-]+@ starts it, at the first letter, digit or _ of its run, but is
-    // tried there only: V8 tried \b at every hyphen and dot of a long run and read the rest of it each time. The look
-    // back over the run's first dots and hyphens is made at a letter only, or a page of hyphens is read back from each.
-    { type: 'EMAIL', pattern: /(\b[a-z][a-z0-9+.-]{0,30}:\/\/[^\s@/"']*@)|(?=[A-Za-z0-9_])(?<=(?<![A-Za-z0-9._%+-])[.%+-]*)[A-Za-z0-9_][A-Za-z0-9._%+-]*@(?!(?:example|test|localhost)\.)(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}\b/g, severity: 'warning', skip: 1 },
+    // The address starts where PHP's (*UCP)\b[\p{L}\p{N}._%+-]+[@＠] starts it, at the first letter, digit or _ of its
+    // run, but is tried there only: V8 tried \b at every hyphen and dot of a long run and read the rest of it each time.
+    // The look back over the run's first dots and hyphens is made at a letter only, or a page of hyphens is read back
+    // from each. Letters of any script (иван@почта.рф), and the full-width ＠ (U+FF20), are an address's as well.
+    { type: 'EMAIL', pattern: /(\b[a-z][a-z0-9+.-]{0,30}:\/\/[^\s@＠/"']*[@＠])|(?=[\p{L}\p{N}_])(?<=(?<![\p{L}\p{N}._%+-])[.%+-]*)[\p{L}\p{N}_][\p{L}\p{N}._%+-]*[@＠](?!(?:example|test|localhost)\.)(?:[\p{L}\p{N}-]+\.)+\p{L}{2,}(?![\p{L}\p{N}_])/gu, severity: 'warning', skip: 1 },
     { type: 'IP_ADDRESS', pattern: /\b(?<![\d.])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?!\d|\.\d)\b/g, severity: 'warning' },
     // A company's own network: an address in a URL or after user@, or anything under .corp / .intranet.
     { type: 'INTERNAL_HOST', pattern: /(?<=:\/\/|@)(?:[A-Za-z0-9-]+\.){1,20}(?:internal|corp|intranet|lan|local|localdomain)\b|(?:(?<![A-Za-z0-9_\-.\\])|(?<=\\[nrt]))(?:[A-Za-z0-9-]+\.){1,20}(?:corp|intranet|svc\.cluster\.local)\b/g, severity: 'warning' },
@@ -98,7 +119,30 @@ const DEFAULTED = /^\$\{\w+:?[-=+]([^}]{8,})\}?$/;
 const MIN_VALUE = 8;
 /** A value with spaces made of words alone is a sentence ("Enter your password"), not a secret. */
 const SENTENCE = /^(?=.*\s)[A-Za-z\s.,!?:'-]+$/;
-const IGNORED_EMAIL = /^(?:git|[^@]*no-?reply)@|@users\.noreply\./i;
+const IGNORED_EMAIL = /^(?:git|[^@＠]*no-?reply)[@＠]|[@＠]users\.noreply\./i;
+/**
+ * What the strict rule's value is not (SecretScanner::FIELD_*): a number, true or false, a placeholder (<…>, ***, xxx,
+ * your_…, changeme), Paddle's client-side token (live_ or test_ and 27 hex digits: Paddle has it put in a page's code
+ * for anyone to read, PADDLE_KEY); and without quotes a word of code: a chain (req.body.password, this.secret,
+ * $request->input), a call (getToken(), bcrypt(…)), or one name with no digit in it (hashedPassword, string). A value
+ * people choose has digits or signs, or quotes around it.
+ */
+const FIELD_NO_VALUE = /^(?:-?\d+(?:\.\d+)?|true|false|none|nil)$|^(?:your[_-]|<)|^x{3,}$|\*{3,}|•{3,}|changeme|^(?:live|test)_[0-9a-f]{27}$/i;
+const FIELD_CODE = /^(?:[A-Za-z_$][\w$]*(?:(?:\?\.|\.|->|::)[A-Za-z_$][\w$]*)+|[A-Za-z_$][\w$.]*\(|[A-Za-z_$]+$)/;
+/**
+ * More of what such a value is not, seen in real sessions (SecretScanner::FIELD_*): a reference (env:NAME); words or a
+ * path with no digit in them, joined by spaces, _, -, ., /, : or \ (ct_not-a-real-token, чужой-токен, /coders-talk:build),
+ * or one short word in small letters of any script (кириллица); a mask (***masked***, ••••); minified code and a
+ * command line (null;wave=new, a,response_type:i=, tok?tok.value, x; echo), a string joined without spaces ("+a.b+"),
+ * a file and its line (src/handlers/bot.py:42); and code, quoted or not: brackets, && or ||, ->, a variable put into a
+ * string (.$x, $(x), a $ before a brace), a negation of a name (!!a.token), an operator first (.$request, + x), a string
+ * joined around it (" + s.Secrets.Cloud + "). Closing brackets and signs after a value without quotes are the code's
+ * around it (channel_token), PluginToken):).
+ */
+const FIELD_CLOSE = /[)\]}>:;,.]+$/;
+const FIELD_REFERENCE = /^env:/i;
+const FIELD_WORDS_ONLY = /^(?=.*[\s_\-./:\\])[\p{L}\s_\-./:\\]+$|^[\p{Ll}_-]{1,15}$/u;
+const FIELD_CODE_SIGNS = /[()[\]{}<>\x60]|&&|\|\||->|\.\$|\$[{(]|^!+[a-z_$(]|^[.+:>]|\s[+.]\s*$|^\\*["']?\+|\+\\*["']?$|[;,][A-Za-z_$][\w$.]*[=:]|\?\s*[A-Za-z_$][\w$]*\.|;\s|\.[A-Za-z]{1,6}(?::\d+)+$/;
 /**
  * A home folder names the person: C:\Users\ann, /Users/ann, /home/ann become ~, and each counts in `paths`. Only
  * here: the server has no such rule, a session that came without this check keeps its paths as they are.
@@ -165,6 +209,15 @@ function isPublicIp(ip) {
 /** The part of a match that is the secret: the match itself, or the default inside ${VAR:-default}. */
 function held(type, value) {
     return (type === 'SECRET_ASSIGNMENT' && DEFAULTED.exec(value)?.[1]) || value;
+}
+/** The strict rule's value (FIELD_WORDS): what isNotASecret says, and what a name common in code makes no secret. */
+function isNotAFieldValue(value, quoted) {
+    return (isNotASecret('SECRET_ASSIGNMENT', value) ||
+        FIELD_NO_VALUE.test(value) ||
+        FIELD_REFERENCE.test(value) ||
+        FIELD_WORDS_ONLY.test(value) ||
+        FIELD_CODE_SIGNS.test(value) ||
+        (!quoted && FIELD_CODE.test(value)));
 }
 function isNotASecret(type, value) {
     if (IGNORED_VALUES.has(value.toLowerCase()) || PLACEHOLDER.test(value))
@@ -243,9 +296,15 @@ export class PrivacyScan {
                 if (rule.skip && m[rule.skip] !== undefined)
                     return whole;
                 // The capture that holds the secret; where a rule has several ways to read it, the one that matched.
-                const captured = [rule.group ?? 0].flat().map((g) => m[g]).find((v) => v) ?? '';
+                const groups = [rule.group ?? 0].flat();
+                const at = groups.find((g) => m[g]);
+                // The strict rule's last way to read a value is the one without quotes: the brackets closing after it
+                // are the code's around it, not the value's.
+                const bare = rule.strict === true && at === groups[groups.length - 1];
+                const captured = at === undefined ? '' : bare ? m[at].replace(FIELD_CLOSE, '') : m[at];
                 const value = held(rule.type, captured);
-                if (value === '' || value.includes('[REDACTED:') || (rule.type !== 'TERM' && isNotASecret(rule.type, value)))
+                const notOne = rule.strict ? isNotAFieldValue(value, !bare) : rule.type !== 'TERM' && isNotASecret(rule.type, value);
+                if (value === '' || value.includes('[REDACTED:') || notOne)
                     return whole;
                 const kept = this.record(rule.type, rule.severity ?? 'secret', value);
                 return kept ? whole : whole.split(value).join(placeholder(rule.type));

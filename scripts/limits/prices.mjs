@@ -9,9 +9,12 @@
  * its own, has none, and prices nothing. A model the table has no price for stays without one, and the report names it.
  *
  * The table's entry: $ per million tokens, {input, output, cache_read, cache_write_5m, cache_write_1h, long: {above,
- * input, output, cache_read, cache_write_5m, cache_write_1h} | null}; a request whose prompt is over long.above tokens pays
- * the long prices for all of it. The gaps filled as lib/usage.mjs fills them (its contract): a cache write's price missing
- * is the five-minute one's, then input's; a cache read's, input's.
+ * input, output, cache_read, cache_write_5m, cache_write_1h} | null, fast: {input, output, cache_read?, cache_write_5m?,
+ * cache_write_1h?} | null}; a request whose prompt is over long.above tokens pays the long prices for all of it; one in
+ * fast mode, the fast prices, whatever its length, a cache price fast does not name being the normal one's times fast's
+ * input over normal's (changed 1.12.2026: fast's prices were this module's own, for two models, so Fable and Mythos 5.2
+ * in fast mode were priced as normal, and stats.usage priced no fast at all). The gaps filled as lib/usage.mjs fills
+ * them (its contract): a cache write's price missing is the five-minute one's, then input's; a cache read's, input's.
  */
 
 /** The price of a model: (model) → {key: the table's entry, price: the entry} | null; null until the keepplain file gives one. */
@@ -22,16 +25,6 @@ export function setPrices(find) {
     lookup = typeof find === 'function' ? find : null;
 }
 
-/**
- * Fast mode's input and output prices, which the site's table does not carry (Claude API list prices,
- * platform.claude.com/docs/en/about-claude/pricing, read 2026-11-08). A cache read or write in fast mode is priced at the
- * same share of its input as in normal mode. By the table's key; a model not here is priced as in normal mode.
- */
-export const FAST_CHECKED = '2026-11-08';
-const FAST = {
-    'claude-opus-5-5': { input: 8, output: 40 },
-    'claude-opus-5': { input: 10, output: 50 },
-};
 
 /** The families the fit weighs apart: Claude's (Mythos is Fable's other name), then OpenAI's tiers. */
 export const FAMILIES = ['fable', 'opus', 'sonnet', 'haiku', 'astra', 'sol', 'terra', 'luna', 'gpt-5'];
@@ -71,12 +64,14 @@ export function dollars(r) {
     const found = lookup?.(r.model) ?? null;
     if (!found?.price || found.price.input == null) return null;
     const p = found.price;
-    const long = p.long && r.input + r.read + r.w5 + r.w1 > p.long.above ? p.long : null;
+    // A fast call is paid at the fast price across its whole context: never at the long one (lib/usage.mjs, usageCost).
+    const fast = r.fast && p.fast?.input != null && p.fast?.output != null ? p.fast : null;
+    const long = !fast && p.long && r.input + r.read + r.w5 + r.w1 > p.long.above ? p.long : null;
     let rate = tier(p, long);
-    const fast = r.fast ? FAST[found.key] : null;
     if (fast) {
-        const share = (price) => (rate.input ? price / rate.input : 1);
-        rate = { input: fast.input, output: fast.output, read: fast.input * share(rate.read), w5: fast.input * share(rate.w5), w1: fast.input * share(rate.w1) };
+        const ratio = rate.input ? Number(fast.input) / rate.input : 1;
+        const own = (name, normal) => (fast[name] != null ? Number(fast[name]) : normal * ratio);
+        rate = { input: Number(fast.input), output: Number(fast.output), read: own('cache_read', rate.read), w5: own('cache_write_5m', rate.w5), w1: own('cache_write_1h', rate.w1) };
     }
     const per = (tokens, price) => (tokens * price) / 1e6;
 

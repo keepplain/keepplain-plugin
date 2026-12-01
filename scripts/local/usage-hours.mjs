@@ -1,5 +1,5 @@
 /**
- * The tokens a session spent, by the hour they were spent in and by model, for the app's statistics (serve-storage.mjs).
+ * The tokens a session spent, by the quarter hour they were spent in (BUCKET; "hour" below) and by model, for the app's statistics (serve-storage.mjs).
  * The counting is the site's (lib/usage.mjs, UsageCounter: synced from resources/js/lib/sessionUsage.ts, the same numbers
  * a session sent to the site carries); this only cuts its running result at each hour a session's lines change hour, so
  * the hours of a session add up to exactly its total. A line's hour is its own time (the "timestamp" every agent but
@@ -12,7 +12,12 @@
  */
 import { priceOf, UsageCounter } from '../lib/usage.mjs';
 
-const HOUR = 3_600_000;
+/**
+ * The stretch the tokens are kept by: a quarter of an hour (schema 24; an hour before). Every time zone is a whole number
+ * of quarters from UTC (+5:30 India, +5:45 Nepal, +12:45 Chatham), so a day of any of them is whole quarters, and its
+ * tokens and sessions are that day's; by the hour, up to 45 minutes of work went to the day before or after.
+ */
+export const BUCKET = 900_000;
 
 /** A line's own time, in ms, or null. */
 function lineTime(d) {
@@ -25,6 +30,8 @@ function lineTime(d) {
 /** The counts of a row, as lib/usage.mjs names them; long_* are the same of the calls past the threshold. */
 export const KEYS = ['input', 'output', 'cache_read', 'cache_write', 'cache_write_5m', 'cache_write_1h'];
 export const LONG_KEYS = KEYS.map((k) => `long_${k}`);
+/** fast_*: the same of the calls the agent said ran in fast mode (lib/usage.mjs, fast; schema 24). */
+export const FAST_KEYS = KEYS.map((k) => `fast_${k}`);
 
 /** A model's long-context threshold in $table, or null (UsageCounter.threshold). */
 export function thresholdOf(table, model) {
@@ -38,6 +45,7 @@ function flat(u) {
     const row = {};
     for (const k of KEYS) row[k] = u?.[k] ?? 0;
     for (const k of KEYS) row[`long_${k}`] = u?.long?.[k] ?? 0;
+    for (const k of KEYS) row[`fast_${k}`] = u?.fast?.[k] ?? 0;
 
     return row;
 }
@@ -57,7 +65,7 @@ export class HourlyUsage {
     add(d) {
         if (!d || typeof d !== 'object') return;
         const at = lineTime(d);
-        const hour = at === null ? null : Math.floor(at / HOUR) * HOUR;
+        const hour = at === null ? null : Math.floor(at / BUCKET) * BUCKET;
         // A new hour: what was counted until now belongs to the hours before it.
         if (hour !== null && this.hour !== null && hour !== this.hour) this.cuts.push([this.hour, this.counter.result()]);
         if (hour !== null) this.hour = hour;
@@ -75,7 +83,7 @@ export class HourlyUsage {
      * calls past it apart (it does not for a file with no calls in it, Hermes's totals).
      */
     rows(fallback) {
-        const cuts = [...this.cuts, [this.hour ?? Math.floor(fallback / HOUR) * HOUR, this.counter.result()]];
+        const cuts = [...this.cuts, [this.hour ?? Math.floor(fallback / BUCKET) * BUCKET, this.counter.result()]];
         // The whole session decides split: a model the counter could not split at its end is split in none of its hours.
         const end = cuts.at(-1)[1]?.models ?? {};
         // A Codex thread's spending is all its last model's (UsageCounter: one running total, named by the latest
@@ -110,12 +118,14 @@ export class HourlyUsage {
         for (const [hour, raw, own] of deltas) {
             const model = named(raw);
             const key = `${hour} ${model}`;
-            const row = out.get(key) ?? { hour, model, above: thresholdOf(this.table, model), split: end[model]?.long ? 1 : 0, ...flat(null) };
-            for (const k of [...KEYS, ...LONG_KEYS]) row[k] += own[k];
+            // speed: whether the agent said the speed of this model's calls (Claude Code does); fast_* is then the part of
+            // them that ran fast (zeros: none), else nothing is known of it (usageCost: fast_unknown).
+            const row = out.get(key) ?? { hour, model, above: thresholdOf(this.table, model), split: end[model]?.long ? 1 : 0, speed: end[model]?.fast ? 1 : 0, ...flat(null) };
+            for (const k of [...KEYS, ...LONG_KEYS, ...FAST_KEYS]) row[k] += own[k];
             out.set(key, row);
         }
 
-        return [...out.values()].filter((r) => [...KEYS, ...LONG_KEYS].some((k) => r[k] !== 0));
+        return [...out.values()].filter((r) => [...KEYS, ...LONG_KEYS, ...FAST_KEYS].some((k) => r[k] !== 0));
     }
 }
 
@@ -139,7 +149,7 @@ export function recountDue(db, prices) {
 }
 
 /** One model's counts (lib/usage.mjs) as a row keeps them: the inverse of countsOf. */
-export const rowOf = (u) => ({ ...flat(u), above: u?.long ? u.long.above ?? null : null, split: u?.long ? 1 : 0 });
+export const rowOf = (u) => ({ ...flat(u), above: u?.long ? u.long.above ?? null : null, split: u?.long ? 1 : 0, speed: u?.fast ? 1 : 0 });
 
 /** A row (or a sum of rows of one model, above and split) as lib/usage.mjs's counts of that model, for usageCost. */
 export function countsOf(r) {
@@ -148,6 +158,10 @@ export function countsOf(r) {
     if (r.split) {
         u.long = { above: r.above };
         for (const k of KEYS) if (k.startsWith('cache_write_') ? r[`long_${k}`] > 0 : true) u.long[k] = r[`long_${k}`] ?? 0;
+    }
+    if (r.speed) {
+        u.fast = {};
+        for (const k of KEYS) if (k.startsWith('cache_write_') ? r[`fast_${k}`] > 0 : true) u.fast[k] = r[`fast_${k}`] ?? 0;
     }
 
     return u;

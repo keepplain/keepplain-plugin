@@ -56,6 +56,38 @@ function week({ weights = { input: 0.25, write: 0.25, read: 0.125, output: 0.25 
     return { rows, samples };
 }
 
+test('prices: fast mode as stats.usage prices it, from the one table: Fable 5.2 too, a long prompt at the fast price', async () => {
+    const { usageCost } = await import('../scripts/lib/usage.mjs');
+    for (const model of ['claude-opus-5-5', 'claude-fable-5-2']) {
+        for (const read of [100_000, 300_000]) {
+            const r = { model, input: 1000, w5: 2000, w1: 3000, read, output: 4000, fast: true };
+            const d = dollars(r);
+            const usd = usageCost({ models: { [model]: { input: 1000, output: 4000, cache_read: read, cache_write: 5000, cache_write_5m: 2000, cache_write_1h: 3000, fast: { input: 1000, output: 4000, cache_read: read, cache_write: 5000, cache_write_5m: 2000, cache_write_1h: 3000 } } } }, PRICES.models).usd;
+            assert.ok(Math.abs(d.input + d.write + d.read + d.output - usd) < 1e-9, `${model} ${read}: ${d.input + d.write + d.read + d.output} against ${usd}`);
+            const normal = dollars({ ...r, fast: false });
+            if (read === 100_000) assert.ok(Math.abs((d.input + d.write + d.read + d.output) / (normal.input + normal.write + normal.read + normal.output) - 2) < 1e-9, `${model}: fast is twice`);
+        }
+    }
+});
+
+test('prices: a model with a long tier and a fast price: a long call in fast mode at the fast price, as usageCost has it', async () => {
+    const { usageCost } = await import('../scripts/lib/usage.mjs');
+    const table = { 'acme-long-fast': { input: 2, output: 10, cache_read: 0.2, cache_write_5m: 2.5, cache_write_1h: 4, long: { above: 200_000, input: 4, output: 15, cache_read: 0.5, cache_write_5m: 6, cache_write_1h: 9 }, fast: { input: 6, output: 30 } } };
+    setPrices((model) => (model === 'acme-long-fast' ? { key: model, price: table[model] } : null));
+    try {
+        const r = { model: 'acme-long-fast', input: 1000, w5: 2000, w1: 0, read: 300_000, output: 500, fast: true };
+        const d = dollars(r);
+        const counts = { input: 1000, output: 500, cache_read: 300_000, cache_write: 2000, cache_write_5m: 2000 };
+        const usd = usageCost({ models: { 'acme-long-fast': { ...counts, long: { above: 200_000, input: 0, output: 0, cache_read: 0, cache_write: 0 }, fast: counts } } }, table).usd;
+        assert.ok(Math.abs(d.input + d.write + d.read + d.output - usd) < 1e-9, `${d.input + d.write + d.read + d.output} against ${usd}`);
+    } finally {
+        setPrices((model) => {
+            const key = priceEntry(PRICES.models, model);
+            return key === null ? null : { key, price: PRICES.models[key] };
+        });
+    }
+});
+
 test('prices: model ids, the long-prompt tier and fast mode', () => {
     assert.equal(modelKey('claude-opus-5-5'), 'claude-opus-5-5');
     assert.equal(modelKey('claude-sonnet-4-5-20250929'), 'claude-sonnet-4');
@@ -116,9 +148,11 @@ test('fit: jumps with no work on this computer are left out as use elsewhere', (
     assert.ok(Math.abs(w.m0.dollarsPerPercent - clean.m0.dollarsPerPercent) / clean.m0.dollarsPerPercent < 0.08);
 });
 
-test('fit: two models the plan weighs three times apart, and a few steps of many dollars it hardly counts: one percent as the work costs, those steps dropped', () => {
-    // Opus at a percent per $4 of list price, Fable 5.2 at three times that, mixed within the steps; now and then an
-    // answer of 40M cached tokens the plan counts at a twentieth of its price (the start a fit was pulled by).
+/**
+ * Opus at a percent per $4 of list price, Fable 5.2 at three times that, mixed within the steps; one answer in $every
+ * of 40M cached tokens the plan counts at a twentieth of its price (the start a fit was pulled by, 30.11.2026).
+ */
+function heavyWeek(every) {
     let seed = 11;
     const next = () => ((seed = (seed * 1664525 + 1013904223) % 4294967296) / 4294967296);
     const per = { 'claude-opus-5-5': 1 / 4, 'claude-fable-5-2': 3 / 4 };
@@ -128,7 +162,7 @@ test('fit: two models the plan weighs three times apart, and a few steps of many
     const reset = Math.floor(at / 1000) + 7 * 86400;
     for (let i = 0; i < 5000; i++) {
         at += 20_000 + Math.floor(next() * 40_000);
-        const heavy = i % 300 === 150;
+        const heavy = i % every === every / 2;
         const model = heavy || next() >= 0.3 ? 'claude-opus-5-5' : 'claude-fable-5-2';
         const r = { at, model, input: 20, w5: Math.floor(next() * 4000), w1: 0, read: (heavy ? 40_000_000 : 20_000) + Math.floor(next() * 100_000), output: 100 + Math.floor(next() * 800), fast: false };
         rows.push(r);
@@ -140,13 +174,139 @@ test('fit: two models the plan weighs three times apart, and a few steps of many
         samples.push({ at: at + 300, s: 'abcd1234', h: null, w: [Math.round(used * 10) / 10, reset] });
     }
     assert.ok(used < 100);
+
+    return { rows, samples, big, truth: usd / pct };
+}
+
+test('fit: two models the plan weighs three times apart, and a few steps of many dollars it hardly counts: one percent as the work costs, those steps dropped', () => {
+    // Nine heavy steps among some ninety: a third of the dollars here.
+    const { rows, samples, big, truth } = heavyWeek(600);
     const w = analyze(samples, rows, 'w');
     // What a percent takes of the work as it mostly is, the heavy steps dropped as far off.
-    assert.ok(Math.abs(w.m0.dollarsPerPercent - usd / pct) / (usd / pct) < 0.1, `1% ≈ $${w.m0.dollarsPerPercent} against $${usd / pct}`);
+    assert.ok(Math.abs(w.m0.dollarsPerPercent - truth) / truth < 0.1, `1% ≈ $${w.m0.dollarsPerPercent} against $${truth}`);
     assert.ok(w.outliers >= big * 0.7, `dropped ${w.outliers} of ${big} heavy`);
     // Fable weighed about three times Opus.
     const ratio = w.families.weights.fable.relative / w.families.weights.opus.relative;
     assert.ok(ratio > 2 && ratio < 4, `fable / opus ${ratio}`);
+    // The weights against the same fit with one weight: as the spend is spread, they come to 1.00 together.
+    for (const part of [w.kinds, w.families]) {
+        const mean = Object.values(part.weights).reduce((s, v) => s + v.share * v.relative, 0);
+        assert.ok(Math.abs(mean - 1) < 0.03, `weights by spend ${mean}`);
+    }
+});
+
+test('fit: two models in stretches of their own: their weights three apart, and together 1.00 as the spend is spread', () => {
+    // Forty answers of Opus, then forty of Opus, then forty of Fable 5.2, and again: steps of one model or two. A percent's
+    // price by the steps' middle is not the mix's, so the weights are taken against the mix's (its rise over its dollars).
+    let seed = 3;
+    const next = () => ((seed = (seed * 1664525 + 1013904223) % 4294967296) / 4294967296);
+    const per = { 'claude-opus-5-5': 1 / 4, 'claude-fable-5-2': 3 / 4 };
+    const [rows, samples] = [[], []];
+    let used = 0;
+    let at = Date.parse('2026-11-02T08:00:00Z');
+    const reset = Math.floor(at / 1000) + 7 * 86400;
+    for (let i = 0; i < 5000; i++) {
+        at += 20_000 + Math.floor(next() * 40_000);
+        const model = Math.floor(i / 40) % 3 === 2 ? 'claude-fable-5-2' : 'claude-opus-5-5';
+        const r = { at, model, input: 20, w5: Math.floor(next() * 4000), w1: 0, read: 20_000 + Math.floor(next() * 100_000), output: 100 + Math.floor(next() * 800), fast: false };
+        rows.push(r);
+        const d = dollars(r);
+        used += (d.input + d.write + d.read + d.output) * per[model];
+        samples.push({ at: at + 300, s: 'abcd1234', h: null, w: [Math.round(used * 10) / 10, reset] });
+    }
+    const w = analyze(samples, rows, 'w');
+    assert.ok(w.enough, w.reason);
+    const { fable, opus } = w.families.weights;
+    assert.ok(fable.relative / opus.relative > 2.7 && fable.relative / opus.relative < 3.3, `fable / opus ${fable.relative / opus.relative}`);
+    const mean = fable.share * fable.relative + opus.share * opus.relative;
+    assert.ok(Math.abs(mean - 1) < 0.03, `weights by spend ${mean}`);
+});
+
+/**
+ * The program's check, finding 1: a week of 1% steps at $25 of work here each, but in $share of them the percent rose
+ * by use elsewhere while one answer of about ten cents ran here.
+ */
+function elsewhereWeek(share, seed = 5) {
+    const next = () => ((seed = (seed * 1664525 + 1013904223) % 4294967296) / 4294967296);
+    const [rows, samples] = [[], []];
+    let at = Date.parse('2026-11-02T08:00:00Z');
+    const reset = Math.floor(at / 1000) + 7 * 86400;
+    let used = 0;
+    let [usd, pct] = [0, 0];
+    for (let step = 0; step < 90; step++) {
+        if (next() < share) {
+            at += 600_000;
+            rows.push({ at, model: 'claude-opus-5-5', input: 10, w5: 0, w1: 0, read: 50_000 + Math.floor(next() * 100_000), output: 200, fast: false });
+            used += 1;
+            samples.push({ at: at + 300, s: 'abcd1234', h: null, w: [used, reset] });
+            continue;
+        }
+        let d = 0;
+        while (d < 25 * (0.9 + 0.2 * next())) {
+            at += 30_000;
+            const r = { at, model: 'claude-opus-5-5', input: 20, w5: 2000, w1: 0, read: 1_500_000, output: 1500, fast: false };
+            rows.push(r);
+            const x = dollars(r);
+            d += x.input + x.write + x.read + x.output;
+            samples.push({ at: at + 300, s: 'abcd1234', h: null, w: [used, reset] });
+        }
+        used += 1;
+        [usd, pct] = [usd + d, pct + 1];
+        samples.push({ at: at + 400, s: 'abcd1234', h: null, w: [used, reset] });
+    }
+
+    return { rows, samples, truth: usd / pct };
+}
+
+test('fit: use elsewhere in some steps is left out; in most of them, no one answer, the right one named among two', () => {
+    // A third of the steps: one answer, the right price.
+    const few = elsewhereWeek(0.3);
+    const w = analyze(few.samples, few.rows, 'w');
+    assert.ok(w.enough, w.reason);
+    assert.ok(Math.abs(w.m0.dollarsPerPercent - few.truth) / few.truth < 0.1, `1% ≈ $${w.m0.dollarsPerPercent} against $${few.truth}`);
+    // Two thirds (the check's week): by steps a percent would cost cents; never said as the answer.
+    const most = elsewhereWeek(0.65);
+    const m = analyze(most.samples, most.rows, 'w');
+    assert.deepEqual([m.enough, m.reason], [false, 'ambiguous']);
+    assert.ok(Math.abs(m.readings.dollars.dollarsPerPercent - most.truth) / most.truth < 0.1, `by dollars $${m.readings.dollars.dollarsPerPercent} against $${most.truth}`);
+    assert.ok(m.readings.steps.dollarsPerPercent < 1);
+});
+
+test('fit: steps the plan hardly counts with most of the dollars here: no one answer, both named, not a sure wrong one', () => {
+    // Seventeen heavy steps among some ninety hold half the dollars: by dollars they are the work, by steps the rest is.
+    // The same picture as most steps rising by use elsewhere at another scale (fit.mjs, reading): the fit says it cannot
+    // tell, and gives both.
+    const { rows, samples, truth } = heavyWeek(300);
+    const w = analyze(samples, rows, 'w');
+    assert.deepEqual([w.enough, w.reason], [false, 'ambiguous']);
+    const { dollars: byD, steps: byS } = w.readings;
+    assert.ok(Math.abs(byS.dollarsPerPercent - truth) / truth < 0.1, `by steps 1% ≈ $${byS.dollarsPerPercent} against $${truth}`);
+    assert.ok(byD.dollarsPerPercent > 3 * truth, `by dollars 1% ≈ $${byD.dollarsPerPercent}`);
+    assert.match(render({ ...report(samples, rows), agent: 'claude' }), /Weekly window: no one answer yet: the steps say two things\.\n {2}By the dollars of the work here: 1% ≈ \$\d+\.\d\d .*\n {2}By the steps: 1% ≈ \$2\.\d\d /);
+});
+
+test('fit: steps enough but none usable says why, and more work is not the answer', () => {
+    const { rows, samples } = week();
+    // The percent rose, and no work here: all of it elsewhere.
+    const away = report(samples, []);
+    assert.equal(away.seven_day.enough, false);
+    assert.equal(away.seven_day.reason, 'outside');
+    assert.equal(away.seven_day.usable, 0);
+    assert.ok(away.seven_day.intervals >= 3);
+    // Work here, all by a model without a list price.
+    const unpriced = report(samples, rows.map((r) => ({ ...r, model: 'claude-zzz-9' })));
+    assert.equal(unpriced.seven_day.reason, 'unpriced');
+    assert.equal(unpriced.seven_day.usable, 0);
+    assert.equal(unpriced.seven_day.unpricedSteps, unpriced.seven_day.intervals);
+    const [a, u] = [render({ ...away, agent: 'claude' }), render({ ...unpriced, agent: 'claude' })];
+    assert.match(a, /Weekly window: none of the \d+ steps of 1% can be fitted: not one had work on this computer/);
+    assert.match(u, /Weekly window: none of the \d+ steps of 1% can be fitted: \d+ had work here only by models without a list price/);
+    for (const text of [a, u]) assert.doesNotMatch(text.split('Five-hour')[0], /work some more/i);
+    // A fit made: how many steps it could use (all but those with no work here), beside those it kept of them.
+    const jumps = week({ outside: [500, 1500, 2500, 3200].map((at) => ({ at, add: 3 })) });
+    const w = analyze(jumps.samples, jumps.rows, 'w');
+    assert.ok(w.outliers > 0, 'some steps far off');
+    assert.deepEqual([w.usable, w.usable], [w.intervals - w.outside - w.unpricedSteps, w.kept + w.outliers]);
 });
 
 test('fit: the alignment is found when the percent a response shows leaves that response out', () => {
@@ -155,7 +315,10 @@ test('fit: the alignment is found when the percent a response shows leaves that 
     assert.equal(w.lag, 5000);
     const r = report(samples, rows);
     assert.equal(r.five_hour.enough, false);
-    assert.match(render(r), /Weekly window\n {2}1% ≈ \$/);
+    assert.match(render(r), /Weekly window\n {2}A typical 1% of your work ≈ \$\d+\.\d\d at Claude API list prices \(90%: .*\); the whole window, 100 such, ≈ \$/);
+    // The dollars of all the kept steps over their rise, given apart (--json only): on work of one price, the same.
+    const { m0 } = r.seven_day;
+    assert.ok(Math.abs(m0.sumsDollarsPerPercent - m0.dollarsPerPercent) / m0.dollarsPerPercent < 0.05, `${m0.sumsDollarsPerPercent} against ${m0.dollarsPerPercent}`);
 });
 
 test('record: a line when a percent changes or ten minutes passed, nothing without limits', () => {
@@ -282,7 +445,7 @@ test('share: the summary holds the fitted numbers and dates only', () => {
     const { rows, samples } = week();
     const r = report(samples, rows);
     const s = summary(r, { plan: 'max_20x', tier: 'default_claude_max_20x', version: '2.1.310' });
-    assert.equal(s.method, 1);
+    assert.equal(s.method, 2);
     assert.equal(s.plan, 'max_20x');
     assert.ok(s.seven_day.enough);
     assert.ok(s.seven_day.dollars_per_percent > 0);
@@ -291,6 +454,11 @@ test('share: the summary holds the fitted numbers and dates only', () => {
     const text = JSON.stringify(s);
     for (const leak of ['claude-opus-5-5', 'session', 'path']) assert.ok(!text.includes(leak), leak);
     assert.deepEqual(summary({ samples: 0, responses: 0, first: null, last: null, five_hour: { enough: false, intervals: 1 }, seven_day: { enough: false, intervals: 0 }, fiveHourWindowsPerWeek: null }).seven_day, { enough: false, steps: 0 });
+    // A window of two answers: why, never either price.
+    const two = heavyWeek(300);
+    const sent = summary(report(two.samples, two.rows)).seven_day;
+    assert.deepEqual([sent.enough, sent.reason, sent.dollars_per_percent], [false, 'ambiguous', undefined]);
+    assert.ok(!JSON.stringify(sent).includes('readings'));
 });
 
 test('share: sent through the given request, then once a day; a failure waits an hour', async () => {

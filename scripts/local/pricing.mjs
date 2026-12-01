@@ -26,9 +26,9 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { request as httpRequest } from '../lib/http.mjs';
 import { PRICES } from '../lib/prices.mjs';
-import { priceKey } from '../lib/usage.mjs';
+import { pricedAs, priceKey } from '../lib/usage.mjs';
 
-export { priceKey, priceOf, usageCost } from '../lib/usage.mjs';
+export { byFamily, priceKey, priceOf, usageCost } from '../lib/usage.mjs';
 
 export const PRICES_PATH = '/api/v1/pricing';
 /** The site's answer is cached for an hour (Cache-Control: max-age=3600): asking again sooner gets nothing newer. */
@@ -173,18 +173,12 @@ export async function refreshPrices({ home, site, version = '0', now = Date.now(
 }
 
 /**
- * The key of the table's entry $model is priced by, by lib/usage.mjs's rule (priceOf: the longest key the model's own key
- * starts with; an entry with no input price is none), or null when it has no price. Apart from priceKey when the model is
- * priced as its family ("claude-opus-4-8" by "claude-opus-4"). Here, not in lib/usage.mjs, which is the site's: the site
- * can give the same (sessionUsage.ts, ModelPricing), and this one should then go.
+ * The key of the table's entry $model is priced by, or null when it has no price: lib/usage.mjs's pricedAs, the site's
+ * rule (changed 1.12.2026: a copy of it was kept here until the site gave it). byFamily tells a model priced as its
+ * family ("gpt-5.1-codex-mini" by "gpt-5-1") from one priced as itself without its date.
  */
 export function priceEntry(models, model) {
-    const key = priceKey(model);
-    if (key === null || !models) return null;
-    let best = null;
-    for (const prefix of Object.keys(models)) if (key.startsWith(prefix) && (best === null || prefix.length > best.length)) best = prefix;
-
-    return best === null || models[best]?.input == null ? null : best;
+    return models ? pricedAs(models, model) : null;
 }
 
 /** SessionUsage::modelName: "claude-opus-5-5" → "Opus 5.5", "claude-sonnet-4-5-20250929" → "Sonnet 4.5"; others as they are. */

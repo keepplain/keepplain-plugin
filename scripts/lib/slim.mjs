@@ -1,6 +1,6 @@
 // Generated from the site's resources/js/lib/slimSession.ts by `npm run plugin:sync`. Do not edit here: change the site's
 // file and sync again. test/generated.test.mjs checks this hash of everything below, so an edit here fails the tests.
-// sha256:22a0b5ed2ddfbc5056d5d66c6f67ab6c4195154240264df0a58be5727f85000f
+// sha256:5f08c54dd2409c482fe12e2d3ef4c2e5523b1283085ccf43ae3f6dae5f9eb6d0
 
 /**
  * Claude Code and Codex sessions are mostly weight nobody reads: screenshots as base64, whole files
@@ -18,7 +18,16 @@
 const MESSAGE_TYPES = new Set(['user', 'assistant', 'message']);
 /** The Codex items the server reads (TurnParser): what was said, tool calls and their output. */
 const CODEX_ITEMS = new Set(['message', 'function_call', 'function_call_output', 'custom_tool_call', 'custom_tool_call_output']);
-const CODEX_KEYS = ['type', 'role', 'content', 'name', 'arguments', 'input', 'output', 'exit_code', 'changes', 'withheld'];
+const CODEX_KEYS = ['type', 'call_id', 'role', 'content', 'name', 'arguments', 'input', 'output', 'exit_code', 'changes', 'withheld'];
+/**
+ * The agent's id of a tool call, as its call and its result both carry it (Claude Code's tool_use id and tool_use_id,
+ * Codex's call_id, a chat's tool_calls id and tool_call_id, Pi's toolCall id and toolCallId): kept, so a result is paired
+ * with its own call when the calls finished in another order than they were made (transcriptTurns.ts pairCalls). A
+ * random string of the agent's, no data of the person's; anything else is no id. SessionSlimmer::callId, the same rule.
+ */
+export function callId(value) {
+    return typeof value === 'string' && /^[\x21-\x7E]{1,200}$/.test(value) ? value : null;
+}
 /**
  * Other exports (older Codex rollouts, chat dumps) put a turn on the line itself. It is kept when it names a speaker
  * TurnParser knows (its role(), by role or else type), with only the keys TurnParser reads. A Codex item among them
@@ -29,7 +38,7 @@ const SPEAKERS = new Set([
     'assistant', 'ai', 'model', 'agent', 'claude', 'bot',
     'tool', 'function', 'tool_result', 'toolresult', 'function_call', 'function_call_output', 'custom_tool_call', 'custom_tool_call_output',
 ]);
-const TURN_KEYS = ['type', 'role', 'timestamp', 'ts', 'created_at', 'text', 'content', 'output', 'name', 'arguments', 'input', 'exit_code', 'changes', 'withheld'];
+const TURN_KEYS = ['type', 'call_id', 'role', 'timestamp', 'ts', 'created_at', 'text', 'content', 'output', 'name', 'arguments', 'input', 'exit_code', 'changes', 'withheld'];
 /**
  * Lines the plugin writes itself: what git saw change (snapshots.mjs) and the session's folders (learnFolders); and the
  * heads of a session's subagents and workflow runs (SUBAGENTS below).
@@ -584,6 +593,8 @@ function slimCodexItem(item, keys, ctx) {
     if (typeof item.type !== 'string' || !CODEX_ITEMS.has(item.type))
         return null;
     const p = only(item, keys);
+    if ('call_id' in p && callId(p.call_id) === null)
+        delete p.call_id;
     // Developer messages are the app's instructions to the model, not the conversation.
     if (p.type === 'message' && (p.role === 'developer' || p.role === 'system'))
         return null;
@@ -688,7 +699,8 @@ function chatCall(call, ctx) {
     const args = callArgs(input, false);
     if (HERMES_EDITS.includes(name) && args && typeof call.id === 'string' && call.id !== '')
         (ctx.edits ??= {})[call.id] = { name, args };
-    return { type: 'tool_use', name, input: callInput(mark, input) };
+    const id = callId(call.id);
+    return { type: 'tool_use', ...(id ? { id } : {}), name, input: callInput(mark, input) };
 }
 /**
  * A unified diff as difflib writes it (--- a/path, +++ b/path, then hunks), file by file; /dev/null on one side is a
@@ -782,8 +794,10 @@ function chatResult(m, ctx) {
     const changes = edit && !failed ? hermesChanges(edit, result, ctx) : [];
     // What a person reads of the JSON: a command's output, a file's text, or the error.
     const said = [result.output, result.content, failed ? result.error : null].find((v) => typeof v === 'string' && v !== '');
+    const of = callId(id);
     return {
         type: 'tool_result',
+        ...(of ? { tool_use_id: of } : {}),
         content: answer(mark, typeof said === 'string' ? said : text),
         ...(mark === 'sensitive' ? { withheld: 'sensitive' } : {}),
         ...(failed ? { is_error: true } : {}),
@@ -874,7 +888,8 @@ function piCall(block, ctx) {
     }
     const mark = callMark(name, args);
     remember(ctx, block.id, mark);
-    return { type: 'tool_use', name, input: callInput(mark, args) };
+    const id = callId(block.id);
+    return { type: 'tool_use', ...(id ? { id } : {}), name, input: callInput(mark, args) };
 }
 /**
  * A Pi toolResult message as a tool_result block. isError marks a failed call. A write or edit that ran carries its
@@ -890,8 +905,10 @@ function piResult(m, ctx) {
     const details = m.details && typeof m.details === 'object' && !Array.isArray(m.details) ? m.details : {};
     const patch = call && !failed && call.name === 'edit' ? piPatchLines(details.patch) : null;
     const change = failed || !call ? null : patch ? fileChange(call.path, 'update', patch, ctx) : call.change;
+    const of = callId(id);
     return {
         type: 'tool_result',
+        ...(of ? { tool_use_id: of } : {}),
         content: answer(mark, blockText(m.content)),
         ...(mark === 'sensitive' ? { withheld: 'sensitive' } : {}),
         ...(failed ? { is_error: true } : {}),
@@ -988,7 +1005,8 @@ function cursorCall(block, ctx) {
     // A patch of a secret file carries its values in the raw patch: only its changes go, the file by name.
     const mark = changes.some((c) => c.withheld === 'sensitive') ? 'sensitive' : callMark(name, input);
     remember(ctx, block.id, mark);
-    return { type: 'tool_use', name, input: callInput(mark, input), ...(changes.length === 1 ? { change: changes[0] } : changes.length > 1 ? { changes } : {}) };
+    const id = callId(block.id);
+    return { type: 'tool_use', ...(id ? { id } : {}), name, input: callInput(mark, input), ...(changes.length === 1 ? { change: changes[0] } : changes.length > 1 ? { changes } : {}) };
 }
 /** One block of a Cursor assistant message: text without its [REDACTED] marker (the thinking), and calls. */
 function cursorBlock(block, ctx) {
@@ -1139,8 +1157,10 @@ function slimBlock(block, ctx) {
             // before (the plugin's, which the server slims again) keeps the change it carries. The answer to a call that
             // read a secret file, or asked the library, keeps only a marker.
             const mark = recall(ctx, b.tool_use_id) ?? (b.withheld === 'sensitive' ? 'sensitive' : null);
+            const of = callId(b.tool_use_id);
             return {
                 type: 'tool_result',
+                ...(of ? { tool_use_id: of } : {}),
                 content: answer(mark, blockText(b.content)),
                 ...(mark === 'sensitive' ? { withheld: 'sensitive' } : {}),
                 ...(b.is_error === true ? { is_error: true } : {}),
@@ -1159,9 +1179,11 @@ function slimBlock(block, ctx) {
             if (typeof b.name === 'string' && CLAUDE_EDITS.has(b.name) && typeof b.id === 'string' && b.input && typeof b.input === 'object' && !Array.isArray(b.input))
                 (ctx.claudeEdits ??= {})[b.id] = { name: b.name, input: b.input };
             const agent = subagentId(b.agent) ?? (typeof b.id === 'string' ? subagentId(ctx.subagents?.[b.id]) : null);
+            const id = callId(b.id);
             // A call slimmed before keeps the changes it carries (Cursor's do: its transcript has no results to put them on).
             return {
                 type: 'tool_use',
+                ...(id ? { id } : {}),
                 name: b.name,
                 input: callInput(mark, b.input),
                 ...(agent ? { agent } : {}),

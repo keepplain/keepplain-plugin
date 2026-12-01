@@ -1,6 +1,6 @@
 // Generated from the site's resources/js/lib/transcriptTurns.ts by `npm run plugin:sync`. Do not edit here: change the site's
 // file and sync again. test/generated.test.mjs checks this hash of everything below, so an edit here fails the tests.
-// sha256:48f369b7d7d3e31fb61d182ad501a95b264a43e9d7304ef87309b44c4200f2d1
+// sha256:50252a1e614341e843ccee1a9f476f88e38864faa21f1d6cfa75d3eff2cde224
 
 /**
  * The turns of a session, read in the browser for /transcript (docs/transcript-tool-brief.md): the page shows a session
@@ -145,8 +145,8 @@ function isSubagentLine(object) {
 }
 function turnsOf(objects) {
     let turns = [];
-    // The calls waiting for their answers as the views pair them (toolItems, SessionTools::runs): in order, within a run
-    // of tool turns (transcriptBlocks: it ends at a turn that is not a tool's, or where rewound changes).
+    // The calls waiting for their answers as pairCalls pairs them: within a run of tool turns (transcriptBlocks: it ends
+    // at a turn that is not a tool's, or where rewound changes), the call a result names, else the first still waiting.
     let waiting = [];
     let runRewound = false;
     for (const object of objects) {
@@ -157,7 +157,7 @@ function turnsOf(objects) {
             if (turn.text === '') {
                 // An answer with nothing to read is no turn; its call says so (no_output), or every answer after it
                 // would be drawn under the call before its own.
-                const call = turn.reply ? waiting.shift() : undefined;
+                const call = turn.reply ? waiting.splice(answered(waiting, turn.of), 1)[0] : undefined;
                 if (call && !call.flags.includes('no_output'))
                     call.flags.push('no_output');
                 continue;
@@ -168,7 +168,7 @@ function turnsOf(objects) {
             if (turn.call)
                 waiting.push(turn);
             else if (turn.reply)
-                waiting.shift();
+                waiting.splice(answered(waiting, turn.of), 1);
             if (rewound)
                 turn.rewound = true;
             turns.push(turn);
@@ -176,11 +176,72 @@ function turnsOf(objects) {
     }
     return mergeAdjacent(preferGitChanges(dropFailedPatches(turns)));
 }
+/** The headings Codex opens a turn of the person's with, around their request (personRequest). */
+const CODEX_FRAMES = ['# Context from my IDE setup', '# Files mentioned by the user', '# Files pasted by the user'];
+/** The headings Codex puts the person's own words under, inside such a frame. */
+const CODEX_REQUEST = ['## My request for Codex:', '## My request:'];
+/**
+ * What the person asked in a turn of theirs, without the frame their agent put around it (WorkMemory::personRequest, the
+ * same rule, tests/Fixtures/slim/requests.json): Codex's IDE context and the files mentioned or pasted ("# Context from
+ * my IDE setup", "# Files mentioned by the user", "# Files pasted by the user": the request is after the last "## My
+ * request for Codex:" or "## My request:"; none: ''), its AGENTS.md instructions, the environment_context and
+ * user_instructions blocks before it. The text as it is otherwise. Whether what is left asks anything (a word, a
+ * picture, a client's own tag) is each caller's to judge.
+ */
+export function personRequest(text) {
+    if (CODEX_FRAMES.some((frame) => text.startsWith(frame))) {
+        const [at, heading] = CODEX_REQUEST.map((h) => [text.lastIndexOf(h), h]).reduce((a, b) => (b[0] > a[0] ? b : a));
+        text = at < 0 ? '' : text.slice(at + heading.length);
+    }
+    // Codex writes its AGENTS.md instructions and environment right before the first prompt, merged into one turn: the
+    // request is what follows them.
+    if (text.startsWith('# AGENTS.md instructions')) {
+        const at = text.indexOf('</INSTRUCTIONS>');
+        text = at < 0 ? '' : text.slice(at + '</INSTRUCTIONS>'.length);
+    }
+    return text.replace(/^(?:\s*<(environment_context|user_instructions)>[\s\S]*?<\/\1>)+/u, '');
+}
+/** Which of the waiting calls a result answers: the one its `of` names, else the first (pairCalls). */
+function answered(waiting, of) {
+    const named = of === undefined ? -1 : waiting.findIndex((c) => c.id === of);
+    return named >= 0 ? named : 0;
+}
+/**
+ * Which call each result answers, as every view pairs them (transcriptHtml.ts toolItems, a copy there, since that file
+ * stands alone in the desktop app; SessionTools::runs through TurnParser::pairCalls; the program's sessions.calls and
+ * its handoff brief): within a run of tool turns (transcriptBlocks: it ends at a turn that is not a tool's, or where
+ * rewound changes), a result whose `of` names a call still waiting answers that call; a result without `of`, or naming
+ * none waiting, answers the first call still waiting — the order the file wrote them in, so files without ids, and
+ * agents that have none, pair as they always did. A call flagged no_output waits for none (turnsOf). Claude Code writes
+ * the results of calls made together in the order they finished, so a quick Read made second is often answered first.
+ * Returns, for the index of each result that has a call, the index of that call.
+ */
+export function pairCalls(turns) {
+    const pairs = new Map();
+    let waiting = [];
+    for (let i = 0; i < turns.length; i++) {
+        const turn = turns[i];
+        if (turn.role !== 'tool' || (i > 0 && turns[i - 1].role === 'tool' && !!turns[i - 1].rewound !== !!turn.rewound))
+            waiting = [];
+        if (turn.role !== 'tool')
+            continue;
+        if (turn.call) {
+            if (!turn.flags.includes('no_output'))
+                waiting.push(i);
+        }
+        else if (turn.reply && waiting.length) {
+            pairs.set(i, waiting.splice(answered(waiting.map((w) => turns[w]), turn.of), 1)[0]);
+        }
+    }
+    return pairs;
+}
 const STATUSES = new Set(['done', 'failed', 'stopped', 'running', 'no_report']);
 const ID = /^[A-Za-z0-9_-]{1,64}$/;
 const idOf = (v) => (typeof v === 'string' && ID.test(v) ? v : null);
 const textOf = (v, max) => (typeof v === 'string' && v.trim() !== '' ? v.trim().slice(0, max) : null);
 const idOfCall = (v) => (typeof v === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(v) ? v : null);
+/** A call's id as slimSession.ts callId keeps it; undefined for anything else. */
+const callIdOf = (v) => (typeof v === 'string' && /^[\x21-\x7E]{1,200}$/.test(v) ? v : undefined);
 const countOf = (v) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.floor(v) : 0);
 /**
  * The session's subagents and workflow runs (TurnParser::subagents, the same rule): the heads in their order, each with
@@ -406,20 +467,24 @@ function lineTurns(object) {
     if (type === 'function_call' || type === 'custom_tool_call') {
         const name = toolName(payload.name);
         const changes = Array.isArray(payload.changes) ? payload.changes : [];
+        const id = callIdOf(payload.call_id);
         return [
-            { role: 'tool', text: `${name} ${stringify(payload.arguments ?? payload.input ?? '')}`, at, flags: [], call: name },
+            { role: 'tool', text: `${name} ${stringify(payload.arguments ?? payload.input ?? '')}`, at, flags: [], call: name, ...(id ? { id } : {}) },
             ...changes.map((c) => changeTurn(c, at, true)).filter((t) => t !== null),
         ];
     }
     if (type === 'function_call_output' || type === 'custom_tool_call_output') {
         // Slimmed files carry exit_code next to the cut output.
         const code = payload.exit_code;
-        return [{ role: 'tool', text: stringify(payload.output ?? ''), at, flags: typeof code === 'number' && code !== 0 ? ['tool_error'] : [], reply: true }];
+        const of = callIdOf(payload.call_id);
+        return [{ role: 'tool', text: stringify(payload.output ?? ''), at, flags: typeof code === 'number' && code !== 0 ? ['tool_error'] : [], reply: true, ...(of ? { of } : {}) }];
     }
     // OpenAI chat messages that did not go through slimming: the calls ride on the assistant's message, each answered
     // by a role "tool" message.
-    if (who === 'tool' && 'tool_call_id' in message)
-        return [{ role: 'tool', text: stringify(content ?? ''), at, flags: [], reply: true }];
+    if (who === 'tool' && 'tool_call_id' in message) {
+        const of = callIdOf(message.tool_call_id);
+        return [{ role: 'tool', text: stringify(content ?? ''), at, flags: [], reply: true, ...(of ? { of } : {}) }];
+    }
     const calls = [];
     let toolCalls = message.tool_calls;
     if (typeof toolCalls === 'string') {
@@ -435,7 +500,8 @@ function lineTurns(object) {
         if (!isObject(fn))
             continue;
         const name = toolName(fn.name);
-        calls.push({ role: 'tool', text: `${name} ${stringify(fn.arguments ?? '')}`, at, flags: [], call: name });
+        const id = callIdOf(call.id);
+        calls.push({ role: 'tool', text: `${name} ${stringify(fn.arguments ?? '')}`, at, flags: [], call: name, ...(id ? { id } : {}) });
     }
     if (typeof content === 'string')
         return [...spoken(who, content, object).map((said) => ({ role: who, text: said.text, at, ...said })), ...calls];
@@ -458,7 +524,8 @@ function lineTurns(object) {
         else if (blockType === 'tool_use' || blockType === 'toolCall') {
             const name = toolName(block.name);
             const sub = idOf(block.agent);
-            turns.push({ role: 'tool', text: `${name} ${stringify(block.input ?? block.arguments ?? '')}`, at, flags: [], call: name, ...(sub ? { sub } : {}) });
+            const id = callIdOf(block.id);
+            turns.push({ role: 'tool', text: `${name} ${stringify(block.input ?? block.arguments ?? '')}`, at, flags: [], call: name, ...(id ? { id } : {}), ...(sub ? { sub } : {}) });
             // A call that carries the changes it makes (Cursor's transcript has no results to put them on).
             const callChanges = Array.isArray(block.changes) ? block.changes : 'change' in block ? [block.change] : [];
             for (const c of callChanges) {
@@ -470,13 +537,14 @@ function lineTurns(object) {
         else if (blockType === 'tool_result') {
             // An edit's result only says "updated successfully": the change it made is what the turn shows.
             const changes = (Array.isArray(block.changes) ? block.changes : [block.change]).map((c) => changeTurn(c, at)).filter((t) => t !== null);
+            const of = callIdOf(block.tool_use_id);
             if (changes.length) {
-                turns.push({ ...changes[0], reply: true }, ...changes.slice(1));
+                turns.push({ ...changes[0], reply: true, ...(of ? { of } : {}) }, ...changes.slice(1));
             }
             else {
                 const sub = idOf(block.agent);
                 const run = idOf(block.run);
-                turns.push({ role: 'tool', text: stringify(block.content ?? ''), at, flags: block.is_error === true ? ['tool_error'] : [], reply: true, ...(sub ? { sub } : {}), ...(run ? { run } : {}) });
+                turns.push({ role: 'tool', text: stringify(block.content ?? ''), at, flags: block.is_error === true ? ['tool_error'] : [], reply: true, ...(of ? { of } : {}), ...(sub ? { sub } : {}), ...(run ? { run } : {}) });
             }
         }
     }

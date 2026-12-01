@@ -49,6 +49,7 @@ import { commandFolders, commandWrites, gitPath, isShellCall, QUIET_MS, requestB
 import { REWORK_DAYS, subagentName, subagentOf, turnsOf } from './memory.mjs';
 import { readable } from './safety.mjs';
 import { unpackJson } from './store.mjs';
+import { BUCKET } from './usage-hours.mjs';
 import { isMessage, isPrompt } from './viewer.mjs';
 
 /** The sha git blame gives the lines not committed yet (lib/blame.mjs, UNCOMMITTED). */
@@ -397,7 +398,7 @@ export function blameEdits(db, result, context, { show = readable, keepFrom = nu
         // A session whose agent spent tokens in other hours only did nothing then: its turns are not opened (a long
         // interval spans the start and end of dozens of sessions; 87 opened for one file's answer). One with no hours
         // of usage at all (an agent whose tokens are not counted) is looked at by its turns.
-        const hour = Math.floor(from / 3_600_000) * 3_600_000;
+        const hour = Math.floor(from / BUCKET) * BUCKET;
         for (const s of db.query(`select id, agent, title, first_prompt, cwd from sessions s where id != ? and coalesce(started_at, source_mtime) <= ? and coalesce(ended_at, started_at, source_mtime) >= ?
             and (exists (select 1 from usage u where u.session = s.id and u.hour >= ? and u.hour <= ?) or not exists (select 1 from usage u where u.session = s.id))`).all(row.session, to, from, hour, to)) {
             const kept = sessionOf(s.id, s.cwd);

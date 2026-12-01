@@ -166,8 +166,14 @@ import { dirname, join } from 'node:path';
  * worktree under .claude/worktrees) and one outside it are no longer the session's folder's or left out: Blame, the
  * files changed lately and a session's files find them by the file's own repository and place on the disk. What the
  * snapshots saw is kept by its path from the repository's root too (tree_changes.path, from tree_changes.dir).
+ * 24 (1.12.2026; one rebuild for all of these, before the local index is out): the files a session changed outside its
+ * folders, counted at its reading (sessions.files_outside: sessions.list's count is the head's, without its turns); the
+ * name a list gives it from the person's prompts, the next prompt's when the first says nothing (sessions.prompt_title,
+ * titles.mjs); its tokens by the quarter hour, not the hour (usage.hour holds the quarter's start: the days of every
+ * time zone, +5:30 and +5:45 too, are whole quarters). To come with the site's sync, in the same rebuild: the ids of
+ * calls and results in the turns, and the tokens of fast mode apart.
  */
-export const SCHEMA = 23;
+export const SCHEMA = 24;
 
 /** contentless_delete, which the passages' index needs, came in SQLite 3.43 (macOS 14's own). */
 const OLDEST_SQLITE = [3, 43, 0];
@@ -211,7 +217,9 @@ create table if not exists sessions (
     parent_kind text,
     parent_cursor integer,
     root text,
-    snapshots integer
+    snapshots integer,
+    files_outside integer not null default 0,
+    prompt_title text
 );
 create index if not exists sessions_project on sessions(project, started_at);
 create index if not exists sessions_task on sessions(task);
@@ -285,9 +293,6 @@ create table if not exists changes (
 create index if not exists changes_value on changes(kind, value);
 create index if not exists changes_project on changes(project, kind, value);
 create index if not exists changes_session on changes(session);
--- The different files a session changed, for a page of sessions.list (files_changed) read from the index alone: 60 ms a
--- page without it. Made at the first opening of an index that has not got it: the schema is the same.
-create index if not exists changes_files on changes(session, kind, value);
 create table if not exists tree_changes (
     id integer primary key,
     session text not null references sessions(id) on delete cascade,
@@ -331,6 +336,13 @@ create table if not exists usage (
     long_cache_write integer not null default 0,
     long_cache_write_5m integer not null default 0,
     long_cache_write_1h integer not null default 0,
+    fast_input integer not null default 0,
+    fast_output integer not null default 0,
+    fast_cache_read integer not null default 0,
+    fast_cache_write integer not null default 0,
+    fast_cache_write_5m integer not null default 0,
+    fast_cache_write_1h integer not null default 0,
+    speed integer not null default 0,
     subagent integer not null default 0
 );
 create index if not exists usage_model on usage(model, above, split);
@@ -381,6 +393,39 @@ export class NewerStore extends Error {
     constructor(store, schema, reads) {
         super(`${store} was written by a newer version of KeepPlain (its schema ${schema}; this one reads ${reads}): update KeepPlain to use it.`);
         Object.assign(this, { code: 'newer_store', store, schema, reads });
+    }
+}
+
+/**
+ * Indexes for speed alone, which an index of this schema may lack (made after it was built; the schema is the same, and
+ * an older program reads it as it was). changes_files: the different files a session changed (by folder and path), for a
+ * page of sessions.list (files_changed) read from the index alone, 60 ms a page without it.
+ */
+const SPEED_INDEXES = {
+    changes_files: 'create index if not exists changes_files on changes(session, kind, dir, value)',
+};
+
+/**
+ * Makes the indexes for speed $db lacks (SPEED_INDEXES), when the base is free: true once they are there. Another
+ * process writing (an index run holds the base for minutes) is not waited for: false, and the next opening or request
+ * tries again. Each on its own: a busy statement among others in one exec was passed over without an error (Bun), so the
+ * index never came and nothing said so.
+ */
+export function speedIndexes(db) {
+    const have = new Set(db.query("select name from sqlite_master where type = 'index'").all().map((r) => r.name));
+    const missing = Object.keys(SPEED_INDEXES).filter((name) => !have.has(name));
+    if (!missing.length) return true;
+    const wait = Object.values(db.query('pragma busy_timeout').get())[0];
+    db.exec('pragma busy_timeout = 0');
+    try {
+        for (const name of missing) db.run(SPEED_INDEXES[name]);
+        return true;
+    } catch (e) {
+        // Busy, or no room on the disk for it: the index works without, slower; tried again later.
+        if (failureKind(e) !== 'other') return false;
+        throw e;
+    } finally {
+        db.exec(`pragma busy_timeout = ${Number(wait) || 0}`);
     }
 }
 
@@ -489,6 +534,7 @@ export async function openStore(file, { readonly = false } = {}) {
     } else {
         db.exec(TABLES);
     }
+    speedIndexes(db);
 
     return { db, rebuilt };
 }
@@ -692,6 +738,8 @@ export function clearIndex(db, why = 'cleared') {
     db.transaction(() => {
         drop(db, BUILT);
         db.exec(TABLES);
+        // Whole, as a new one is: made under this lock, not after the VACUUM that follows a clear (it grew the file then).
+        speedIndexes(db);
         unread(db, why);
     }).immediate();
 }

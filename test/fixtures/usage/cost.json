@@ -1,27 +1,36 @@
 {
-    "_": "What counts cost at these prices, by the rule in resources/js/lib/sessionUsage.ts's header. Read by tests/js/sessionUsage.test.ts and tests/Feature/ModelPricesTest.php: both must give these figures (to 1e-9 dollars), notes and unpriced models. Made-up counts; the prices are the table's of 28.11.2026 plus one model with no cache prices.",
+    "_": "What counts cost at these prices, by the rule in resources/js/lib/sessionUsage.ts's header. Read by tests/js/sessionUsage.test.ts and tests/Feature/ModelPricesTest.php: both must give these figures (to 1e-9 dollars), notes and unpriced models. Made-up counts; the prices are the table's of 28.11.2026 (with Opus 5.5's fast mode, Anthropic's page of 01.12.2026), plus one model with no cache prices and one made up with both a long and a fast tier.",
     "prices": {
-        "claude-opus-5-5": { "input": 4, "output": 20, "cache_read": 0.2, "cache_write_5m": 5, "cache_write_1h": 8, "long": null },
+        "claude-opus-5-5": { "input": 4, "output": 20, "cache_read": 0.2, "cache_write_5m": 5, "cache_write_1h": 8, "long": null, "fast": { "input": 8, "output": 40 } },
+        "fast-long-model": { "input": 1, "output": 2, "cache_read": 0.1, "cache_write_5m": 1.25, "cache_write_1h": 2, "long": { "above": 200000, "input": 2, "output": 3, "cache_read": 0.2, "cache_write_5m": 2.5, "cache_write_1h": 4 }, "fast": { "input": 6, "output": 12 } },
         "claude-haiku-5-5": { "input": 0.1, "output": 0.5, "cache_read": 0.01, "cache_write_5m": 0.125, "cache_write_1h": 0.2, "long": { "above": 100000, "input": 0.5, "output": 2.5, "cache_read": 0.05, "cache_write_5m": 0.625, "cache_write_1h": 1 } },
         "gpt-6-1-sol": { "input": 2, "output": 10, "cache_read": 0.1, "cache_write_5m": 2.5, "cache_write_1h": null, "long": { "above": 272000, "input": 4, "output": 15, "cache_read": 0.2, "cache_write_5m": 5, "cache_write_1h": null } },
         "plain-model": { "input": 1, "output": 2, "cache_read": null, "cache_write_5m": null, "cache_write_1h": null, "long": null }
     },
     "cases": [
         {
-            "name": "an hour of cache costs twice the input, five minutes 1.25 times",
+            "name": "an hour of cache costs twice the input, five minutes 1.25 times; counts that do not say which calls ran fast say so",
             "usage": { "models": { "claude-opus-5-5": { "input": 1000, "output": 2000, "cache_read": 100000, "cache_write": 30000, "cache_write_5m": 10000, "cache_write_1h": 20000 } } },
             "usd": 0.274,
             "models": { "claude-opus-5-5": 0.274 },
             "unpriced": [],
-            "notes": []
+            "notes": ["fast_unknown"]
         },
         {
             "name": "writes the agent gave no lifetime for are priced at 5 minutes and say so",
-            "usage": { "models": { "claude-opus-5-5": { "input": 0, "output": 0, "cache_read": 0, "cache_write": 1000 } } },
+            "usage": { "models": { "claude-opus-5-5": { "input": 0, "output": 0, "cache_read": 0, "cache_write": 1000, "fast": { "input": 0, "output": 0, "cache_read": 0, "cache_write": 0 } } } },
             "usd": 0.005,
             "models": { "claude-opus-5-5": 0.005 },
             "unpriced": [],
             "notes": ["cache_ttl_unknown"]
+        },
+        {
+            "name": "a model priced by another's entry says so; a date after its own key is still its own",
+            "usage": { "models": { "claude-opus-5-5-preview": { "input": 1000, "output": 0, "cache_read": 0, "cache_write": 0, "fast": { "input": 0, "output": 0, "cache_read": 0, "cache_write": 0 } }, "claude-opus-5-5-20261101": { "input": 1000, "output": 0, "cache_read": 0, "cache_write": 0, "fast": { "input": 0, "output": 0, "cache_read": 0, "cache_write": 0 } } } },
+            "usd": 0.008,
+            "models": { "claude-opus-5-5-preview": 0.004, "claude-opus-5-5-20261101": 0.004 },
+            "unpriced": [],
+            "notes": ["priced_by_family"]
         },
         {
             "name": "calls over the threshold are paid at the upper prices, the rest at the lower",
@@ -65,7 +74,7 @@
         },
         {
             "name": "a model with no price is left out and named; the others still count",
-            "usage": { "models": { "claude-opus-5-5": { "input": 1000, "output": 0, "cache_read": 0, "cache_write": 0 }, "mystery-model-7": { "input": 5, "output": 5, "cache_read": 0, "cache_write": 0 }, "unknown": { "input": 0, "output": 0, "cache_read": 0, "cache_write": 0 } } },
+            "usage": { "models": { "claude-opus-5-5": { "input": 1000, "output": 0, "cache_read": 0, "cache_write": 0, "fast": { "input": 0, "output": 0, "cache_read": 0, "cache_write": 0 } }, "mystery-model-7": { "input": 5, "output": 5, "cache_read": 0, "cache_write": 0 }, "unknown": { "input": 0, "output": 0, "cache_read": 0, "cache_write": 0 } } },
             "usd": 0.004,
             "models": { "claude-opus-5-5": 0.004, "mystery-model-7": null, "unknown": null },
             "unpriced": ["mystery-model-7"],
@@ -78,6 +87,38 @@
             "models": { "plain-model": 0.00132 },
             "unpriced": [],
             "notes": []
+        },
+        {
+            "name": "fast mode: twice the input and output, and the cache's multipliers on top of the fast input",
+            "usage": { "models": { "claude-opus-5-5": { "input": 1000, "output": 2000, "cache_read": 100000, "cache_write": 30000, "cache_write_5m": 10000, "cache_write_1h": 20000, "fast": { "input": 1000, "output": 2000, "cache_read": 100000, "cache_write": 30000, "cache_write_5m": 10000, "cache_write_1h": 20000 } } } },
+            "usd": 0.548,
+            "models": { "claude-opus-5-5": 0.548 },
+            "unpriced": [],
+            "notes": []
+        },
+        {
+            "name": "fast calls said with zeros: the same as counts that say nothing of speed",
+            "usage": { "models": { "claude-opus-5-5": { "input": 1000, "output": 2000, "cache_read": 100000, "cache_write": 30000, "cache_write_5m": 10000, "cache_write_1h": 20000, "fast": { "input": 0, "output": 0, "cache_read": 0, "cache_write": 0 } } } },
+            "usd": 0.274,
+            "models": { "claude-opus-5-5": 0.274 },
+            "unpriced": [],
+            "notes": []
+        },
+        {
+            "name": "a normal call, a long one and a fast one over the threshold: the fast one at fast prices, never long",
+            "usage": { "models": { "fast-long-model": { "input": 551000, "output": 3100, "cache_read": 10000, "cache_write": 0, "long": { "above": 200000, "input": 250000, "output": 1000, "cache_read": 0, "cache_write": 0 }, "fast": { "input": 300000, "output": 2000, "cache_read": 10000, "cache_write": 0 } } } },
+            "usd": 2.3342,
+            "models": { "fast-long-model": 2.3342 },
+            "unpriced": [],
+            "notes": []
+        },
+        {
+            "name": "fast calls of a model with no fast price: at the normal price, and said",
+            "usage": { "models": { "plain-model": { "input": 1000, "output": 1000, "cache_read": 0, "cache_write": 0, "fast": { "input": 1000, "output": 1000, "cache_read": 0, "cache_write": 0 } } } },
+            "usd": 0.003,
+            "models": { "plain-model": 0.003 },
+            "unpriced": [],
+            "notes": ["fast_price_unknown"]
         },
         {
             "name": "nothing priced at all",

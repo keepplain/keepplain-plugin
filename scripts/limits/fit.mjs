@@ -82,7 +82,7 @@ export function cut(samples, which, step = STEP) {
     return { intervals, falls, moves, stale, runs: list.length };
 }
 
-const blank = () => ({ dollars: 0, tokens: 0, responses: 0, kinds: Object.fromEntries(KINDS.map((k) => [k, 0])), families: Object.fromEntries(FAMILIES.map((f) => [f, 0])), tokenKinds: { input: 0, write: 0, read: 0, output: 0 } });
+const blank = () => ({ dollars: 0, tokens: 0, responses: 0, unpriced: 0, kinds: Object.fromEntries(KINDS.map((k) => [k, 0])), families: Object.fromEntries(FAMILIES.map((f) => [f, 0])), tokenKinds: { input: 0, write: 0, read: 0, output: 0 } });
 
 /** Each interval with the responses inside it (a response at `at` counts at `at + lag`). Rows and intervals sorted by time. */
 export function fill(intervals, rows, lag = 0) {
@@ -98,6 +98,7 @@ export function fill(intervals, rows, lag = 0) {
         const d = dollars(r);
         if (!d) {
             unpriced++;
+            i.unpriced++;
             continue;
         }
         const f = (r.family ?? null) || familyOf(r.model);
@@ -170,32 +171,103 @@ const median = (a) => {
 
 const predict = (row, b) => row.reduce((t, v, c) => t + v * b[c], 0);
 
+/** The value v that makes Σ w_i |v_i − v| least: the weighted median (the lower one where two do). */
+export function weightedMedian(values, weights) {
+    const order = values.map((v, i) => [v, weights[i]]).filter(([, w]) => w > 0).sort((a, b) => a[0] - b[0]);
+    const half = order.reduce((s, [, w]) => s + w, 0) / 2;
+    let sum = 0;
+    for (const [v, w] of order) if ((sum += w) >= half) return v;
+
+    return 0;
+}
+
 /**
- * NNLS without the intervals more than three robust deviations off a robust start, again until nothing more drops. The
- * start, for one weight (the dollars a percent takes), is the median rise per dollar; for several, NNLS over them all.
- * Changed 30.11.2026: least squares over all the intervals, pulled by the few with the most dollars, started it, and with
- * families the plan weighs three times apart (Fable 5.2 against Opus, once Fable 5.2 had a price) the first deviations
- * were so wide that nothing dropped: 1% ≈ $171, a typical miss of 87%, where the median start gives $24.86 and 9% by model.
+ * The percent a dollar raises, k, by least absolute deviations over the steps $n of ($d, $y): the weighted median of
+ * y/d. By dollars (weights d) it is the k that makes Σ |y_n − k·d_n| least, the L1 fit of rise = k × dollars itself;
+ * by steps (weights 1), the k that makes Σ |y_n/d_n − k| least, every step one say.
  */
-export function robust(X, y) {
-    let keep = X.map((_, n) => n);
-    const ratios = X.length && X[0].length === 1 ? X.map((row, n) => (row[0] > 0 ? y[n] / row[0] : null)).filter((v) => v !== null) : [];
-    let b = ratios.length ? [median(ratios)] : nnls(X, y).b;
-    let fit = null;
-    for (let round = 0; round < 5; round++) {
-        const res = X.map((row, n) => y[n] - predict(row, b));
-        const kept = keep.map((n) => res[n]);
-        const mad = median(kept.map((r) => Math.abs(r - median(kept)))) * 1.4826;
-        const limit = Math.max(3 * mad, 0.25);
-        const next = X.map((_, n) => n).filter((n) => Math.abs(res[n]) <= limit);
-        // Fitted at least once on what the start keeps: its sum of squares is what the lags are chosen by.
-        if (fit && next.length === keep.length && next.every((n, i) => n === keep[i])) break;
-        if (next.length >= 3) keep = next;
-        fit = nnls(keep.map((n) => X[n]), keep.map((n) => y[n]));
-        b = fit.b;
-        if (next.length < 3) break;
+const l1 = (d, y, n, by) => weightedMedian(n.map((i) => y[i] / d[i]), n.map((i) => (by === 'dollars' ? d[i] : 1)));
+
+/**
+ * One reading of the steps (d: each step's dollars, y: how much it rose): the steps it keeps and k fitted on them, by
+ * least absolute deviations weighed $by dollars or by steps. A step is far off when it is more than three robust
+ * deviations (1.4826 × the weighted median of |y − k·d|, weighed alike; at least a quarter of a step: the percent is
+ * shown whole) from the line, fitted again without the far ones until none more drops.
+ *
+ * Why the dollars weigh (changed 1.12.2026, the program's check, finding 1). Steps are all one percent; the dollars of
+ * this computer's work in one are what says what a percent costs. A step whose percent rose by use elsewhere (claude.ai,
+ * another computer) with a few cents of work here says almost nothing of it, and must say that little: its say is its
+ * dollars. Least squares gave a step its dollars squared (one step of $853 among steps of $25 pulled 1% to $171, a miss
+ * of 87%, 30.11.2026); the median of rise per dollar gave every step the same say, and where most steps were use
+ * elsewhere it was theirs: 1% ≈ $0.02 where the truth was $12.89. By dollars, both are right. What no reading can tell
+ * apart: most steps used elsewhere, and most dollars counted little by the plan (an answer the plan hardly counts, in
+ * many steps), make the same picture at another scale. So the steps are read twice, by dollars and by steps
+ * (ambiguity in analyze): where the two keep different steps and their prices differ beyond their own spread, there
+ * is no one answer.
+ */
+export function reading(d, y, by = 'dollars') {
+    const all = d.map((_, n) => n);
+    let keep = all;
+    let k = l1(d, y, keep, by);
+    for (let round = 0; round < 10; round++) {
+        const res = all.map((n) => y[n] - k * d[n]);
+        const scale = 1.4826 * weightedMedian(keep.map((n) => Math.abs(res[n])), keep.map((n) => (by === 'dollars' ? d[n] : 1)));
+        const limit = Math.max(3 * scale, 0.25);
+        const next = all.filter((n) => Math.abs(res[n]) <= limit);
+        if (next.length < 3 || (next.length === keep.length && next.every((n, i) => n === keep[i]))) break;
+        keep = next;
+        k = l1(d, y, keep, by);
     }
-    return { b: fit.b, keep, sse: fit.sse, error: error(keep.map((n) => X[n]), keep.map((n) => y[n]), fit.b) };
+    return { k, keep };
+}
+
+/**
+ * What the steps ($d dollars, $rise) say a percent costs: read by dollars, and again by steps (reading). Where the two
+ * keep other steps and their prices, both fitted by dollars on what each kept, are apart beyond the spread of either
+ * (their 90% bands over the kept steps resampled do not meet), the steps hold two answers: {readings: {dollars, steps}},
+ * each {dollarsPerPercent, low, high, steps, dollars}. Else the one by dollars: {k, keep, band}. The bands decide, not a
+ * number chosen here: two readings cannot be told apart more finely than their own resampling tells either.
+ *
+ * Not told apart here (so "no one answer" too): models the plan weighs about three times apart, each run in long
+ * stretches, so that whole steps are one model's. Their steps part the same way, and the weights of the models would
+ * explain it; but fitting those weights to make the readings meet made a week of heavy answers of one model, which the
+ * plan hardly counted, look explained (1% ≈ $3.69 where the truth was $2.24), and no sign found in the steps told the
+ * two apart without being chosen for the two cases. Left as it is, said, until something does.
+ *
+ * Wrong and sure of it: where the wrong group of steps holds most of them and most of their dollars too (nine steps in
+ * ten used elsewhere, each with a few dollars of work here, against one in ten of real work), both readings say the
+ * same, and nothing in the steps tells. A rise between two samples with no answer here between them would be use
+ * elsewhere for certain; but the samples come with the answers here (the hooks module, the status line), so that is
+ * almost never seen: 1 rise of 471 in the owner's week. What would tell is a sample taken without an answer here.
+ */
+export function fitSteps(d, rise) {
+    const fit = reading(d, rise, 'dollars');
+    const band = bandOf(d, rise, fit.keep);
+    const byStep = reading(d, rise, 'steps');
+    const same = byStep.keep.length === fit.keep.length && byStep.keep.every((n, i) => n === fit.keep[i]);
+    if (!same) {
+        const k1 = l1(d, rise, byStep.keep, 'dollars');
+        const band1 = bandOf(d, rise, byStep.keep);
+        if (band1[1] < band[0] || band[1] < band1[0]) {
+            const said = (keep, k, ci) => ({ dollarsPerPercent: per(k), low: per(ci[1]), high: per(ci[0]), steps: keep.length, dollars: keep.reduce((s, n) => s + d[n], 0) });
+            return { readings: { dollars: said(fit.keep, fit.k, band), steps: said(byStep.keep, k1, band1) } };
+        }
+    }
+
+    return { k: fit.k, keep: fit.keep, band };
+}
+
+/** The 5th and 95th percentiles of k by dollars over the steps $n resampled. */
+function bandOf(d, y, n, rounds = BOOTSTRAP) {
+    const next = random(7);
+    const draws = [];
+    for (let i = 0; i < rounds; i++) {
+        const pick = n.map(() => n[Math.floor(next() * n.length)]);
+        draws.push(l1(d, y, pick, 'dollars'));
+    }
+    draws.sort((a, b) => a - b);
+
+    return [draws[Math.floor(0.05 * (draws.length - 1))], draws[Math.ceil(0.95 * (draws.length - 1))]];
 }
 
 /** The typical miss: the median of |predicted - risen| / risen. Steps are all about `step` high, so a share of variance explained says nothing. */
@@ -232,34 +304,81 @@ function bootstrap(X, y, rounds = BOOTSTRAP) {
 
 const per = (k) => (k > 0 ? 1 / k : null);
 
-/** One window's report: intervals, the three fits, and the mix of the work they were fitted on. */
+/**
+ * One window's report, as `keepplain limits fit --json` gives it (five_hour, seven_day of report; the app reads it).
+ * Always: {window: five_hour | seven_day, intervals: the steps of `step` percent the samples hold, runs, falls, moves,
+ * stale, enough}.
+ *   absent: true (enough false) — the agent never got this window for the account: the plan has none.
+ *   Not enough (enough false, new 1.12.2026): reason says why, usable how many steps a fit could use (work on this
+ *   computer, priced), and, but for few, outside (steps with no work here: use elsewhere) and unpricedSteps (steps whose
+ *   work here was all by models without a list price):
+ *     few        fewer than three steps yet: more work fills it;
+ *     outside    too few steps with work here: the percent rose by use elsewhere (claude.ai, another computer);
+ *     unpriced   a list price for the models that ran here would have made enough: more work with them will not;
+ *     ambiguous  the steps hold two answers (fitSteps): readings {dollars, steps}, each {dollarsPerPercent, low, high
+ *                (its 90% band), steps (how many it kept), dollars (theirs)}: what a typical percent costs read by the
+ *                steps' dollars, and read one step one say. Either most of the percent rose by use elsewhere while
+ *                work ran here (then the first is right), or the plan counted much of the work here for little (then
+ *                the second). No one number is given: the person is shown both and why. lag as below.
+ *   Fitted (enough true): lag (ms, the alignment of responses), usable, kept (steps fitted), outside, unpricedSteps,
+ *   outliers (steps far off), unpriced (responses without a price, in the steps), from, to, risen (percent in all),
+ *     m0 {dollarsPerPercent: what a typical 1% of the work costs at list prices (L1: a median of the steps' prices by
+ *        their dollars; changed 1.12.2026, it was least squares), low, high (its 90% band), error (the typical miss of a
+ *        step), sumsDollarsPerPercent (new 1.12.2026: the kept steps' dollars over their rise, the price of all that
+ *        work together; apart for checking, not to be shown: on a mix of models the plan weighs apart it differs from
+ *        a typical step's, and the weights explain that)},
+ *     tokensPerPercent (tokens of a typical 1% at the mix of models and kinds), kinds and families: null under
+ *     weightSteps kept steps, else {error, weights: {name: {relative, low, high, share, thin}}}: relative is the plan's
+ *     weight of that part against list price, against the price of the kept work together (sumsDollarsPerPercent; 1.00
+ *     for every part of a plan that counts each as priced; spread by share they come to 1.00), mix {kinds, families}
+ *     (shares of the spend).
+ */
 export function analyze(samples, rows, which, { step = STEP } = {}) {
     const { intervals: raw, falls, moves, stale, runs: runCount } = cut(samples, which, step);
     const base = { window: which === 'h' ? 'five_hour' : 'seven_day', intervals: raw.length, runs: runCount, falls, moves, stale };
     // Claude Code never got this window for the account: the plan has none now (Ultra's five hours, some Max accounts).
     if (samples.length && !samples.some((s) => s[which])) return { ...base, enough: false, absent: true };
-    if (raw.length < 3) return { ...base, enough: false };
+    if (raw.length < 3) return { ...base, enough: false, usable: fill(raw, rows).intervals.filter((i) => i.dollars >= OUTSIDE_DOLLARS).length, reason: 'few' };
 
     // The alignment shows on the smallest steps, where one response more or less is a large part of a step.
     const fine = cut(samples, which, 0.1).intervals;
+    // Each alignment is judged on the same steps: those every one of them keeps (its reading by dollars). Judged each on
+    // its own kept steps, the one that dropped more looked better (the program's check, finding 1). By squares there: a
+    // response counted in the step beside its own makes a miss at both, which the squares weigh and absolute misses hardly
+    // do (on a clean week the two alignments came 0.1% apart by absolute misses, 3% by squares).
+    const aligned = LAGS.map((l) => {
+        const filled = fill(fine, rows, l).intervals;
+        const at = filled.map((i, n) => n).filter((n) => filled[n].dollars >= OUTSIDE_DOLLARS);
+        if (at.length < 3) return null;
+        const r = reading(at.map((n) => filled[n].dollars), at.map((n) => filled[n].rise));
+        return { l, filled, kept: new Set(r.keep.map((i) => at[i])) };
+    });
     let lag = LAGS[0];
-    let best = Infinity;
-    for (const l of LAGS) {
-        const inside = fill(fine, rows, l).intervals.filter((i) => i.dollars >= OUTSIDE_DOLLARS);
-        if (inside.length < 3) continue;
-        const fit = robust(inside.map((i) => [i.dollars]), inside.map((i) => i.rise));
-        const miss = fit.sse / fit.keep.length;
-        if (miss < best) [best, lag] = [miss, l];
-    }
+    const common = aligned.every(Boolean) ? [...aligned[0].kept].filter((n) => aligned.every((a) => a.kept.has(n))) : [];
+    if (common.length >= 3) {
+        let best = Infinity;
+        for (const a of aligned) {
+            const { sse } = nnls(common.map((n) => [a.filled[n].dollars]), common.map((n) => a.filled[n].rise));
+            if (sse < best) [best, lag] = [sse, a.l];
+        }
+    } else lag = aligned.find(Boolean)?.l ?? LAGS[0];
 
     const { intervals, unpriced } = fill(raw, rows, lag);
     const inside = intervals.filter((i) => i.dollars >= OUTSIDE_DOLLARS);
-    if (inside.length < 3) return { ...base, enough: false, outside: raw.length };
-    const fit = robust(inside.map((i) => [i.dollars]), inside.map((i) => i.rise));
+    // The steps left out: with answers here, all of models without a list price (unpricedSteps), or with no work on
+    // this computer at all (outside: use elsewhere).
+    const unpricedSteps = intervals.filter((i) => i.dollars < OUTSIDE_DOLLARS && i.unpriced > 0).length;
+    if (inside.length < 3) {
+        // Why none can be fitted: unpriced when a price for those models would have made it enough.
+        const reason = unpricedSteps && inside.length + unpricedSteps >= 3 ? 'unpriced' : 'outside';
+        return { ...base, enough: false, usable: inside.length, reason, outside: intervals.length - inside.length - unpricedSteps, unpricedSteps };
+    }
+    const fit = fitSteps(inside.map((i) => i.dollars), inside.map((i) => i.rise));
+    if (fit.readings) return { ...base, enough: false, reason: 'ambiguous', lag, usable: inside.length, outside: intervals.length - inside.length - unpricedSteps, unpricedSteps, readings: fit.readings };
+    const ci0 = fit.band;
     const kept = fit.keep.map((n) => inside[n]);
     const y = kept.map((i) => i.rise);
-    const k0 = fit.b[0];
-    const ci0 = bootstrap(kept.map((i) => [i.dollars]), y)[0];
+    const k0 = fit.k;
 
     const spend = kept.reduce((s, i) => s + i.dollars, 0);
     const tokens = kept.reduce((s, i) => s + i.tokens, 0);
@@ -267,15 +386,19 @@ export function analyze(samples, rows, which, { step = STEP } = {}) {
     const kindShare = share(KINDS.map((k) => [k, (i) => i.kinds[k]]));
     const familyShare = share(FAMILIES.map((f) => [f, (i) => i.families[f]]));
 
+    // The weights of kinds and models: least squares (NNLS) on the kept steps, against the price of that work as it ran
+    // (its rise over its dollars), so that, spread by spend, they come to 1.00 together, and a plan counting every part as
+    // priced gives 1.00 each (against k0, an L1 fit, they would be off by the two fits' difference).
+    const kRef = y.reduce((s, v) => s + v, 0) / spend;
     const weights = (names, get, shares) => {
         const used = names.filter((n) => shares[n] > 0);
-        if (!used.length || k0 <= 0) return null;
+        if (!used.length || k0 <= 0 || kRef <= 0) return null;
         const X = kept.map((i) => used.map((n) => get(i, n)));
         const f = nnls(X, y);
         const ci = bootstrap(X, y);
         return {
             error: error(X, y, f.b),
-            weights: Object.fromEntries(used.map((n, c) => [n, { relative: f.b[c] / k0, low: ci[c][0] / k0, high: ci[c][1] / k0, share: shares[n], thin: shares[n] < THIN }])),
+            weights: Object.fromEntries(used.map((n, c) => [n, { relative: f.b[c] / kRef, low: ci[c][0] / kRef, high: ci[c][1] / kRef, share: shares[n], thin: shares[n] < THIN }])),
         };
     };
 
@@ -283,14 +406,16 @@ export function analyze(samples, rows, which, { step = STEP } = {}) {
         ...base,
         enough: true,
         lag,
+        usable: inside.length,
         kept: kept.length,
-        outside: intervals.length - inside.length,
+        outside: intervals.length - inside.length - unpricedSteps,
+        unpricedSteps,
         outliers: inside.length - kept.length,
         unpriced,
         from: kept[0].from,
         to: kept.at(-1).to,
         risen: y.reduce((s, v) => s + v, 0),
-        m0: { dollarsPerPercent: per(k0), low: per(ci0[1]), high: per(ci0[0]), error: fit.error },
+        m0: { dollarsPerPercent: per(k0), low: per(ci0[1]), high: per(ci0[0]), error: error(kept.map((i) => [i.dollars]), y, [k0]), sumsDollarsPerPercent: spend / y.reduce((s, v) => s + v, 0) },
         tokensPerPercent: k0 > 0 && spend ? tokens / spend / k0 : null,
         kinds: kept.length >= WEIGHT_STEPS ? weights(KINDS, (i, k) => i.kinds[k], kindShare) : null,
         families: kept.length >= WEIGHT_STEPS ? weights(FAMILIES, (i, f) => i.families[f], familyShare) : null,

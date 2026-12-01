@@ -282,7 +282,8 @@ test('statistics: tokens by kind, day, model and agent as the site counts them; 
     const shop = repository(join(w.root, 'shop'));
     const day1 = Date.parse('2026-11-20T10:00:00Z');
     const day2 = Date.parse('2026-11-21T15:30:00Z');
-    const opus = { input_tokens: 1000, cache_creation_input_tokens: 200, cache_read_input_tokens: 5000, output_tokens: 300 };
+    // As Claude Code writes it: with the speed of the call (else its cost notes fast_unknown: Opus 5.5 has a fast price).
+    const opus = { input_tokens: 1000, cache_creation_input_tokens: 200, cache_read_input_tokens: 5000, output_tokens: 300, speed: 'standard' };
     claudeSession(w, 'spent', {
         cwd: shop, steps: [
             // One answer in two blocks: one message, counted once.

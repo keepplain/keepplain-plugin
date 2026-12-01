@@ -141,7 +141,7 @@ import { continuationChain, continuationOf, leftBehind } from './lib/continuatio
 import { extractTaskKeys } from './lib/grouping.mjs';
 import { readSidecar } from './lib/sidecar.mjs';
 import { PRIVACY_LABELS } from './lib/privacy.mjs';
-import { checkText, decodeText, keep, privacyScan, privacySummary, sha256, terms } from './lib/privacy-settings.mjs';
+import { CHECK_MAX, checkText, decodeText, keep, privacyScan, privacySummary, sha256, terms } from './lib/privacy-settings.mjs';
 import { discardPrepared, PREPARED_TTL_MS, prepared, sweepPrepared, writePrepared } from './lib/prepared.mjs';
 import { agentTimes, gitChangeLines, pruneSnapshots, withGitLines } from './lib/snapshots.mjs';
 import { addedFolders, joinSubagents, largestSubagents, RUNNING_MS, SubagentLinks, slimLine } from './lib/slim.mjs';
@@ -2792,7 +2792,9 @@ async function privacyWords(action) {
  */
 async function privacyCheck() {
     if (!args.includes('--stdin')) throw new Failure('privacy check takes the text on stdin: privacy check --stdin.');
-    const checked = checkText(await readAll(process.stdin));
+    const text = await readAll(process.stdin);
+    if (text.length > CHECK_MAX) throw new Failure(`privacy check takes a text of at most ${CHECK_MAX} characters; this one has ${text.length}.`);
+    const checked = checkText(text);
     if (JSON_OUT) return emit(checked);
     console.log(checked.text);
     console.log(`\n${checked.found.length || checked.paths ? 'Hidden:' : 'Nothing to hide found: no keys, tokens or addresses it recognises, and none of your words.'}`);
@@ -2848,11 +2850,16 @@ function launch(cmd, cmdArgs, options = {}) {
     }
 }
 
+/**
+ * All of a stream as text. The bytes are joined before they are decoded: a chunk may end inside a character (Cyrillic
+ * is two bytes in UTF-8), which decoded on its own becomes U+FFFD. Decoded as a file written by hand is (decodeText): a
+ * BOM, or UTF-16 as PowerShell 5.1's Out-File and `>` write.
+ */
 async function readAll(stream) {
-    let text = '';
-    for await (const chunk of stream) text += chunk;
+    const chunks = [];
+    for await (const chunk of stream) chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
 
-    return text;
+    return decodeText(Buffer.concat(chunks));
 }
 
 function sleep(ms) {

@@ -26,7 +26,7 @@ const H = 3_600_000;
 // Two days in UTC: the days of stats.usage are asked in UTC.
 const DAY1 = Date.UTC(2026, 9, 10, 9);
 const DAY2 = Date.UTC(2026, 9, 11, 9);
-const [E, F] = ['e', 'f'].map((x) => `5e550000-0000-4000-8000-00000000000${x}`);
+const [E, F, G, K] = ['e', 'f', '1', '2'].map((x) => `5e550000-0000-4000-8000-00000000000${x}`);
 // A call's tokens: of its cache written, 50 for five minutes, 100 for an hour, 50 for a time it did not say.
 const USAGE = { input_tokens: 100, output_tokens: 50, cache_read_input_tokens: 1000, cache_creation_input_tokens: 200, cache_creation: { ephemeral_5m_input_tokens: 50, ephemeral_1h_input_tokens: 100 } };
 
@@ -36,10 +36,15 @@ function session(id, make) {
     mkdirSync(dir, { recursive: true });
     let n = 0;
     const base = (at) => ({ sessionId: id, cwd: work, uuid: `${id}-${n++}`, timestamp: new Date(at).toISOString() });
-    writeFileSync(join(dir, `${id}.jsonl`), make(base).map((l) => JSON.stringify(l)).join('\n') + '\n');
+    const lines = make(base);
+    writeFileSync(join(dir, `${id}.jsonl`), lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+
+    return lines;
 }
 const prompt = (base, at, text) => ({ ...base(at), type: 'user', message: { role: 'user', content: text } });
 const reply = (base, at, text, model = 'claude-opus-5-5') => ({ ...base(at), type: 'assistant', message: { id: `m-${at}`, role: 'assistant', model, content: [{ type: 'text', text }], usage: USAGE } });
+/** A reply with no tokens counted: the sessions it is in stay out of stats.usage. */
+const said = (base, at, text) => ({ ...base(at), type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text }] } });
 const call = (base, at, use, name, input) => ({ ...base(at), type: 'assistant', message: { id: `c-${at}`, role: 'assistant', content: [{ type: 'tool_use', id: use, name, input }] } });
 const result = (base, at, use, content, { error = false, write = null } = {}) => ({
     ...base(at), type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: use, content, ...(error ? { is_error: true } : {}) }] },
@@ -71,6 +76,22 @@ const ready = (async () => {
     ]);
     // F: a day later too, and a model with no price.
     session(F, (b) => [prompt(b, DAY1 + 2 * H, 'Hello there'), reply(b, DAY1 + 2 * H + 1000, 'Hi.'), prompt(b, DAY2, 'Again please'), reply(b, DAY2 + 1000, 'Hi.', 'acme-zeta-1')]);
+    // G, then K: an edit of G's second prompt in the Claude app. K starts with a copy of G's lines before it, and G's
+    // lines after them are the version the edit went back on (rewound in K). K writes the env file: its diff withheld.
+    const envFile = join(work, '.env');
+    const g = session(G, (b) => [prompt(b, DAY1 + 3 * H, 'Опиши деплой'), said(b, DAY1 + 3 * H + 1000, 'Описал.'), prompt(b, DAY1 + 3 * H + 2000, 'Добавь раздел про rsync'), said(b, DAY1 + 3 * H + 3000, 'Добавил раздел про rsync.')]);
+    session(K, (b) => [
+        ...g.slice(0, 2),
+        prompt(b, DAY1 + 4 * H, 'Добавь раздел про Docker'),
+        call(b, DAY1 + 4 * H + 1000, 'k1', 'Write', { file_path: envFile, content: 'DB_PASSWORD=Hunter2-not-shown\n' }),
+        result(b, DAY1 + 4 * H + 1100, 'k1', 'File created successfully', { write: { file: envFile, content: 'DB_PASSWORD=Hunter2-not-shown\n' } }),
+        // Two calls at once, answered as they finished: the Read made second first, then the Bash, which failed.
+        call(b, DAY1 + 4 * H + 1200, 'k2', 'Bash', { command: 'npm run deploy' }),
+        call(b, DAY1 + 4 * H + 1201, 'k3', 'Read', { file_path: join(work, 'deploy.md') }),
+        result(b, DAY1 + 4 * H + 1300, 'k3', '1→How to deploy'),
+        result(b, DAY1 + 4 * H + 1400, 'k2', 'deploy: permission denied', { error: true }),
+        said(b, DAY1 + 4 * H + 2000, 'Добавил раздел про Docker.'),
+    ]);
     mkdirSync(home, { recursive: true });
     writeFileSync(join(home, 'local.json'), JSON.stringify({ enabled: true }));
     await indexAll({ home, env });
@@ -142,6 +163,22 @@ test('sessions.changes with each diff; sessions.files with the files outside the
     assert.deepEqual([files.files.map((f) => f.path), files.outside.length], [['login.ts'], 1]);
     const { stats } = await app.ok('sessions.get', { id: E });
     assert.equal(files.files.length + files.outside.length, stats.files);
+});
+
+test('a file that may hold secrets: no diff, the reason, its content in no answer; what an edit went back on is found as such', { timeout: 120_000 }, async () => {
+    await ready;
+    const changes = await app.ok('sessions.changes', { id: K });
+    assert.deepEqual(changes.changes.map((c) => [c.path, c.diff, c.withheld]), [['.env', null, 'sensitive']]);
+    for (const answer of [changes, await app.ok('sessions.find', { id: K, query: 'DB_PASSWORD' }), await app.ok('sessions.calls', { id: K })]) assert.doesNotMatch(JSON.stringify(answer), /Hunter2/);
+    // G's lines after the copy are K's start, marked: the version the edit went back on.
+    const old = await app.ok('sessions.find', { id: K, query: 'RSYNC' });
+    assert.deepEqual(old.items.map((x) => [x.in, x.rewound]), [['prompt', true], ['reply', true]]);
+    // Each call with its own result, by the call's id: the failure is the Bash's, the Read's output is the Read's.
+    const calls = await app.ok('sessions.calls', { id: K });
+    assert.deepEqual(calls.items.slice(1).map((x) => [x.tool, x.failed, x.output_head]), [['Bash', true, 'deploy: permission denied'], ['Read', false, '1→How to deploy']]);
+    assert.deepEqual((await app.ok('sessions.calls', { id: K, failed: true })).items.map((x) => x.summary), ['npm run deploy']);
+    const own = await app.ok('sessions.find', { id: K, query: 'docker' });
+    assert.ok(own.items.length && own.items.every((x) => !x.rewound), JSON.stringify(own.items));
 });
 
 test('stats.usage: each kind of token with its cost, adding up to the whole; the sessions of each day', { timeout: 120_000 }, async () => {

@@ -146,6 +146,21 @@ test('the brief of a Codex session: the shell commands and which failed', async 
     assert.match(text, /\$keepplain:resume/);
 });
 
+test('the brief: commands run together, answered as they finished, each with its own failure', async () => {
+    // Two commands at once; the quick one answers first, the one made first fails after it.
+    const dir = mkdtempSync(join(tmpdir(), 'kp-brief-'));
+    const at = (n) => ({ sessionId: 's2', cwd: '/nowhere', uuid: `u${n}`, timestamp: new Date(Date.UTC(2026, 10, 2, 9, 0, n)).toISOString() });
+    const lines = [
+        { ...at(0), type: 'user', message: { role: 'user', content: 'Run the tests and show me the status' } },
+        { ...at(1), type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_test', name: 'Bash', input: { command: 'npm test' } }, { type: 'tool_use', id: 'toolu_status', name: 'Bash', input: { command: 'git status' } }] } },
+        { ...at(2), type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_status', content: 'On branch main' }] } },
+        { ...at(3), type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_test', content: '2 tests failed', is_error: true }] } },
+    ];
+    writeFileSync(join(dir, 's2.jsonl'), lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+    const { commands } = await buildBrief({ agent: 'claude-code', id: 's2', path: join(dir, 's2.jsonl'), cwd: '/nowhere/that/exists' });
+    assert.deepEqual(commands.map((c) => [c.command, c.failed]), [['npm test', true], ['git status', false]]);
+});
+
 test('the briefs of Pi and Cursor sessions', async () => {
     const pi = await buildBrief({ agent: 'pi', id: 'p1', path: join(fixtures, 'pi.jsonl') });
     assert.match(pi.text, /## Task\n\nAdd rate limiting/);
