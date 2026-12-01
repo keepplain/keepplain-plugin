@@ -25,6 +25,7 @@ import { pairCalls } from '../lib/turns.mjs';
 import { isShellCall, outsideChange, shellCommand } from './changes.mjs';
 import { chooseTask, groupTasks, taskChoices, withdrawChoice } from './tasks.mjs';
 import { isMessage, isPrompt, sameBlock, transcriptStats } from './viewer.mjs';
+import { firstPromptLine, promptLine } from './titles.mjs';
 import { priceTable, usageCost } from './pricing.mjs';
 import { sentSession } from '../lib/build-state.mjs';
 import { sentStateOf } from './serve-builds.mjs';
@@ -44,7 +45,6 @@ async function load() {
 }
 
 const iso = (ms) => (ms === null || ms === undefined ? null : new Date(ms).toISOString());
-const firstLine = (text) => String(text ?? '').split('\n').map((l) => l.trim()).find(Boolean)?.slice(0, 120) ?? '';
 export const agentName = (id) => AGENTS[id]?.name ?? id;
 
 /** Turns given in one answer of sessions.turns at most, by default, and a run of tool turns let past that. */
@@ -246,7 +246,7 @@ const SORTS = { active: AT, started: 'coalesce(started_at, source_mtime)', promp
  */
 function holds(row, cat, query) {
     const project = row.project ? cat.projects.get(row.project) : null;
-    const said = [row.title, firstLine(row.first_prompt), row.prompt_title, row.task ? cat.tasks.get(row.task) : null, project?.name, project?.root];
+    const said = [row.title, firstPromptLine(row.first_prompt), row.prompt_title, row.task ? cat.tasks.get(row.task) : null, project?.name, project?.root];
 
     return said.some((text) => text && String(text).toLocaleLowerCase().includes(query));
 }
@@ -288,7 +288,7 @@ function withCounts(db, items) {
 function sessionItem(row, cat) {
     return {
         id: row.id, agent: row.agent, agent_name: agentName(row.agent),
-        title: visible(row.title || firstLine(row.first_prompt)) || null, title_from: row.title ? 'agent' : row.first_prompt ? row.first_from ?? 'prompt' : null,
+        title: visible(row.title || firstPromptLine(row.first_prompt)) || null, title_from: row.title ? 'agent' : row.first_prompt ? row.first_from ?? 'prompt' : null,
         // The name from the person's words, kept at the index's reading (titles.mjs).
         first_prompt_title: row.prompt_title ?? null,
         // Beside files_changed (in its folders: withCounts), the files it changed outside them, counted at its reading.
@@ -313,7 +313,7 @@ function startedBy(row) {
     const title = cut < 0 ? named : named.slice(0, cut);
     const prompt = cut < 0 ? '' : named.slice(cut + 1);
 
-    return { kind: row.parent_kind, id: row.parent ?? null, title: row.parent ? visible(title || firstLine(prompt)) || null : null, cursor: row.parent ? row.parent_cursor ?? null : null };
+    return { kind: row.parent_kind, id: row.parent ?? null, title: row.parent ? visible(title || firstPromptLine(prompt)) || null : null, cursor: row.parent ? row.parent_cursor ?? null : null };
 }
 
 const TASK = `select t.id, t.project, t.title, t.created_at, t.updated_at, count(s.id) as sessions, group_concat(distinct s.agent) as agents,
@@ -689,13 +689,15 @@ export const INDEX_METHODS = {
             const turns = engine.turnsOf(db, id);
             // The viewer's head and list of prompts, over the whole session (viewer.mjs: the site's transcriptHtml.ts): the
             // person's prompts numbered, and where they came the messages other sessions sent, numbered apart, by whose.
-            // With subagents, its calls and files are the whole session's (sub_stats, counted when it was read).
+            // With subagents, its calls and files are the whole session's (sub_stats, counted when it was read). A prompt is
+            // shown by what it is about (titles.mjs, promptLine: the person's words, not a reply's comment and quote nor
+            // Codex's frame; changed 1.12.2026, its first line was shown); a message by its first line, the sender's words.
             const counted = { ...transcriptStats(turns), ...(row.sub_stats ? JSON.parse(row.sub_stats) : {}) };
             const stats = { ...counted, started_at: iso(counted.started_at), ended_at: iso(counted.ended_at) };
             const prompts = [];
             let [n, m] = [0, 0];
             turns.forEach((t, cursor) => {
-                if (isPrompt(t)) prompts.push({ kind: 'prompt', cursor, n: ++n, text: gist(t.text, 90) });
+                if (isPrompt(t)) prompts.push({ kind: 'prompt', cursor, n: ++n, text: gist(promptLine(t.text), 90) });
                 else if (isMessage(t)) prompts.push({ kind: 'message', cursor, m: ++m, from: visible(t.origin.name ?? '') || null, text: gist(t.text, 90) });
             });
 
@@ -1262,7 +1264,7 @@ function subagentHeads(s, db, id) {
     return { subagents: { subagents, workflows } };
 }
 
-/** A prompt's first line, as the viewer's list of prompts has it (transcriptHtml.ts, gist). */
+/** A turn's first line, as the viewer's list of prompts has it (transcriptHtml.ts, gist), cut at $max with "…". */
 function gist(value, max) {
     const line = (String(value ?? '').split('\n').find((l) => l.trim() !== '') ?? '').trim().replace(/`/g, '').replace(/\s+/g, ' ');
 

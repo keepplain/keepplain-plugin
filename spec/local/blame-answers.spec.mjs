@@ -165,8 +165,9 @@ const ready = (async () => {
     // D at work in C's first interval: its turns name a file whose name ends the same, and an import of another hill.js.
     session(D, [{ at: T0 + 1 * H + 5000, prompt: ASK_OTHER, say: 'The tiles are in src/throne-hill.js; it does import { area } from \'./hill.js\'.' }]);
 
-    // E, titled; F's request is E's message, its tag naming E by its id alone; F edits the note's title line.
-    session(E, [{ at: T0 + 6 * H, prompt: TITLE_S, say: 'Planned.' }]);
+    // E, titled by its first prompt, a reply to a quote (the Claude app's): its title is the person's words, not the
+    // comment; F's request is E's message, its tag naming E by its id alone; F edits the note's title line.
+    session(E, [{ at: T0 + 6 * H, prompt: `<!-- reply -->\n> Plan the release notes first\n\n${TITLE_S}`, say: 'Planned.' }]);
     const title = edit('note.md', 1, ['-# Note', '+# Note, renamed'], ['# Note, renamed', 'Label: done by hand']);
     session(F, [{ at: T0 + 6.5 * H, prompt: `<cross-session-message from="local_aa" from-session="${E}">${ASK_FROM}</cross-session-message>`, calls: [title] }]);
 

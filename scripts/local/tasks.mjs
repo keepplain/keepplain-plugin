@@ -20,6 +20,7 @@
  * they leave is asked again.
  */
 import { GROUPING_CONFIG, decide, scoreTask } from '../lib/grouping.mjs';
+import { promptLine } from './titles.mjs';
 
 const DAY = 86_400_000;
 
@@ -135,11 +136,11 @@ const parseSignals = (text) => {
     }
 };
 
-/** A new task's name: the agent's name for its first session, its task number, else the first prompt's first line. */
+/** A new task's name: the agent's name for its first session, its task number, else what its first prompt is about (titles.mjs). */
 function taskTitle(s, sig) {
     if (s.title) return s.title;
     if (sig.keys?.length) return sig.keys[0];
-    const first = String(s.first_prompt ?? '').split('\n').map((line) => line.trim()).find(Boolean) ?? '';
+    const first = promptLine(s.first_prompt);
 
     return first.length > 90 ? `${first.slice(0, 89)}…` : first || 'Untitled session';
 }

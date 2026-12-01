@@ -22,6 +22,7 @@ import { sessionPath } from '../lib/sessions.mjs';
 import { projectKeys } from './memory-store.mjs';
 import { readable, WITHHELD } from './safety.mjs';
 import { unpackTurns } from './store.mjs';
+import { firstPromptLine } from './titles.mjs';
 import { isRequest } from './viewer.mjs';
 import { ftsQuery, queryWords, stem } from './words.mjs';
 
@@ -50,7 +51,7 @@ function catalog(db) {
     for (const s of sessions) {
         if (s.task && tasks.has(s.task)) continue;
         s.task = `t-${s.id}`;
-        if (!tasks.has(s.task)) tasks.set(s.task, { id: s.task, project: s.project, title: s.title || firstLine(s.first_prompt) || 'Untitled session', updated_at: s.at });
+        if (!tasks.has(s.task)) tasks.set(s.task, { id: s.task, project: s.project, title: s.title || firstPromptLine(s.first_prompt) || 'Untitled session', updated_at: s.at });
     }
     const value = { byRowid, byId, tasks };
     catalogs.set(db, { version, value });
@@ -395,7 +396,7 @@ export function subagentName(head) {
 }
 
 /** A session's title as a search names it, on its card and beside a file it changed: the agent's name for it, else its first prompt's first line. */
-const sessionTitleOf = (s, show = readable) => show(s.title || firstLine(s.first_prompt));
+const sessionTitleOf = (s, show = readable) => show(s.title || firstPromptLine(s.first_prompt));
 
 /** Subagent $agent of session $session by its name (subagentName over its head, as an excerpt gives it), or its id. */
 function subagentNamed(db, session, agent, show = readable) {
@@ -488,8 +489,6 @@ function whose(turn) {
     return { ...from, ...(turn.pasted?.length ? { pasted: turn.pasted } : {}) };
 }
 
-const firstLine = (text) => String(text ?? '').split('\n').map((l) => l.trim()).find(Boolean)?.slice(0, 120) ?? '';
-
 /**
  * A task's work-memory card, built without a model from what the index already holds (plan, section 2): the person's
  * goal and last requests, what is verified (files and commits changed, the last session's failed commands, the memory
@@ -577,7 +576,7 @@ export function context(db, taskId, { budget = 12000, cursor = 0, memory = null 
         }
         excerpts.sort((a, b) => a.cursor - b.cursor);
 
-        return { session_id: s.id, title: readable(s.title || firstLine(s.first_prompt)), agent: s.agent, url: null, synced_at: new Date(s.indexed_at).toISOString(),
+        return { session_id: s.id, title: readable(s.title || firstPromptLine(s.first_prompt)), agent: s.agent, url: null, synced_at: new Date(s.indexed_at).toISOString(),
             state: 'finished_or_unknown', source_available: turns.length > 0, source_trimmed: false, excerpted: true, turn_count: turns.length, excerpts };
     });
 
@@ -689,7 +688,7 @@ export function blameAnswer(db, body, { show = readable } = {}) {
                 // Beyond the site's answer: a subagent made the change (its id), the change's marks (changesBehind), and
                 // the person's request it answered ({cursor, text}, as search gives it).
                 const marks = Object.fromEntries(['subagent', 'basis', 'before', 'unconfirmed'].filter((k) => change[k]).map((k) => [k, change[k]]));
-                return { id, agent: s.agent, agents: [s.agent], title: show(s.title || firstLine(s.first_prompt)), url: null, own: Boolean(change.own), found_by: change.found_by, at: new Date(s.at).toISOString(), cursor: change.cursor, request: change.request, ...marks };
+                return { id, agent: s.agent, agents: [s.agent], title: show(s.title || firstPromptLine(s.first_prompt)), url: null, own: Boolean(change.own), found_by: change.found_by, at: new Date(s.at).toISOString(), cursor: change.cursor, request: change.request, ...marks };
             });
         commits[sha] = { sessions, closed: [], none: sessions.length ? null : c.agent_sessions?.length ? 'not_sent' : 'not_found' };
     }

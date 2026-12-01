@@ -49,6 +49,7 @@ import { commandFolders, commandWrites, gitPath, isShellCall, QUIET_MS, requestB
 import { REWORK_DAYS, subagentName, subagentOf, turnsOf } from './memory.mjs';
 import { readable } from './safety.mjs';
 import { unpackJson } from './store.mjs';
+import { firstPromptLine } from './titles.mjs';
 import { BUCKET } from './usage-hours.mjs';
 import { isMessage, isPrompt } from './viewer.mjs';
 
@@ -273,6 +274,12 @@ function saidBefore(turns, from, to, show) {
     return null;
 }
 
+/** A session's name as the lists give it (a row with title, first_prompt): its agent's, else what its first prompt is about. */
+const sessionNamed = (s) => (s ? s.title || firstPromptLine(s.first_prompt) : '');
+
+/** A session's parent ({id, title, first_prompt}) as requestOf takes it: {id, title}, or null. */
+const namedParent = (p) => (p ? { id: p.id, title: sessionNamed(p) } : null);
+
 /**
  * The request an edit answered: {cursor, text, at, from: person|session, prompt (its number among the person's) or
  * message}. A message of another session's says whose: by (its name), by_id (its address, local_…), by_session (its
@@ -414,7 +421,7 @@ export function blameEdits(db, result, context, { show = readable, keepFrom = nu
                 : active.some(({ cursor }) => kept.text(cursor).includes(folder.toLowerCase())) ? 'folder' : null;
             // Each call from the folder it starts in (a cd of an earlier call carries).
             const wrote = active.filter(({ t, cursor }) => isShellCall(t) && otherWrites(shellCommand(t), row.value, root, kept.folders().get(cursor) ?? s.cwd) === 'writes').at(-1) ?? null;
-            found.push({ id: s.id, agent: s.agent, title: s.title || String(s.first_prompt ?? '').split('\n').find((l) => l.trim())?.trim().slice(0, 120) || null, names, writes: Boolean(wrote), command: wrote ? wrote.cursor : null, cwd: s.cwd ?? null });
+            found.push({ id: s.id, agent: s.agent, title: sessionNamed(s) || null, names, writes: Boolean(wrote), command: wrote ? wrote.cursor : null, cwd: s.cwd ?? null });
         }
         // Those whose turns name the file first, then the working tree's folder.
         const rank = { path: 0, folder: 1 };
@@ -844,12 +851,12 @@ function describe(db, e, key, foundBy, show) {
     const said = row.by === 'human' ? null : row.agent && e.subCursor !== undefined ? saidBefore(e.subTurns, -1, e.subCursor, show) ?? saidBefore(turns, row.request_cursor ?? -1, row.cursor, show) : saidBefore(turns, row.request_cursor ?? -1, row.cursor, show);
 
     return {
-        key, session: row.session, agent: row.session_agent, title: show(row.title || String(row.first_prompt ?? '').split('\n').find((l) => l.trim())?.trim().slice(0, 120) || '') || null,
+        key, session: row.session, agent: row.session_agent, title: show(sessionNamed(row)) || null,
         cursor: row.cursor, ...(row.agent ? { subagent: { id: row.agent, name: show(subagentName(e.head ?? {})), cursor: e.subCursor ?? null } } : {}),
         path: row.value, op: row.op, at: row.turn_at === null ? null : new Date(row.turn_at * 1000).toISOString(), own: Boolean(row.own),
         found_by: foundBy,
-        request: requestOf(row, turns, show, db.query("select p.id, coalesce(p.title, p.first_prompt) as title from sessions s join sessions p on p.id = s.parent where s.id = ?").get(row.session),
-            (id) => db.query('select coalesce(title, first_prompt) as title from sessions where id = ?').get(id)?.title ?? null), then: row.by === 'human' ? null : thenOf(row, turns, show), prompts: turns.filter(isPrompt).length, said,
+        request: requestOf(row, turns, show, namedParent(db.query('select p.id, p.title, p.first_prompt from sessions s join sessions p on p.id = s.parent where s.id = ?').get(row.session)),
+            (id) => sessionNamed(db.query('select title, first_prompt from sessions where id = ?').get(id)) || null), then: row.by === 'human' ? null : thenOf(row, turns, show), prompts: turns.filter(isPrompt).length, said,
         // What the git snapshots saw (tree_changes): who changed it, in which interval, and the command of the agent's
         // there that names the file, when one does.
         ...(row.tree ? { by: row.by === 'human' ? 'person' : 'agent', between: { from: iso(row.from_at), to: iso(row.at) }, ...(row.by === 'agent' ? { command: commandOf(db, turns, row, show) } : {}), subagents: subagentsDuring(db, row, show), ...(row.seen_in ? { seen_in: row.seen_in } : {}) } : {}),

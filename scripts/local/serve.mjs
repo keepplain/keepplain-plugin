@@ -174,7 +174,8 @@
  *   (sessions.list, its trees too): first_prompt_title, the first line of the person's prompts that says something, the
  *   person's own words, never a summary: of the first prompt, else the next one's (changed 1.12.2026, schema 24: only the
  *   first was looked at); not "[image]" and the like (what brackets hold is left out), not a /command, not one word, not
- *   a bare link, cut at 120 characters; not the frame around the person's words (Codex's IDE context and the files
+ *   a bare link, not files named alone ("@notes.md": Claude Code's mention of a file it attaches; changed 1.12.2026), cut
+ *   at 120 characters; not the frame around the person's words (Codex's IDE context and the files
  *   mentioned or pasted: the request after "## My request:"; a KeepPlain handoff brief: its task; the Claude app's reply
  *   to a quote: the comment and the quoted lines). null when no prompt has such a line, or when the session's first
  *   message was not the person's: another session's, a scheduled run's, or that of the agent or program that started it
@@ -184,9 +185,11 @@
  *   sessions.files lists them in outside. Their sum is the count the session's head shows. tokens: what its usage
  *   counted, subagents' with it (sessions.get's tokens.total).
  *   agent: claude-code, codex, cursor, pi, antigravity or a reader's id; agent_name to show. title: the agent's own name
- *   for the session (title_from agent), else the viewer's title: the first line of its first prompt (prompt; a stop
- *   before it is none), in a session another one ran the first message it was sent (message), else a scheduled task's
- *   "Scheduled run · <name>" (scheduled). at: its last activity, what lists are ordered by. turns: how many turns it has
+ *   for the session (title_from agent), else the viewer's title: what its first prompt is about in one line (prompt; a
+ *   stop before it is none), in a session another one ran the first message it was sent (message), else a scheduled
+ *   task's "Scheduled run · <name>" (scheduled). That line, as a prompt's in sessions.get (changed 1.12.2026: its first
+ *   line, a reply's "<!-- reply -->" too): the line first_prompt_title takes, without the frame; where no line says
+ *   something, the first line of the person's words ("ok", "/compact"), else of the quote they replied to; cut at 120. at: its last activity, what lists are ordered by. turns: how many turns it has
  *   (prompts, replies, tool calls, results, changed files); prompts: how many of them are the person's prompts, and
  *   messages how many other sessions sent (the stats of sessions.get). task_link, how it came into its task: new (it began it), score (it shared enough with it),
  *   continues / fork (it continues or forks a session of it), subagent (a subagent its session ran: started_by kind
@@ -347,7 +350,7 @@
  *   first and moves the rest down by one; total says how many there are. New 1.12.2026: sort, what the list is ordered
  *   by, the most first: active (its last activity, at: the default, as before), started (when it began), prompts (how
  *   many prompts of the person's); ties by at. query: the sessions whose title as the list shows it (title, its first
- *   prompt's first line, first_prompt_title), task's title, or project's name or folder holds it, any case of any
+ *   prompt's line as title has it, first_prompt_title), task's title, or project's name or folder holds it, any case of any
  *   letters; limit and offset page what it takes. total: how many sessions the other filters take; found: how many of
  *   them the query takes too (total without one): "found of total".
  * sessions.list {…the same, tree: true} → {sessions: [Tree], total, found}. Each session under the one that started it,
@@ -369,8 +372,9 @@
  *   whole session: stats as the site's transcriptStats counts them (prompts the person's, messages those other sessions
  *   sent); redacted, how many values the privacy check replaced and home folders it shortened when the session was
  *   indexed (the viewer's line "N values replaced with [REDACTED]"); prompts, the list to jump by, as the site's
- *   renderTranscriptToc has it: in the session's order, each prompt of the person's with its first line (up to 90
- *   characters), its turn and its number (n: the prompt of the Turn at cursor, its anchor kt-p-<n>), and where they came
+ *   renderTranscriptToc has it: in the session's order, each prompt of the person's with what it is about in one line
+ *   (SessionItem's title rule: not a reply's comment and quote nor Codex's frame; changed 1.12.2026, its first line was
+ *   given; up to 90 characters, "…" past them), its turn and its number (n: the prompt of the Turn at cursor, its anchor kt-p-<n>), and where they came
  *   the messages other sessions sent, not numbered among the prompts: m, the message of the Turn at cursor (its anchor
  *   kt-m-<m>), from, the sending session's name (drawn "Session · <from>", or "Session" without one). stats.prompts is
  *   how many prompts, stats.messages how many messages; total, how many turns there are. The turns come apart: sessions.turns. -32002 for an unknown id.

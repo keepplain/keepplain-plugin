@@ -146,6 +146,22 @@ test('the brief of a Codex session: the shell commands and which failed', async 
     assert.match(text, /\$keepplain:resume/);
 });
 
+test('the brief of a Codex session: the person\'s words, not the AGENTS.md instructions nor the IDE context around them', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kp-brief-'));
+    const user = (...texts) => ({ type: 'response_item', payload: { type: 'message', role: 'user', content: texts.map((text) => ({ type: 'input_text', text })) } });
+    const lines = [
+        { type: 'session_meta', payload: { id: 't2', cwd: '/w' } },
+        user('# AGENTS.md instructions for /w\n\n<INSTRUCTIONS>\nUse pnpm, never npm.\n</INSTRUCTIONS>', '<environment_context>\n  <cwd>/w</cwd>\n</environment_context>'),
+        user('# Context from my IDE setup:\n\n## Active file: src/cart.ts\n\n## Open tabs:\n- cart.ts: src/cart.ts\n\n## My request for Codex:\nMake the totals update live'),
+        user('# Files mentioned by the user:\n\n## shot.png: /w/shot.png\n\n## My request:\nNow match this screenshot'),
+    ];
+    writeFileSync(join(dir, 't2.jsonl'), lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+    const { text, prompts } = await buildBrief({ agent: 'codex', id: 't2', path: join(dir, 't2.jsonl'), cwd: '/nowhere/that/exists' });
+    assert.deepEqual(prompts, ['Make the totals update live', 'Now match this screenshot']);
+    assert.match(text, /## Task\n\nMake the totals update live\n/);
+    assert.doesNotMatch(text, /AGENTS\.md|Context from my IDE|Files mentioned/);
+});
+
 test('the brief: commands run together, answered as they finished, each with its own failure', async () => {
     // Two commands at once; the quick one answers first, the one made first fails after it.
     const dir = mkdtempSync(join(tmpdir(), 'kp-brief-'));

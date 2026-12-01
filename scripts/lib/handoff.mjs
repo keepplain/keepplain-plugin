@@ -24,7 +24,7 @@ import { cursorPrompt } from './cursor.mjs';
 import { piPrompt } from './pi.mjs';
 import { isCodexPrompt, promptText, transcriptStream } from './session.mjs';
 import { slimLine } from './slim.mjs';
-import { pairCalls, transcriptTurns } from './turns.mjs';
+import { pairCalls, personRequest, transcriptTurns } from './turns.mjs';
 
 /** The percent of a window past which the handoff is offered. */
 export const DEFAULT_THRESHOLD = 90;
@@ -394,7 +394,10 @@ export async function buildBrief({ agent, id, path, cwd = null, env = process.en
             }
             if (!d || typeof d !== 'object') continue;
             folder ??= (typeof d.cwd === 'string' && d.cwd) || (typeof d.payload?.cwd === 'string' ? d.payload.cwd : null);
-            const typed = rawPrompt(d);
+            // The person's words, without the frame their agent put around them (personRequest: Codex's IDE context and
+            // files, its AGENTS.md instructions; changed 1.12.2026, the brief's task was that frame).
+            const raw = rawPrompt(d);
+            const typed = raw ? personRequest(raw) : raw;
             if (typed && !/^<(command-name|command-message)>/.test(typed.trim()) && !typed.trim().startsWith('<local-command')) {
                 const text = oneLine(typed);
                 if (text && !text.startsWith('[')) {

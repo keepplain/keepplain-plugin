@@ -20,6 +20,7 @@ import { required } from '../lib/programs.mjs';
 import { keepCutoff } from './cli.mjs';
 import { RpcError } from './rpc.mjs';
 import { visible } from './safety.mjs';
+import { firstPromptLine } from './titles.mjs';
 import { agentName, catalog, changeTurns, index, indexState, outsideChange, runView } from './serve-index.mjs';
 import { agentOfSession, sessionPath } from '../lib/sessions.mjs';
 
@@ -402,7 +403,7 @@ export const BLAME_METHODS = {
                 const sessions = sessionsOf.all(f.path, f.project);
                 out.push({
                     path: f.path, project, file: dir ? join(dir, f.path) : null, at: iso(f.at), edits: f.edits, by_command: f.commands ?? 0, additions: f.additions ?? 0, deletions: f.deletions ?? 0,
-                    sessions: sessions.slice(0, RECENT_SESSIONS).map((r) => ({ id: r.id, agent: r.agent, agent_name: agentName(r.agent), title: visible(r.title || String(r.first_prompt ?? '').split('\n').find((l) => l.trim())?.trim().slice(0, 120) || '') || null, at: iso(r.at) })),
+                    sessions: sessions.slice(0, RECENT_SESSIONS).map((r) => ({ id: r.id, agent: r.agent, agent_name: agentName(r.agent), title: visible(r.title || firstPromptLine(r.first_prompt)) || null, at: iso(r.at) })),
                     more: Math.max(0, sessions.length - RECENT_SESSIONS), agents: [...new Set(sessions.map((r) => r.agent))],
                     uncommitted: changed ? changed.has(f.path) : null,
                 });
