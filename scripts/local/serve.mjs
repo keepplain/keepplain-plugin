@@ -370,7 +370,7 @@
  *   with children 3 and nested 1 under a filter has two more that the filters did not take. A session whose parent is
  *   not in the index is the top of its tree, started_by.id null. Without tree (or false) the list is flat as above,
  *   each session with started_by and children. Changed 28.11.2026: tree is new.
- * sessions.get {id} → {session: SessionItem & {continues: id|null, fork_of: id|null}, stats: {prompts, messages,
+ * sessions.get {id} → {session: SessionItem & {continues: id|null, fork_of: id|null, source_present: bool|null}, stats: {prompts, messages,
  *   replies, calls, files, started_at, ended_at}, redacted: {values, home_paths}, prompts: [{kind: "prompt", cursor, n,
  *   text} | {kind: "message", cursor, m, from: name|null, text}], total}. What the viewer shows above the turns, of the
  *   whole session: stats as the site's transcriptStats counts them (prompts the person's, messages those other sessions
@@ -390,6 +390,16 @@
  *   session.continues is this one) or a fork (fork_of), the oldest first; with session.continues and fork_of, the head's
  *   "continued from … / continued in …". tokens: {total, subagents} (new 28.11.2026): its tokens as stats.usage counts
  *   them, and the part its subagents spent.
+ *   session.source_present (new 2.12.2026), for "continue it in its agent": whether the session's own file is, at this
+ *   answer, where its agent keeps it, and is a file (the path is not given). An agent removes its files on its own
+ *   (Claude Code those older than cleanupPeriodDays, 30 days unless set; `claude --resume <id>` then finds no
+ *   conversation), and the index keeps sessions longer. true or false for Claude Code and Pi (the file the index read,
+ *   or, gone, the same session's file elsewhere where the agent keeps it: a Claude Code session in two project folders
+ *   is there while either is) and Codex (the rollout, a compressed .zst too). null where the program cannot tell: a
+ *   Codex thread only in archived_sessions; Cursor and Antigravity (the index reads a transcript the agent writes
+ *   beside the conversation, and the agent goes on from its own store); the agents read through a reader (the index's
+ *   file is the program's own copy). false: the agent no longer has it; null, as without the field (an older program):
+ *   not known.
  *   subagents: Subagents (new 29.11.2026): a Claude Code session's subagents and workflow runs, to draw it as the site
  *   does (see Subagents below). With them stats.calls and stats.files are the whole session's (its own and its
  *   subagents', a file both changed once) and stats has subagents (how many), subagent_calls and subagent_files (their

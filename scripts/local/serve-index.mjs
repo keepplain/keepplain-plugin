@@ -13,7 +13,7 @@
  */
 import { spawn } from 'node:child_process';
 import { existsSync, statSync } from 'node:fs';
-import { basename } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { AGENTS } from '../lib/agent.mjs';
 import { selfCommand } from '../lib/runtime.mjs';
 import { startDetached } from '../lib/detached.mjs';
@@ -22,6 +22,9 @@ import { RpcError, WAY } from './rpc.mjs';
 import { visible } from './safety.mjs';
 import { dbPath, indexStateOf, NewerStore, openStore, ranOf, speedIndexes, stillOurs, unpackJson, upgradeOf } from './store.mjs';
 import { pairCalls } from '../lib/turns.mjs';
+import { codexHome, configDir, findRollout, findTranscript } from '../lib/session.mjs';
+import { findPiSession } from '../lib/pi.mjs';
+import { samePlace } from '../lib/paths.mjs';
 import { isShellCall, outsideChange, shellCommand } from './changes.mjs';
 import { chooseTask, groupTasks, taskChoices, withdrawChoice } from './tasks.mjs';
 import { isMessage, isPrompt, sameBlock, transcriptStats } from './viewer.mjs';
@@ -305,6 +308,48 @@ function sessionNames(row) {
         // The name from the person's words, kept at the index's reading (titles.mjs).
         first_prompt_title: startedByOther(row) ? null : row.prompt_title ?? null,
     };
+}
+
+/** Whether $path is a file now (not a folder in its place, not gone). */
+function isFileNow(path) {
+    try {
+        return typeof path === 'string' && statSync(path).isFile();
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * Whether the session's own file is where its agent keeps it at this moment, for "continue it in its agent"
+ * (sessions.get's session.source_present): true, false, or null where the program cannot tell. Asked at the answer,
+ * not kept in the index: an agent removes its files on its own (Claude Code those older than cleanupPeriodDays, 30
+ * days unless set), and the index keeps sessions longer.
+ *   claude-code, pi: the file the index read; gone, the same session's file elsewhere where the agent keeps it (a
+ *     Claude Code session in two project folders, the index reading the larger: lib/session.mjs, findTranscript).
+ *   codex: the rollout the index read, or the thread's file found as lib/session.mjs finds it (compressed .zst too:
+ *     Codex unpacks it to go on with it). Only in archived_sessions: null, the file is there and whether Codex takes
+ *     a thread up from there is not known here.
+ *   cursor, antigravity: null. The index reads a transcript the agent writes beside the conversation; the agent goes
+ *     on from its own store (Cursor's database, Antigravity's conversations), which the program does not read.
+ *   agents read through a reader (lib/readers): null. The index's file is the program's own copy, and the agent's own
+ *     is known only by asking the reader again (some of them through the agent's command).
+ */
+function sourcePresent(row, env) {
+    const there = (path) => (isFileNow(path) ? path : null);
+    try {
+        if (row.agent === 'claude-code') return Boolean(there(row.path) ?? there(findTranscript(row.id, configDir(env))));
+        if (row.agent === 'pi') return Boolean(there(row.path) ?? there(findPiSession(row.id, env)));
+        if (row.agent === 'codex') {
+            const found = there(row.path) ?? there(findRollout(row.id, codexHome(env)));
+            if (!found) return false;
+
+            return samePlace(dirname(found), join(codexHome(env), 'archived_sessions')) ? null : true;
+        }
+    } catch {
+        // a folder that cannot be looked at: not known
+    }
+
+    return null;
 }
 
 /** A session as the lists give it (SessionItem in serve.mjs). */
@@ -705,7 +750,7 @@ export const INDEX_METHODS = {
             const id = string(p, 'id', { required: true });
             const db = await index(s);
             const cat = await catalog(s, db);
-            const row = db.query(`select ${SESSION}, continues, fork_of, redacted, home_paths, sub_stats from sessions where id = ?`).get(id);
+            const row = db.query(`select ${SESSION}, path, continues, fork_of, redacted, home_paths, sub_stats from sessions where id = ?`).get(id);
             if (!row) throw new RpcError(-32002, `There is no session ${id} in the index.`, { id });
             const turns = engine.turnsOf(db, id);
             // The viewer's head and list of prompts, over the whole session (viewer.mjs: the site's transcriptHtml.ts): the
@@ -732,7 +777,8 @@ export const INDEX_METHODS = {
                 .map((r) => ({ ...sessionItem(r, cat), how: r.continues === id ? 'continues' : 'fork' }));
 
             return {
-                session: { ...sessionItem(row, cat), continues: row.continues ?? null, fork_of: row.fork_of ?? null },
+                // Whether its agent still has its file, to go on with it there (sourcePresent): asked now, the path not given.
+                session: { ...sessionItem(row, cat), continues: row.continues ?? null, fork_of: row.fork_of ?? null, source_present: sourcePresent(row, s.env) },
                 stats, redacted: { values: row.redacted ?? 0, home_paths: row.home_paths ?? 0 }, prompts, total: turns.length,
                 parent: parent ? sessionItem(parent, cat) : null, children, continued_by: continuedBy,
                 // Its tokens as stats.usage counts them, and the part its subagents spent (no price: stats.usage has it).
