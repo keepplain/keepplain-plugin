@@ -407,16 +407,28 @@ const norm = (text) => String(text ?? '').toLowerCase().replace(/\s+/gu, ' ').tr
  * a quote stored "as the agent said it" becomes "verified" when it is found in the person's words in the session,
  * "others_said" when it is found only in the rest of its text (another session's message, a subagent's report, a paste,
  * the agent), "not_found" when it is not, and is bound to the turn it is in. $turns are the session's turns as the
- * index holds them (readable text), read at $indexedAt (the index's sessions.indexed_at).
+ * index holds them (readable text), read at $indexedAt (the index's sessions.indexed_at); $readAt is when that reading
+ * of the session's file began (a caller that names none gives the session's text as it is now).
+ * A reading says the words are not the person's, or not there, only when it began after the record was proposed
+ * (memory_evidence.at): the person said them before the agent called remember, so such a reading has them if the
+ * session does. One that began earlier cannot have what was said after it: it can find the quote in the person's words
+ * (verified), and otherwise says nothing, the quote left "as the agent said it" for the reading that follows. Record 23
+ * of 2.12.2026: proposed at 20:34:39 from words the person wrote at 20:34:18, checked by another session's index run
+ * against the reading of 20:31:38 the index still held (index.mjs, bindQuotes), marked not_found, and never looked for
+ * again.
  * A turn is a position in the turns of one reading of the session: a rebuild for a new schema, or the file read again,
  * can shift it (the version an edit went back on, kept at the start; turns another session wrote, told apart). So every
- * reading binds the session's checked quotes again, to the turn their quote is in now, and notes which reading that is
- * (turn_indexed_at); a quote no longer found in it has no turn. Their state is left as it was checked.
+ * reading looks for the session's quotes again, binds each to the turn it is in now, and notes which reading that is
+ * (turn_indexed_at); a quote no longer found in it has no turn. A state only rises with what a reading finds, never by
+ * itself: not_found to others_said or verified, others_said to verified (an agent that writes its session late, a
+ * reader that reads more of it); what was found once is left as it was checked. A not_found or others_said noted
+ * against a reading older than the record (turn_indexed_at before at: the program before this rule) was no check, and
+ * is looked for as one never checked.
  * The quote's survival does not depend on the index: it is kept in memory.db, a file of its own, and a session the
  * retention sweep removes from the index leaves the quote here untouched.
  */
-export function verifyCitations(db, sessionId, turns, { readable: read = (t) => t, indexedAt = null } = {}) {
-    const quotes = db.query("select id, quote, quote_state from memory_evidence where session = ? and kind = 'source' and quote_state != 'not_found' and quote is not null").all(sessionId);
+export function verifyCitations(db, sessionId, turns, { readable: read = (t) => t, indexedAt = null, readAt = indexedAt ?? Date.now() } = {}) {
+    const quotes = db.query("select id, quote, quote_state, at, turn_indexed_at from memory_evidence where session = ? and kind = 'source' and quote is not null").all(sessionId);
     if (!quotes.length) return 0;
     // The person's words (viewer.mjs, personWords): their own turns, less the lines they pasted; not a version an edit
     // went back on (rewound), the words that count being the ones the session kept. The rest of the session's text: a
@@ -431,8 +443,15 @@ export function verifyCitations(db, sessionId, turns, { readable: read = (t) => 
             if (!q) continue;
             const said = theirs.find((t) => t.text.includes(q));
             const elsewhere = said ? null : texts.find((t) => t.text.includes(q));
-            const state = e.quote_state !== 'agent_said' ? e.quote_state : said ? 'verified' : elsewhere ? 'others_said' : 'not_found';
-            db.query('update memory_evidence set quote_state = ?, turn = ?, turn_indexed_at = ? where id = ?').run(state, (said ?? elsewhere)?.i ?? null, indexedAt, e.id);
+            const baseless = ['not_found', 'others_said'].includes(e.quote_state) && e.turn_indexed_at !== null && e.turn_indexed_at < e.at;
+            const was = baseless ? 'agent_said' : e.quote_state;
+            // What this reading says of the quote; nothing (null) when the words are not in the person's and it began
+            // before the record was proposed.
+            const says = said ? 'verified' : e.at > readAt ? null : elsewhere ? 'others_said' : 'not_found';
+            const state = ['verified', 'person_said'].includes(was) || says === null || (was === 'others_said' && says === 'not_found') ? was : says;
+            // The turn of a quote not checked yet, or not found, is none: the agent's own call that quoted it is no source.
+            const turn = ['agent_said', 'not_found'].includes(state) ? null : (said ?? elsewhere)?.i ?? null;
+            db.query('update memory_evidence set quote_state = ?, turn = ?, turn_indexed_at = ? where id = ?').run(state, turn, indexedAt, e.id);
             done++;
         }
     }).immediate();

@@ -589,22 +589,27 @@ export async function pruneOld({ home, now = Date.now(), wait = 0 } = {}) {
  * bound to its turns (memory-records.mjs, verifyCitations): quotes bound before readings were noted, a session read while
  * the memory could not be opened, one in the index whose quote no reading has checked yet. A session the index does not
  * hold (the keeping time took it out) keeps its quote as it is. How many sessions were bound again.
+ * The reading the index holds may be older than a record proposed since (another session's run comes here before the
+ * record's own session is read again): verifyCitations is told when that reading began (indexed_at less the time it
+ * took), and does not take words missing from it for words the person never said. A quote marked not_found is looked
+ * for in a newer reading like any other.
  */
 async function bindQuotes(db, memory) {
     try {
         const readings = new Map();
-        for (const r of memory.query("select session, turn_indexed_at as at from memory_evidence where kind = 'source' and quote is not null and session is not null and quote_state != 'not_found'").all()) {
+        for (const r of memory.query("select session, turn_indexed_at as at from memory_evidence where kind = 'source' and quote is not null and session is not null").all()) {
             if (!readings.has(r.session)) readings.set(r.session, new Set());
             readings.get(r.session).add(r.at);
         }
         const { verifyCitations } = await import('./memory-records.mjs');
         let bound = 0;
         for (const [session, ats] of readings) {
-            const at = db.query('select indexed_at from sessions where id = ?').get(session)?.indexed_at;
+            const read = db.query('select indexed_at, index_ms from sessions where id = ?').get(session);
+            const at = read?.indexed_at;
             if (at === undefined || (ats.size === 1 && ats.has(at))) continue;
             const row = db.query('select data from turns where session = ?').get(session);
             if (!row) continue;
-            verifyCitations(memory, session, unpackTurns(row.data), { indexedAt: at });
+            verifyCitations(memory, session, unpackTurns(row.data), { indexedAt: at, readAt: at - (read.index_ms ?? 0) });
             bound++;
         }
 
@@ -773,7 +778,7 @@ export async function indexSession(db, s, { stat = statSync(s.path), titles = ne
     if (memory) {
         try {
             const { verifyCitations } = await import('./memory-records.mjs');
-            verifyCitations(memory, s.id, read.turns, { indexedAt });
+            verifyCitations(memory, s.id, read.turns, { indexedAt, readAt: t0 });
         } catch {
             // The memory is a file of its own: a citation check that fails must not fail the indexing of the session.
         }

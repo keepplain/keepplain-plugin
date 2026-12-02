@@ -53,7 +53,9 @@
  *    scope: project|stack|everywhere, project: Project|null (for scope project), stack: slug|null,
  *    text, reason|null, quote|null (the person's words it came from), quote_state: agent_said|verified|others_said|
  *    not_found|person_said|null (verified: found in the person's words in its session; others_said: found there only
- *    in what someone else wrote, another session's message, a paste, the agent), version (the text's version: what a decision names), source: agent|person|site, agent|null (the
+ *    in what someone else wrote, another session's message, a paste, the agent; not_found: a reading of the session
+ *    that began after the record was proposed has the words nowhere; agent_said: not checked yet, the session not read
+ *    since the record was proposed), version (the text's version: what a decision names), source: agent|person|site, agent|null (the
  *    client that proposed it, as it named itself: claude_plugin, codex_plugin, ...), agent_name|null (that agent's name to
  *    show), session_id|null (the session it was proposed in), site_id|null,
  *    triggers: {keywords, paths}|null, replaces: id|null, superseded_by: id|null, check: {reason}|null (the "check"
