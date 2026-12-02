@@ -1,12 +1,15 @@
 // Continuations (lib/continuation.mjs, grouping plan 24.1): the Claude app's "continue" copies the lines of the session
 // before into a new one, with the new sessionId and the old uuids. The uuids tell which session it continues.
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import { mkdirSync, mkdtempSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { promisify } from 'node:util';
 import { appPredecessor, compare, continuationOf, copiedUuids, findContinuation, leftBehind } from '../scripts/lib/continuation.mjs';
 import { TitleWatch } from '../scripts/lib/session.mjs';
+import { coders } from './helpers.mjs';
 
 const uuid = (n) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
 const at = (minute) => new Date(Date.UTC(2026, 8, 20, 10, minute)).toISOString();
@@ -122,4 +125,57 @@ test('what an edit left behind is the earlier file after the last line the next 
     assert.equal((await leftBehind(p, put(Y, [...lines(Y, 1, 20, cwd), ...lines(Y, 200, 205, cwd)]))).size, 0);
     // The first message edited: nothing copied, all of it is the earlier version.
     assert.equal((await leftBehind(p, put('dddddddd-0000-4000-8000-000000000004', lines('d', 300, 305, cwd)))).size, 20);
+});
+
+/**
+ * A conversation of $n prompts and answers from minute $from (uuid $from + i), each line of session $sessionId, in $cwd:
+ * what preview counts as prompts.
+ */
+const talk = (sessionId, from, n, cwd) =>
+    Array.from({ length: n * 2 }, (_, i) => ({
+        type: i % 2 ? 'assistant' : 'user',
+        sessionId,
+        uuid: uuid(from + i),
+        timestamp: at(from + i),
+        cwd,
+        message: i % 2 ? { role: 'assistant', content: [{ type: 'text', text: `Answer ${from + i}` }] } : { role: 'user', content: `Prompt ${from + i}` },
+    }));
+
+test('a session whose file\'s time moved on months still has the one it continues: found by its lines\' times', async () => {
+    const { cwd, put, env } = setup();
+    // P on 20 September; X continued it that day, but its file was last changed in December, months after P's.
+    const p = put(P, talk(P, 1, 5, cwd));
+    const x = put(X, [...talk(X, 1, 5, cwd), ...talk(X, 100, 3, cwd)]);
+    utimesSync(p, new Date(at(10)), new Date(at(10)));
+    utimesSync(x, new Date('2026-12-20T10:00:00Z'), new Date('2026-12-20T10:00:00Z'));
+    const previous = process.env.KEEPPLAIN_HOME;
+    process.env.KEEPPLAIN_HOME = env.KEEPPLAIN_HOME;
+    try {
+        assert.equal((await findContinuation(X, x, cwd, { env, now: Date.parse('2026-12-21T00:00:00Z') }))?.session_id, P);
+        // What a lookup before this fix remembered as nothing (v2) is looked up again; what it found stands, as does v3.
+        mkdirSync(join(env.KEEPPLAIN_HOME, 'uuids'), { recursive: true });
+        const saved = join(env.KEEPPLAIN_HOME, 'uuids', `${X}.continues.json`);
+        writeFileSync(saved, JSON.stringify({ v: 2, session_id: null }));
+        assert.equal((await continuationOf(X, x, cwd, { env }))?.session_id, P);
+        writeFileSync(saved, JSON.stringify({ v: 2, session_id: Y, at: at(5), inherited: [] }));
+        assert.equal((await continuationOf(X, x, cwd, { env }))?.session_id, Y);
+        writeFileSync(saved, JSON.stringify({ v: 3, session_id: null }));
+        assert.equal(await continuationOf(X, x, cwd, { env }), null);
+    } finally {
+        process.env.KEEPPLAIN_HOME = previous;
+    }
+});
+
+test('preview of such a session names the one it continues, whose prompts it counts: what goes with it', async () => {
+    const { home, cwd, put, env } = setup();
+    // P: 5 prompts of its own and 2 more after X copied it. X: P's first 5 copied, 3 of its own; its file timed months later.
+    const p = put(P, [...talk(P, 1, 5, cwd), ...talk(P, 20, 2, cwd)]);
+    const x = put(X, [...talk(X, 1, 5, cwd), ...talk(X, 100, 3, cwd)]);
+    utimesSync(p, new Date(at(24)), new Date(at(24)));
+    utimesSync(x, new Date('2026-12-20T10:00:00Z'), new Date('2026-12-20T10:00:00Z'));
+    const out = await promisify(execFile)(...coders(['preview', X, '--agent=claude-code', '--whole', '--json']), { env: { ...env, KEEPPLAIN_URL: 'http://127.0.0.1:9', KEEPPLAIN_NO_UPDATE_CHECK: '1' }, cwd: home });
+    const preview = JSON.parse(out.stdout.trim().split('\n').pop());
+    assert.deepEqual(preview.includes, [P]);
+    assert.equal(preview.continues, null, 'P continues nothing.');
+    assert.equal(preview.prompts, 10, 'All of P (7) and X\'s own (3): the copy once.');
 });

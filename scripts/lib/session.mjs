@@ -84,8 +84,8 @@ export function codexHome(env = process.env) {
 
 /**
  * Codex rollouts live at <CODEX_HOME>/sessions/YYYY/MM/DD/rollout-<time>-<thread id>.jsonl, or
- * …-<thread id>_<rollout id>.jsonl after a revert; archived ones in archived_sessions. The newest one wins. One Codex
- * has not written to for a week is …jsonl.zst (transcriptFile); the .jsonl wins over it.
+ * …-<thread id>_<rollout id>.jsonl after a revert; archived ones in archived_sessions. The one the thread goes on in
+ * wins (lastRollout). One Codex has not written to for a week is …jsonl.zst (transcriptFile); the .jsonl wins over it.
  */
 export function findRollout(threadId, dir = codexHome()) {
     if (!SESSION_ID.test(threadId ?? '')) return null;
@@ -107,7 +107,31 @@ export function findRollout(threadId, dir = codexHome()) {
     walk(join(dir, 'sessions'), 3);
     walk(join(dir, 'archived_sessions'), 0);
 
-    return found.sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs || COMPRESSED.test(a) - COMPRESSED.test(b))[0] ?? null;
+    return lastRollout(found);
+}
+
+/** A rollout file's own id: the thread's for its first file (rollout-…-<thread>.jsonl), the page's for a later one (…-<thread>_<id>.jsonl). */
+const ROLLOUT_IDS = /-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}))?\.jsonl(?:\.zst)?$/i;
+const rolloutOwnId = (path) => {
+    const m = ROLLOUT_IDS.exec(path);
+    return m ? (m[2] ?? m[1]).toLowerCase() : null;
+};
+
+/**
+ * Of the rollouts of one thread, the one the thread goes on in: a file no other of them goes on from (their session_meta's
+ * history_base names the file a page continues, rolloutFiles), the newest of those, the .jsonl before its .zst. Not
+ * the newest alone: Codex sets a rollout's time itself (three of the owner's five rollouts are timed before their own
+ * last line, 2.12.2026), and a thread read from an earlier page is the wrong thread: the way it went before an edited
+ * prompt, without what came after (a Codex thread indexed with 3 prompts, 2 min where it had 7 and 32 min). Null for none.
+ */
+export function lastRollout(paths) {
+    const time = (path) => statSync(path, { throwIfNoEntry: false })?.mtimeMs ?? 0;
+    const newest = (list) => [...list].sort((a, b) => time(b) - time(a) || COMPRESSED.test(a) - COMPRESSED.test(b))[0] ?? null;
+    if (paths.length < 2) return newest(paths);
+    const based = new Set(paths.map((p) => rolloutMeta(p)?.history_base?.thread_id?.toLowerCase()).filter(Boolean));
+    const open = paths.filter((p) => !based.has(rolloutOwnId(p)));
+
+    return newest(open.length ? open : paths);
 }
 
 /** The rollout file whose own id is $fileId: the thread's first file (rollout-…-<id>.jsonl) or a page (…-<thread>_<id>.jsonl). */

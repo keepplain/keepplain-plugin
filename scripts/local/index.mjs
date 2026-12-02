@@ -34,7 +34,7 @@ import { gitLate } from '../lib/programs.mjs';
 import { privacyScan } from '../lib/privacy-settings.mjs';
 import { extractTaskKeys } from '../lib/grouping.mjs';
 import { readUuids } from '../lib/continuation.mjs';
-import { rolloutFiles, transcriptFile, transcriptStream } from '../lib/session.mjs';
+import { codexHome, findRollout, rolloutFiles, transcriptFile, transcriptStream } from '../lib/session.mjs';
 import { allSessions, sessionCwd } from '../lib/sessions.mjs';
 import { readSidecar } from '../lib/sidecar.mjs';
 import { cursorFolder } from '../lib/cursor.mjs';
@@ -322,12 +322,22 @@ export async function indexAll({ home, env = process.env, now = Date.now(), sess
         state.total = listed.length;
         say(state);
         let written = Date.now();
-        for (const s of listed) {
-            const stat = statSync(s.path, { throwIfNoEntry: false });
+        for (let s of listed) {
+            let stat = statSync(s.path, { throwIfNoEntry: false });
             const before = known.get(s.id);
             if (!stat || unchanged(before, stat, s)) {
                 counts.unchanged++;
             } else {
+                // A Codex thread to be read is read from the page it goes on in now (lastRollout): the list was taken at
+                // the run's start, and a run of everything reads for minutes. An update's run reached a thread 20 min
+                // after listing it, a page had begun meanwhile (an edited prompt), and the earlier page alone was read:
+                // the abandoned way, 3 prompts and 2 min of a thread of 7 and 32 min (2.12.2026, step 25).
+                const last = s.agent === 'codex' ? findRollout(s.id, codexHome(env)) : null;
+                const lastStat = last && last !== s.path ? statSync(last, { throwIfNoEntry: false }) : null;
+                if (lastStat) {
+                    s = { ...s, path: last, mtimeMs: lastStat.mtimeMs, size: lastStat.size };
+                    stat = lastStat;
+                }
                 try {
                     await indexSession(db, s, { stat, titles, projects, memory, prices, snapshots: join(home, 'snapshots'), tree });
                     counts.indexed++;

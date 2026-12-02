@@ -25,7 +25,7 @@ import { antigravitySessions, describeAntigravity, findAntigravityTranscript, re
 import { cursorSessions, describeCursor, findCursorTranscript } from './cursor.mjs';
 import { describePi, findPiSession, piSessions } from './pi.mjs';
 import { readerAgents, readerPath, readerSessions, reads } from './readers/index.mjs';
-import { codexHome, configDir, findRollout, findTranscript, isCodexPrompt, promptText, rolloutFiles, transcriptHead, transcriptStream } from './session.mjs';
+import { codexHome, configDir, findRollout, findTranscript, isCodexPrompt, lastRollout, promptText, rolloutFiles, transcriptHead, transcriptStream } from './session.mjs';
 
 const CODEX_DAYS = 30;
 export const SENT_DAYS = 90;
@@ -64,10 +64,19 @@ function oneFileEach(found) {
         a.agent === 'claude-code'
             ? (a.size ?? 0) - (b.size ?? 0) || a.mtimeMs - b.mtimeMs || (a.path < b.path ? 1 : a.path > b.path ? -1 : 0)
             : a.mtimeMs - b.mtimeMs;
+    // A Codex thread in several rollouts (pages, reverts) is its last page by their links, not by time (lib/session.mjs,
+    // lastRollout; changed 2.12.2026, step 25: the time Codex sets let an earlier page stand for the thread).
+    const threads = new Map();
     for (const s of found) {
         const key = `${s.agent}:${s.id}`;
+        if (s.agent === 'codex') (threads.get(key) ?? threads.set(key, []).get(key)).push(s);
         const was = chosen.get(key);
         if (!was || better(s, was) > 0) chosen.set(key, s);
+    }
+    for (const [key, list] of threads) {
+        if (list.length < 2) continue;
+        const last = lastRollout(list.map((s) => s.path));
+        chosen.set(key, list.find((s) => s.path === last) ?? chosen.get(key));
     }
 
     return [...chosen.values()].sort((a, b) => b.mtimeMs - a.mtimeMs);

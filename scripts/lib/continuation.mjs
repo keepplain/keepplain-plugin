@@ -51,15 +51,17 @@ export async function continuationOf(id, path, cwd, options = {}) {
     const file = join(indexDir(), `${id}.continues.json`);
     try {
         const saved = JSON.parse(readFileSync(file, 'utf8'));
-        // v1 could name a fork of this session as the one it continues (compare): looked up again.
-        if (saved?.v === 2) return saved.session_id ? { session_id: saved.session_id, at: saved.at ?? null, inherited: new Set(saved.inherited ?? []) } : null;
+        // v1 could name a fork of this session as the one it continues (compare): looked up again. v2's "nothing" could
+        // be a session whose file's time had moved on, its predecessors left out as too old (findContinuation): looked
+        // up again too; what v2 found stands.
+        if (saved?.v === 3 || (saved?.v === 2 && saved.session_id)) return saved.session_id ? { session_id: saved.session_id, at: saved.at ?? null, inherited: new Set(saved.inherited ?? []) } : null;
     } catch {
         // not looked up yet
     }
     const found = await findContinuation(id, path, cwd, options);
     try {
         mkdirSync(indexDir(), { recursive: true, mode: 0o700 });
-        writePrivate(file, JSON.stringify(found ? { v: 2, session_id: found.session_id, at: found.at, inherited: [...found.inherited] } : { v: 2, session_id: null }));
+        writePrivate(file, JSON.stringify(found ? { v: 3, session_id: found.session_id, at: found.at, inherited: [...found.inherited] } : { v: 3, session_id: null }));
     } catch {
         // looked up again next time
     }
@@ -81,12 +83,19 @@ export async function findContinuation(id, path, cwd, { env = process.env, now =
     const candidates = told ? [{ id: told, path: transcriptOf(told, path) }].filter((c) => c.path) : [];
     if (!candidates.length && cwd) {
         const mine = new Set(own.list);
-        // Within DAYS of this session's last change, whenever it is sent.
-        let since = now;
-        try {
-            since = statSync(path).mtimeMs;
-        } catch {
-            // the file is read above; now will do
+        // Changed within DAYS before this session began, by its first line, whenever it is sent: the one it continues
+        // was changed last when this began or after (its copied lines are this one's first). Not by this file's time:
+        // that moves on its own (a session of 11 August timed 25 November, its two predecessors of 11 August left out
+        // as months older, and preview counting their copied lines as its own: 15 prompts and 9 h 49 min of a session
+        // of 7 and 1 h 51 min, includes empty; 2.12.2026, step 25). Its file's time, or now, when no line has a time.
+        const first = own.times.map((t) => Date.parse(t ?? '')).filter(Number.isFinite).sort((a, b) => a - b)[0];
+        let since = first ?? now;
+        if (first === undefined) {
+            try {
+                since = statSync(path).mtimeMs;
+            } catch {
+                // the file is read above; now will do
+            }
         }
         for (const s of folderSessions(cwd, { env, now, readers: false })) {
             if (s.agent !== 'claude-code' || s.id === id || since - s.mtimeMs > DAYS * 86_400_000) continue;
