@@ -102,11 +102,17 @@ export function startCursors(refs, turns) {
 
 /**
  * Brings app_sessions up to date with the Claude app's records. Touching a file there costs about 1.5 ms on the owner's
- * machine (1147 records: 2.5 s to read them all), too much for an agent's hook: a run of everything ($all) reads every
- * record; a run of some sessions ($sessions, ids) reads the records it has not seen and those that name these sessions.
- * A record the app removed stays (its sessions keep their link). How many records changed.
+ * machine (1147 records: 2.5 s to read them all, 0.8 s only to look at their times), too much for an agent's hook: a
+ * run of everything ($all) reads every record; a run of some sessions ($sessions, ids) reads the records it has not
+ * seen, those that name these sessions, the conversations it was told these sessions run in ($conversations: the Claude
+ * app names its conversation to the Claude Code it runs, CLAUDE_CODE_HOST_SESSION_ID; hostConversation), and those
+ * that named no session when they were read (the app writes a conversation's record before its session, and between
+ * one session and the next). Without the last two a record read while it named no session, or before the app went on
+ * in a new session (a compaction, a restart), stayed so until a run of everything: its sessions had no conversation
+ * (sessions.get's app_conversation; finding of 2.12.2026, the session of a conversation going on for two days). A
+ * record the app removed stays (its sessions keep their link). How many records changed.
  */
-export function readAppSessions(db, { env = process.env, all = true, sessions = [], now = Date.now() } = {}) {
+export function readAppSessions(db, { env = process.env, all = true, sessions = [], conversations = [], now = Date.now() } = {}) {
     const dir = appSessionsDir(env);
     if (!dir || !existsSync(dir)) return 0;
     const files = new Map();
@@ -128,7 +134,11 @@ export function readAppSessions(db, { env = process.env, all = true, sessions = 
     if (all) want = [...files.keys()];
     else {
         const mine = new Set(sessions);
-        want = [...files.keys()].filter((id) => !known.has(id) || parseList(known.get(id).sessions).some((s) => mine.has(s)));
+        const told = new Set(conversations);
+        want = [...files.keys()].filter((id) => {
+            const named = known.has(id) ? parseList(known.get(id).sessions) : null;
+            return !named || !named.length || told.has(id) || named.some((s) => mine.has(s));
+        });
     }
     const upsert = db.query('insert into app_sessions (id, sessions, parent, task, created_at, read_at) values (?, ?, ?, ?, ?, ?) on conflict (id) do update set sessions = excluded.sessions, parent = excluded.parent, task = excluded.task, created_at = excluded.created_at, read_at = excluded.read_at');
     const changed = [];
@@ -150,6 +160,17 @@ export function readAppSessions(db, { env = process.env, all = true, sessions = 
     })();
 
     return changed.length;
+}
+
+/**
+ * The Claude app's conversation the Claude Code of this environment runs in, local_…, or null: the app names it to the
+ * Claude Code it starts, and so to its hooks (CLAUDE_CODE_HOST_SESSION_ID). Which record to read, no more: what the
+ * record says is read from it.
+ */
+export function hostConversation(env = process.env) {
+    const id = env.CLAUDE_CODE_HOST_SESSION_ID;
+
+    return typeof id === 'string' && LOCAL.test(id) ? id : null;
 }
 
 /** What app_sessions keeps of a record: {sessions: JSON [uuid], parent, task, created_at}, or null. */

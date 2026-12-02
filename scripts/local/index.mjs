@@ -301,10 +301,11 @@ export async function indexAll({ home, env = process.env, now = Date.now(), sess
             }
         };
         // The Claude app's records of which conversation started which (children.mjs): all of them in a run of
-        // everything, in a hook's run only those it has not seen and those of its sessions.
+        // everything, in a hook's run only those it has not seen, those of its sessions and of the conversation the
+        // app said the session runs in (conversation).
         let appChanged = 0;
         try {
-            appChanged = readAppSessions(db, { env, all: !sessions, sessions: (sessions ?? []).map((s) => s.id), now });
+            appChanged = readAppSessions(db, { env, all: !sessions, sessions: (sessions ?? []).map((s) => s.id), conversations: conversationsOf(sessions ?? []), now });
         } catch (e) {
             state.last_error = `Claude app records: ${e?.message ?? e}`;
         }
@@ -424,12 +425,18 @@ export async function newerStore(home) {
     return null;
 }
 
-/** The sessions agents' hooks left for the run that held the index: a line each, {agent, id, path}. */
+/**
+ * The sessions agents' hooks left for the run that held the index: a line each, {agent, id, path, conversation?}
+ * (conversation: the Claude app's the session runs in, as the app told its hook: children.mjs, hostConversation).
+ */
 const queueFile = (home) => join(home, 'index-queue.jsonl');
+
+/** The Claude app's conversations the hooks said their sessions run in: their records are read again. */
+const conversationsOf = (sessions) => [...new Set(sessions.map((s) => s.conversation).filter((c) => typeof c === 'string'))];
 
 function queue(home, sessions) {
     try {
-        appendFileSync(queueFile(home), sessions.map((s) => `${JSON.stringify({ agent: s.agent, id: s.id, path: s.path })}\n`).join(''));
+        appendFileSync(queueFile(home), sessions.map((s) => `${JSON.stringify({ agent: s.agent, id: s.id, path: s.path, ...(s.conversation ? { conversation: s.conversation } : {}) })}\n`).join(''));
     } catch {
         // KeepPlain's folder not writable: the next run of the session's hook reads it
     }
@@ -460,7 +467,7 @@ async function readQueued(db, home, { env, now, cutoff, titles, projects, memory
         }
         rmSync(taken, { force: true });
         const mine = [...left.values()].filter((s) => kept(s, cutoff));
-        if (mine.length) readAppSessions(db, { env, all: false, sessions: mine.map((s) => s.id), now });
+        if (mine.length) readAppSessions(db, { env, all: false, sessions: mine.map((s) => s.id), conversations: conversationsOf(mine), now });
         for (const s of mine) {
             const stat = statSync(s.path, { throwIfNoEntry: false });
             const was = db.query('select source_mtime, source_size, subagents, sub_bytes from sessions where id = ?').get(s.id);

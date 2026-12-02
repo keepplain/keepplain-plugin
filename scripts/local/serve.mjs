@@ -407,7 +407,10 @@
  *   one of it (a rewind, a resume in the app); from the app's records the index copied (app_sessions), checked at the
  *   answer against the record itself. Named by none: the conversation of the session that continues it (its lines are
  *   copied there; not a fork), through such sessions up to the first a conversation names, when that is one. null for
- *   a session begun in a terminal and not taken into the app, one whose record the index has not read yet, one the app
+ *   a session begun in a terminal and not taken into the app, one whose record the index has not read yet (a run of
+ *   everything reads them all; a session's own run, the one its hook starts, reads the record of the conversation the
+ *   app says it runs in and every record that named no session when it was read: changed 2.12.2026, a record read
+ *   while the app wrote it stayed so until a run of everything), one the app
  *   no longer has or no longer names it (and nothing that continues it is named), one two conversations name (which
  *   shows it is not known), and every other agent. A Codex thread is the session's own id (the rollout's session_meta id, which its file name
  *   carries: codex://threads/<id>); started_in says where it was begun, by the rollout's originator: app (Codex's

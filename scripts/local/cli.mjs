@@ -184,7 +184,11 @@ export async function main(args, { json = false, home = keepplainHome(), Failure
     if (id) {
         const path = sessionPath(agent, id);
         if (!path) throw new Failure(`No session ${id} of ${agent} on this computer.`);
-        sessions = [{ agent, id, path }];
+        // Started by a Claude Code hook in the Claude app: the conversation the app says it runs in, whose record is read
+        // again with the session (children.mjs, readAppSessions).
+        const { hostConversation } = await import('./children.mjs');
+        const conversation = agent === 'claude-code' ? hostConversation() : null;
+        sessions = [{ agent, id, path, ...(conversation ? { conversation } : {}) }];
     }
     let result;
     try {
