@@ -4,7 +4,8 @@
  *
  *   keepplain usage on        shows what each day's report holds (today's so far, as it would go) and asks at the
  *                             keyboard: a person's decision, so a terminal only, no --yes, no piped answer (as the
- *                             memory's decisions, memory-cli.mjs): an agent or a script cannot say yes for the person
+ *                             memory's decisions, memory-cli.mjs): an agent or a script cannot say yes for the person;
+ *                             signed in only (not_connected): the reports go with an account, none without one
  *   keepplain usage off       no more counting or sending; the install id and the counts not sent are deleted
  *   keepplain usage show      what goes in the next report (the days over and not sent, as they would go now, and today's
  *                             so far), and what went in the last week, as it is
@@ -48,10 +49,13 @@ function printReports(preview) {
     console.log(lines.join('\n'));
 }
 
-export async function main(args, { json = false, home = keepplainHome(), Failure = Error, interactive = false, site, version, token = null, account = null, ask = askAtKeyboard } = {}) {
+export async function main(args, { json = false, home = keepplainHome(), Failure = Error, interactive = false, site, version, token = null, account = null, ask = askAtKeyboard, notConnected = null } = {}) {
     const what = args.find((a) => !a.startsWith('--')) ?? 'show';
     const out = (data, text) => (json ? console.log(JSON.stringify(data)) : console.log(text));
     if (what === 'on') {
+        // The reports go with an account (the owner's decision, 3.12.2026: the account is optional, and without one nothing
+        // is counted or sent): not asked, and no install id made, before a sign-in. As send says it.
+        if (!token) throw notConnected?.() ?? Object.assign(new Failure('Usage reports go with your KeepPlain account: without one nothing is counted or sent. Sign in first (keepplain login).'), { kind: 'not_connected' });
         if (json || !interactive) throw Object.assign(new Failure('Sending usage reports is your decision, asked at the keyboard: run keepplain usage on in a terminal, or turn it on in the KeepPlain app. It takes no --yes and no piped answer.'), { kind: 'needs_person' });
         if (usageConsent(home)) return out({ on: true }, 'Usage reports are on already: keepplain usage show says what goes, keepplain usage off stops them.');
         const preview = usagePreview(home, { version, ...(await previewState(home, site, version)) });

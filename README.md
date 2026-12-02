@@ -10,11 +10,11 @@ Works with Claude Code, Codex, Cursor, Pi and Antigravity, and reads the session
 ```
 curl -fsSL https://keepplain.com/install.sh | sh    # macOS and Linux
 irm https://keepplain.com/install.ps1 | iex         # Windows, in PowerShell
-keepplain login
 keepplain enable
+keepplain login                                     # optional: to send sessions and get your rules from the site
 ```
 
-One file, no Node.js, no sudo. `enable` says what it found and asks before it changes anything. [More ways to install](#install)
+One file, no Node.js, no sudo. `enable` says what it found and asks before it changes anything. The memory, the local index, blame and handoff work without an account; signing in is for sending sessions to KeepPlain and getting your rules from it. [More ways to install](#install)
 
 ## What it does
 
@@ -44,7 +44,7 @@ One file, no Node.js, no sudo. `enable` says what it found and asks before it ch
 ```
 curl -fsSL https://keepplain.com/install.sh | sh        # macOS and Linux
 irm https://keepplain.com/install.ps1 | iex              # Windows, in PowerShell
-keepplain login
+keepplain login                                          # optional: to send sessions and get your rules from the site
 ```
 
 This installs `keepplain`, one file with no Node.js needed, into `~/.keepplain/bin` and adds that folder to your PATH (the rc file of your shell; on Windows the user PATH). The installer takes the file for your platform from this repository's [releases](https://github.com/keepplain/keepplain-plugin/releases) and checks it against the release's `SHA256SUMS`. No sudo or administrator rights. `KEEPPLAIN_VERSION=0.16.0` installs that version, `KEEPPLAIN_NO_MODIFY_PATH=1` leaves PATH alone.
@@ -87,7 +87,7 @@ Once it is listed: on claude.ai or in the Claude desktop app, open Customize →
    /plugin install keepplain@keepplain
    ```
 
-2. Connect it to your account: `/keepplain:login`. It opens KeepPlain in the browser; check that the page shows the same code as Claude Code and press Connect. The plugin receives its token directly from the site and keeps it in `~/.keepplain/credentials.json`, readable by you only. There is no token to copy, and it never passes through the chat. The sign-in request names only the program asking (`Claude Code`, `Codex`, `Cursor`, `Pi` or `KeepPlain CLI`) and its version, not your computer; the site lists the token under that name in Settings → Agent plugins.
+2. Optional, to send sessions and get your rules from the site: connect it to your account with `/keepplain:login`. It opens KeepPlain in the browser; check that the page shows the same code as Claude Code and press Connect. The plugin receives its token directly from the site and keeps it in `~/.keepplain/credentials.json`, readable by you only. There is no token to copy, and it never passes through the chat. The sign-in request names only the program asking (`Claude Code`, `Codex`, `Cursor`, `Pi` or `KeepPlain CLI`) and its version, not your computer; the site lists the token under that name in Settings → Agent plugins.
 
 Needs Node.js 20 or newer, nothing else.
 
@@ -262,7 +262,7 @@ What each agent's own record lacks stays lacking: Junie's log has no words of th
 
 ### Private and team drafts
 
-A draft is private: it is in your [My builds](https://keepplain.com/library), not in the feed, search engines or your profile. If you are in a team on KeepPlain and the session ran in a repository of one of the GitHub organisations the team named, the draft goes to the team's space instead: the team sees it, nobody else. The preview says where the draft goes before anything is sent. `--private` keeps it yours where the team lets its sessions stay private (a team setting); `--team <slug>` names the team when the repository is several of your teams', and must be named when one of them keeps its sessions. A session from outside a team's repositories never goes to it. Publishing to the community is always a separate step on the site, and for a team's draft only if the team allows it.
+A draft is private: it is in your [My builds](https://keepplain.com/library), not in the feed, search engines or your profile. If you are in a team on KeepPlain and the session ran in a repository of one of the GitHub organisations the team named, the draft goes to the team's space instead, and who there sees it is up to the team's settings. The preview says where the draft goes before anything is sent. `--private` keeps it yours where the team lets its sessions stay private (a team setting); `--team <slug>` names the team when the repository is several of your teams', and must be named when one of them keeps its sessions. A session from outside a team's repositories never goes to it. Publishing to the community is always a separate step on the site, and for a team's draft only if the team allows it.
 
 ## The library in your agent
 
@@ -349,7 +349,7 @@ Anthropic publishes no token counts for Pro, Max or Ultra, and OpenAI none for t
 
 - `limits install` starts recording: in the Claude app through the plugin's hooks module, in the terminal through Claude Code's status line (your `settings.json` is backed up, and the status line you had keeps showing). `limits uninstall` stops it and puts your status line back; the samples stay. `keepplain disable` does the same when it takes KeepPlain out of Claude Code; `enable` does not start it again.
 - `limits fit` (after a few days of ordinary work) says what one percent of each window is worth as Claude API list-price dollars and as tokens at your mix, and, from 12 steps of a percent, whether the plan counts cache reads, cache writes, output and each model as the API prices them. `--json` for scripts and the desktop app, whose Plan limits screen shows the same.
-- `limits share` sends the fitted numbers to your KeepPlain account, once; `share on` once a day from then on (a recorded sample, or the end of a Codex turn, starts it in the background), `share off` stops it. With nothing recorded nothing is sent. The plan goes as its name (`max_20x`), not the account's raw tier. They show on [keepplain.com/limits/mine](https://keepplain.com/limits/mine), and your latest counts in the medians per plan on [keepplain.com/limits](https://keepplain.com/limits) unless you turn that off there.
+- `limits share` sends the fitted numbers to your KeepPlain account, once (only signed in; otherwise it says so and turns nothing on); `share on` once a day from then on (a recorded sample, or the end of a Codex turn, starts it in the background), `share off` stops it. With nothing recorded nothing is sent. The plan goes as its name (`max_20x`), not the account's raw tier. They show on [keepplain.com/limits/mine](https://keepplain.com/limits/mine), and your latest counts in the medians per plan on [keepplain.com/limits](https://keepplain.com/limits) unless you turn that off there.
 - The plan comes from two fields Claude Code keeps in `~/.claude.json` (`organizationType`, `organizationRateLimitTier`); the credentials file is never read. Use of the same account elsewhere (claude.ai, another computer) shows as steps with no work here and is left out.
 - **Codex**: `limits status --agent=codex` and `limits fit --agent=codex` read the last four weeks of `~/.codex/sessions` (or `CODEX_HOME`), with no install: each `token_count` event there holds the windows' percent, the plan (`plus`, `pro`...) and the tokens of that answer. Only those events and the model's name are read. It is priced at OpenAI API list prices; a model's own quota is left out. `limits share` sends Codex's numbers too when there are any, and with `share on` the end of a Codex turn starts the day's share.
 
@@ -410,7 +410,7 @@ Each network call, and what goes with it:
 | `POST /api/v1/blame` | `blame` | The repository's project key (a hash of its `origin` address, or of its path), the file's path, and for each of its commits (up to 300, a hundred a request) the hash, the file's name in that commit, the first line of its message, its `Agent-Session` trailer and when it and the file's commit before it were made. The token. Never the code. Not when signed out. |
 | `POST /api/v1/limits` | `limits share`; with `limits share on`, at most once a day in the background, started by a recorded sample or the end of a Codex turn; nothing with no samples | Once per agent with samples (Claude Code, Codex): the agent, the plan (`max_20x` from `~/.claude.json`, `plus` from Codex's sessions), the agent's version, the first and last sample's dates, how many samples and answers, and each window's fitted numbers: dollars and tokens per percent with their interval, the typical miss, the weights of token kinds and model families, how many steps were kept and left out. The token. Never a session, a prompt, a path or a session's tokens. |
 | `POST /api/v1/teams/<team>/sessions` | `import-past share --team=…` | The ids of the sessions to share (up to 100 a request). The token. |
-| `POST /api/v1/usage`, `POST /api/v1/usage/forget` | only with your consent (`keepplain usage on`, the app's switch): once a counted day is over, from a session start or the app; `keepplain usage send` | The day, a random install id, the program's and the system's versions and language, the state of the index, the cloud and the agents, sizes in buckets (sessions, memory records, tasks), which screens and actions were used, which hooks ran, counts of faults. The token. `forget` sends the install id. |
+| `POST /api/v1/usage`, `POST /api/v1/usage/forget` | only with your consent, given signed in (`keepplain usage on`, the app's switch; without an account nothing is counted or sent, and `logout` turns them off): once a counted day is over, from a session start or the app; `keepplain usage send` | The day, a random install id, the program's and the system's versions and language, the state of the index, the cloud and the agents, sizes in buckets (sessions, memory records, tasks), which screens and actions were used, which hooks ran, counts of faults. The token. `forget` sends the install id. |
 | `GET /api/v1/pricing` | the app's server: 2 seconds after it starts, then every 3 hours, never more than hourly | `If-None-Match`/`If-Modified-Since`. No token. Off with the app's switch for prices from the site. |
 | `POST /api/v1/builds/state` | the app's server: after it starts, every 6 hours, a minute after a send | The ids of the sessions sent from this computer (up to 500) and the last answer's version. The token. |
 | `GET /api/v1/share`, `POST /api/v1/share/attachments` | `share` | The Build's slug or this session's id; after a change, the pull request's or the repository's address. The token. |

@@ -313,7 +313,8 @@ export async function enable({ site, version, interactive, flags, json = false, 
                 ? `Importing ${n} past session${n === 1 ? '' : 's'} to your private drafts in the background, oldest first, as far as the site's daily allowance goes; the rest go the next days. keepplain import-past status says how far it got.`
                 : `${n} past session${n === 1 ? '' : 's'} will go to your private drafts once you sign in.`);
         }
-        if (!savedUsername(site)) say(`Not signed in to ${site} yet: run keepplain login.`);
+        // The account is optional (the owner's decision, 3.12.2026): not a step left undone, so said as what it adds.
+        if (!savedUsername(site)) say(`Not signed in to ${site}: what runs on this computer needs no account. keepplain login is for sending sessions to the site and getting your rules from it.`);
         event({ event: 'done', installed: done.map((a) => ({ id: a.id, name: a.name, restart: restartOf(a) })), failed, notes: said, auto, signed_in: Boolean(savedUsername(site)), past_import: pastSummary(site) });
     } finally {
         prompt?.close();
@@ -441,7 +442,7 @@ export async function disable({ interactive, flags, json = false }) {
 export function status({ site, version }) {
     const lines = [`keepplain ${version}: ${BINARY_VERSION ? selfProgram()[0] : `${selfProgram().join(' ')} (the scripts, under Node)`}`];
     const user = savedUsername(site);
-    lines.push(`Site:         ${site}, ${user ? `signed in as @${user}` : 'not signed in (keepplain login)'}`);
+    lines.push(`Site:         ${site}, ${user ? `signed in as @${user}` : 'not signed in (keepplain login, for sending sessions and your rules from the site)'}`);
     lines.push(rulesOn(site)
         ? 'Rules:        on: sessions ask the site for your rules and whether a team changed its block here (keepplain rules off stops it)'
         : "Rules:        off: sessions ask the site nothing about rules; a team's block in a repository's files works as written, you are not told when the team changes it (keepplain rules on)");

@@ -587,9 +587,11 @@ test('a session in a team repository goes to the team, unless the person keeps i
 
     const preview = await cli(['preview', work]);
     assert.equal(preview.ok, true, preview.out);
-    assert.match(preview.out, /Goes to: +the Acme team, because acme-inc\/\* is the team's: the team sees the draft, nobody else\. Add --private/);
+    // Who in the team sees it is the team's settings' (the owner's decision), never "the team, nobody else".
+    assert.match(preview.out, /Goes to: +the Acme team, because acme-inc\/\* is the team's: who there sees the draft is up to the team's settings\. Add --private/);
     const send = await cli(['send', work]);
-    assert.match(send.out, /Draft created in Acme \(the team sees it, nobody else\): /);
+    assert.match(send.out, /Draft created in Acme \(who there sees it is up to the team's settings\): /);
+    assert.doesNotMatch(preview.out + send.out, /nobody else/);
     assert.match(send.out, /Review it: /);
     assert.doesNotMatch(received.toString('latin1'), /name="space"/, 'the site routes by the repository itself');
 
@@ -602,7 +604,7 @@ test('a session in a team repository goes to the team, unless the person keeps i
     const elsewhere = await cli(['preview', id, '--team=acme']);
     assert.equal(elsewhere.ok, false);
     assert.match(elsewhere.out, /This repository is not Acme's: only sessions from Acme's repositories go to it\./);
-    assert.match((await cli(['preview', work, '--team=acme'])).out, /Goes to: +the Acme team: the team sees the draft/);
+    assert.match((await cli(['preview', work, '--team=acme'])).out, /Goes to: +the Acme team: who there sees the draft is up to the team's settings\./);
     assert.equal((await cli(['send', work])).ok, true);
     assert.match(received.toString('latin1'), /name="space"\r\n\r\nacme/);
 
@@ -967,7 +969,8 @@ test('help lists the commands one a line, each with what it does', async () => {
     const lines = r.out.trim().split('\n');
     assert.match(lines[0], /^Usage: keepplain <command>/);
     assert.ok(lines.length > 10, r.out);
-    assert.ok(lines.some((l) => /^  login +sign in through the browser$/.test(l)), r.out);
+    // The account is optional (3.12.2026): the sign-in is said to be for what goes to the site, not a first step.
+    assert.ok(lines.some((l) => /^  login +sign in through the browser: for sending sessions to the site and your rules from it \(the rest works without\)$/.test(l)), r.out);
     assert.ok(lines.some((l) => /^  auto \[on\|team\|push\|off\] +\S/.test(l)), r.out);
     const unknown = await cli(['frobnicate']);
     assert.equal(unknown.ok, false);
@@ -1264,7 +1267,7 @@ test('--json: preview gives what the confirmation shows, findings without values
     // Only what the person may choose here: no team's repository, so it stays theirs, and no team to choose among.
     const { text, ...where } = p.goes_to;
     assert.equal(typeof text, 'string');
-    assert.deepEqual(where, { space: 'personal', team: null, keep_private: true, choices: null });
+    assert.deepEqual(where, { hint: null, space: 'personal', team: null, repository_teams: [], keep_private: true, choices: null });
 
     // A team named for a session outside a GitHub repository: refused before anything goes, with the site's reason.
     const team = await jsonCli(['preview', sid, '--whole', '--team=acme']);

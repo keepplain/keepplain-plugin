@@ -43,6 +43,8 @@
  *           blame.file, storage.usage (without the index's sessions) and the rest go on. Say "This index was written by a
  *           newer version of KeepPlain: update the app" (index.status says the same in newer). The agents' hooks skip
  *           their index runs quietly then; `keepplain index` tells the person to update.
+ *   -32009  (new 3.12.2026) not signed in, and what was asked goes with an account; data: {why: "not_connected", site}.
+ *           usage.consent {on: true} answers so (the reports go with an account: none without one); the switch stays off.
  *   -32005  the index of this computer's sessions is not built yet; data: {built: false}. Every method of search,
  *           sessions, tasks and stats answers it until the first index.run is done; index.status says how far it is.
  *
@@ -796,7 +798,10 @@
  * usage.sent {} → {sent: [Day]}: the last week's, newest first.
  * Decisions (the person's; -32001 from an agent's environment):
  * usage.consent {on: boolean} → UsageStatus. on true: a new install id, counting starts; false: nothing more is counted
- *   or sent, the id and the counts not sent are deleted (what was sent stays shown in usage.sent).
+ *   or sent, the id and the counts not sent are deleted (what was sent stays shown in usage.sent). on true while not
+ *   signed in (status.signed_in false): -32009 not_connected, nothing made. Signing out (keepplain logout) turns the
+ *   reports off as false does, and a consent given under another account than the one signed in sends nothing and is
+ *   turned off at the next send: the reports are an account's, never carried over to another one.
  * usage.forget {} → {deleted: n|null, asked, waiting, status: UsageStatus}: off as usage.consent {on: false}, the site
  *   asked to delete what this computer sent (POST /api/v1/usage/forget), and the kept reports deleted. asked false: the
  *   site could not be asked now (no network, signed out); it is asked again at the next send, and waiting says so.

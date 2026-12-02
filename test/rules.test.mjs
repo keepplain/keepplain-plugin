@@ -283,6 +283,24 @@ test('`rules` shows what the site has for this repository, and why; not that a s
     assert.match((await cli(['--refresh'], signedIn)).out, /No stack found .*: only your rules for every session apply here\./);
 });
 
+test('rules --refresh --json asks the site now, signed in; not signed in it says not_connected and asks nothing (3.12.2026)', async () => {
+    const last = (r) => JSON.parse(r.out.trim().split('\n').pop());
+    // The account is optional, and the rules are the site's: a refresh without one is refused, not answered {rules: true}.
+    const out = await cli(['--refresh', '--json'], {});
+    assert.equal(out.ok, false);
+    assert.equal(last(out).code, 'not_connected');
+    assert.match(last(out).error, /^Your rules come from the site\. This computer is not connected to /);
+    assert.equal(requests.length, 0, 'nothing asked');
+    // Switching them stays local, signed in or not.
+    assert.deepEqual(last(await cli(['off', '--json'], {})), { rules: false });
+    assert.deepEqual(last(await cli(['on', '--json'], {})), { rules: true });
+
+    const refreshed = await cli(['--refresh', '--json'], signedIn);
+    assert.equal(refreshed.ok, true, refreshed.out);
+    assert.deepEqual(last(refreshed), { rules: true, refreshed: true, records: 3, off_on_site: false });
+    assert.equal(requests.filter((r) => r.url.startsWith('/api/v1/rules')).length, 1);
+});
+
 test('a failed ask waits an hour, not the next start: the rules and a team block alike', async () => {
     rmSync(join(home, 'ct', 'team-rules.json'), { force: true });
     mkdirSync(join(repo, '.keepplain'));

@@ -72,7 +72,9 @@ test('enable lays the plugin out and installs it in both agents from the local m
     assert.match(r.out, /- Claude Code: install keepplain@keepplain-local/);
     assert.match(r.out, /- Auto mode: off \(as it is\)/);
     assert.match(r.out, /Claude Code: keepplain@keepplain-local \S+ is installed\. Restart Claude Code/);
-    assert.match(r.out, /Not signed in to https:\/\/keepplain\.com yet: run keepplain login\./);
+    // The account is optional (3.12.2026): said as what a sign-in adds, not as a step left undone.
+    assert.match(r.out, /Not signed in to https:\/\/keepplain\.com: what runs on this computer needs no account\. keepplain login is for sending sessions to the site and getting your rules from it\./);
+    assert.doesNotMatch(r.out, /yet: run keepplain login/);
 
     const [program, fixed] = coders([]);
     const hooks = JSON.parse(readFileSync(join(plugin(), 'hooks', 'hooks.json'), 'utf8')).hooks;

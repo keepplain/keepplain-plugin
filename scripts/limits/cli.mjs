@@ -476,7 +476,8 @@ export async function fitCommand(args, { dir = limitsDir(), claude = claudeDir()
 
 /**
  * hooks, from the keepplain file: send(payload) posts the summary to the site and answers {url}; spawnShare() starts
- * `keepplain limits share --auto` in the background; site is the site's address, for the messages.
+ * `keepplain limits share --auto` in the background; site is the site's address, for the messages; signedIn false and
+ * notConnected() the refusal of share and share on before a sign-in (share off goes).
  */
 export async function main(args = [], hooks = {}) {
     const [cmd, ...rest] = args;
@@ -508,6 +509,9 @@ export async function main(args = [], hooks = {}) {
             saveShare(limitsDir(), { on: false });
             return print({ on: false }, was ? `Sharing off. What was sent stays in your account until you delete it: ${hooks.site ?? ''}/limits/mine` : 'Sharing was not on.');
         }
+        // The numbers go to an account: not signed in, neither sent nor switched on (3.12.2026; a silent on:true, sent:false
+        // looked done). hooks.notConnected, from the keepplain file, says it as send does.
+        if (hooks.signedIn === false) throw hooks.notConnected?.() ?? Object.assign(new Error('Sharing sends to your KeepPlain account: sign in first (keepplain login).'), { kind: 'not_connected' });
         // On first: a first send that fails (offline, the site busy) is tried again within the hour, while you work.
         if (what === 'on') saveShare(limitsDir(), { on: true });
         let r;

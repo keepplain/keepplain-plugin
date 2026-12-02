@@ -124,6 +124,7 @@ import { clearPendingLogin, forgetToken, home as credentialsHome, pendingLogin, 
 import { Failure } from './lib/failure.mjs';
 import { fileRepository, folderGitContexts, gitContext, githubRemote, normalizeRemote, projectOf, repositoryRoot, worktrees } from './lib/git.mjs';
 import { keptTeams, nameTheTeam, routeSession, saveTeams, SPACE_REFUSALS, teamDecision, teamsOf } from './lib/teams.mjs';
+import { setUsageConsent, usageConsent } from './lib/usage-metrics.mjs';
 import { placeNested } from './lib/places.mjs';
 import { AGENT_IDS, AGENTS, agentArgs, agentId, commandIn, hasPluginOptions } from './lib/agent.mjs';
 import { detectAgents } from './lib/detect.mjs';
@@ -257,7 +258,7 @@ try {
     else if (command === 'memory') await (await import('./local/memory-cli.mjs')).main(args.slice(args.indexOf('memory') + 1), { json: JSON_OUT, Failure, interactive: TERMINAL });
     else if (command === 'usage') {
         if (!globalThis.Bun) throw new Failure('Usage reports are kept by the installed KeepPlain program (keepplain usage): this runs under Node.');
-        await (await import('./local/usage-cli.mjs')).main(args.slice(args.indexOf('usage') + 1), { json: JSON_OUT, Failure, interactive: TERMINAL, site, version: VERSION, token, account: savedUsername(site) });
+        await (await import('./local/usage-cli.mjs')).main(args.slice(args.indexOf('usage') + 1), { json: JSON_OUT, Failure, interactive: TERMINAL, site, version: VERSION, token, account: savedUsername(site), notConnected: () => notConnected('Usage reports go with your KeepPlain account: without one nothing is counted or sent.') });
     }
     else if (command === 'mcp') await localMcp();
     else if (command === 'serve') await (await import('./local/serve.mjs')).main(args.slice(args.indexOf('serve') + 1), { home: credentialsHome(), version: VERSION, Failure, site });
@@ -293,7 +294,7 @@ try {
 /** `keepplain help`: the commands a person runs, one a line; the ones hooks run are left out. */
 function help() {
     const commands = [
-        ['login', 'sign in through the browser'],
+        ['login', 'sign in through the browser: for sending sessions to the site and your rules from it (the rest works without)'],
         ['enable', 'connect Claude Code and Codex to KeepPlain'],
         ['import-past', 'import your sessions of the last 30 days to your private drafts, once'],
         ['disable', 'take that off again'],
@@ -322,7 +323,7 @@ function help() {
         ['memory review', 'the records the agents proposed, one at a time: keep, drop or skip, asked at the keyboard'],
         ['memory chat [on|off]', 'have an agent name each record as it proposes it, for your "keep N" in its chat (off by default: agents propose silently, and what waits is listed at the start of a session and in memory review)'],
         ['index [status|pending|on|off] [--rebuild]', "the local index of this computer's sessions: build it, see it, or let the agents keep it up to date"],
-        ['usage [show|on|off|forget]', 'a short daily report of how KeepPlain is used, only if you turn it on (asked at the keyboard): show says exactly what goes, forget also asks the site to delete what was sent'],
+        ['usage [show|on|off|forget]', 'a short daily report of how KeepPlain is used, only if you turn it on, signed in (asked at the keyboard): show says exactly what goes, forget also asks the site to delete what was sent'],
         ['handoff [agent] [--open]', "a brief of this session for another agent here: in the clipboard and a file, with the command to start it"],
         ['handoff on|off|<percent>', 'the offer to continue elsewhere when a limit passes the percent (90 by default)'],
         ['privacy [check --stdin]', 'the words hidden in every session; check shows what the check hides in a text'],
@@ -384,8 +385,9 @@ function sessionId(given = argId) {
     return id;
 }
 
-function notConnected() {
-    return Object.assign(new Failure(`This computer is not connected to ${site} yet. Run ${run('login')} first: it signs you in through the browser.`), { kind: 'not_connected' });
+/** Not signed in: what needs the account, $what (a sentence), said first where it is not sending a session. */
+function notConnected(what = null) {
+    return Object.assign(new Failure(`${what ? `${what} ` : ''}This computer is not connected to ${site} yet. Run ${run('login')} first: it signs you in through the browser.`), { kind: 'not_connected' });
 }
 
 /**
@@ -624,7 +626,7 @@ async function preview(id) {
     if (fork) console.log(`  Fork of:    session ${fork.session_id}: the draft and that session's Build link to each other once both are on the site`);
     if (earlier.length) console.log(`  Includes:   ${earlier.length} earlier session${earlier.length === 1 ? '' : 's'} it continued, oldest first, as one Build: ${earlier.map((e) => e.slice(0, 8)).join(', ')}`);
     if (continuation) console.log(`  Continues:  session ${continuation.session_id}: its lines at the start are that session's, counted there; the two Builds are linked on the site`);
-    console.log(`  Goes to:    ${goesTo.text}`);
+    console.log(`  Goes to:    ${goesTo.text}${goesTo.hint ? ` ${goesTo.hint}` : ''}`);
     if (draft) console.log(`  Updates your draft: ${draft} (sent before; while it is a draft, no second one is made)`);
     console.log(describePrivacy(privacy));
     if (VIA_CONNECTOR) console.log('Goes through the KeepPlain connector: it hands out a one-time upload link, then makes the draft.');
@@ -895,7 +897,8 @@ async function send(id) {
 
     // The text for a person, or the event for the desktop app.
     const say = (text, event = null) => (JSON_OUT ? event && emit(event) : console.log(text));
-    const where = team ? ` in ${team.name} (the team sees it, nobody else)` : started.space ? ' (private: only you see it)' : '';
+    // Who in a team sees its draft is the team's settings' (the owner's decision), not said to be the team alone.
+    const where = team ? ` in ${team.name} (who there sees it is up to the team's settings)` : started.space ? ' (private: only you see it)' : '';
     say(`${started.reused ? 'Updating the draft of this session' : 'Draft created'}${where}: ${started.edit_url}`, { event: 'created', edit_url: started.edit_url, reused: Boolean(started.reused), space });
     if (started.series) say(`Linked as the next part of the series "${started.series.title}": ${started.series.url}`);
     else if (continues) say(`Could not link it to "${continues}": use the link or slug of one of your own Builds. You can link it in the draft instead.`);
@@ -1008,13 +1011,19 @@ async function sendToLink(id, link) {
  * one of the repository's teams. What the site would refuse is refused here, in its words, before anything is sent
  * (the preview keeps nothing to send); the teams come from /api/v1/me, and without them (offline, not connected) the rule is spelled out.
  *
- * {text, space, team, keep_private, choices, refusal} — what preview --json gives as goes_to (refusal aside, kept for
- * the send): space personal | team | choose (the team must be named) | unknown (the teams could not be had); team
- * {slug, name} where it goes; keep_private whether --private is allowed here (null unknown); choices [{slug, name}]
- * only for a repository of several of the person's teams, the ones it may go to.
+ * {text, hint, space, team, repository_teams, keep_private, choices, refusal} — what preview --json gives as goes_to
+ * (refusal aside, kept for the send): text where it goes, for a person, with no command or flag in it (the app shows it
+ * as it is; changed 3.12.2026); hint the terminal's way to change it ("Add --private …", "--team=acme …"), or null:
+ * the terminal prints text and hint; space personal | team | choose (the team must be named) | unknown (the teams could
+ * not be had); team {slug, name} where it goes; repository_teams [{slug, name}] the teams whose repository it is
+ * (new 3.12.2026: named whether or not it goes to one, --private and a team waiting for consent included; [] none,
+ * null unknown); keep_private whether --private is allowed here (null unknown); choices [{slug, name}] only for a
+ * repository of several of the person's teams, the ones it may go to. Who in a team sees its draft is the team's
+ * settings' (the owner's decision): never said to be the team alone.
  */
 async function destination(git) {
     const own = 'your private Builds: only you see the draft';
+    const inTeam = 'who there sees the draft is up to the team\'s settings';
     let teams = null;
     if (token) {
         try {
@@ -1031,9 +1040,9 @@ async function destination(git) {
     const owner = remote?.match(/^https:\/\/github\.com\/([^/]+)\//)?.[1]?.toLowerCase();
     const shape = (t) => (t ? { slug: t.slug, name: t.name ?? t.slug } : null);
     if (teams === null) {
-        const to = (text, space, team = null) => ({ text, space, team, keep_private: null, choices: null, refusal: null });
+        const to = (text, space, team = null) => ({ text, hint: null, space, team, repository_teams: null, keep_private: null, choices: null, refusal: null });
         if (SPACE === 'personal') return to(`${own}, where the repository's team lets its sessions stay private (the site checks)`, 'personal');
-        if (SPACE) return to(`the ${SPACE} team, if the repository is the team's (the site checks): the team sees the draft, nobody else`, 'team', { slug: SPACE, name: SPACE });
+        if (SPACE) return to(`the ${SPACE} team, if the repository is the team's (the site checks): ${inTeam}`, 'team', { slug: SPACE, name: SPACE });
 
         return to(`the team whose repository it is, ${owner ? `if ${owner}/* belongs to one of your teams` : 'if the site finds it belongs to one of your teams'}; else ${own}`, 'unknown');
     }
@@ -1041,35 +1050,46 @@ async function destination(git) {
     const route = routeSession(teams, remote, SPACE);
     if (route.refused) throw Object.assign(new Failure(route.message), { reason: route.refused });
     const several = route.claimants.length > 1;
-    const to = (text) => ({
+    const to = (text, hint = null) => ({
         text,
+        hint,
         space: route.space,
         team: shape(route.team),
+        repository_teams: route.claimants.map(shape),
         keep_private: route.keep_private,
         choices: several ? route.claimants.map(shape) : null,
         refusal: route.space === 'choose' ? nameTheTeam(route) : null,
     });
+    const called = (t) => t.name ?? t.slug;
     const slugs = route.claimants.map((t) => `--team=${t.slug}`).join(' or ');
     if (route.space === 'choose') {
-        return to(`no space yet: ${nameTheTeam(route).message.replace(/^This repository/, 'the repository')} Preview it again with ${slugs}.`);
+        return to(`no space yet: ${nameTheTeam(route).message.replace(/^This repository/, 'the repository')}`, `Preview it again with ${slugs}.`);
     }
     if (route.space === 'team') {
         const why = SPACE ? '' : `, because ${owner}/* is the team's`;
-        const keep = route.keep_private ? (JSON_OUT ? '' : ' Add --private to keep it to yourself.') : ` ${route.team.name ?? route.team.slug} does not let its sessions stay private.`;
-        const other = several && !JSON_OUT ? ` The repository is also another of your teams': ${slugs} names the one.` : '';
+        const keep = route.keep_private ? '' : ` ${called(route.team)} does not let its sessions stay private.`;
+        const other = several ? ' The repository is also another of your teams\'.' : '';
+        const hint = [route.keep_private ? 'Add --private to keep it to yourself.' : null, several ? `${slugs} names the team.` : null].filter(Boolean).join(' ') || null;
 
-        return to(`the ${route.team.name ?? route.team.slug} team${why}: the team sees the draft, nobody else.${keep}${other}`);
+        return to(`the ${called(route.team)} team${why}: ${inTeam}.${keep}${other}`, hint);
     }
 
     // The repository's one team waits for the person to agree to what it sees now: the site keeps the session with them.
     if (route.held) {
-        const held = route.held.name ?? route.held.slug;
         const agree = route.held.consent_url ? `: ${route.held.consent_url}` : '';
 
-        return to(`${own}. The ${held} team changed what it sees and waits for you to agree${agree}; until you do, its sessions stay with you (--team=${route.held.slug} sends this one to it all the same).`);
+        return to(`${own}. The ${called(route.held)} team changed what it sees and waits for you to agree${agree}; until you do, its sessions stay with you.`, `--team=${route.held.slug} sends this one to it all the same.`);
+    }
+    // Kept to the person though the repository is a team's (--private, or several teams' that all let it): which team it
+    // is kept from is said, so nobody has to remember it from an earlier preview.
+    if (several) return to(`${own}. The repository is several of your teams' (${route.claimants.map(called).join(', ')}), each of which lets its sessions stay private.`, `${slugs} sends it to one of them.`);
+    if (route.claimants.length) {
+        const team = called(route.claimants[0]);
+
+        return to(`${own}. The repository is ${team}'s, and ${team} lets its sessions stay private.`, `Without --private it goes to ${team}.`);
     }
 
-    return to(several && !SPACE ? `${own}. The repository is several of your teams' (${route.claimants.map((t) => t.slug).join(', ')}): ${slugs} sends it to one of them.` : own);
+    return to(own);
 }
 
 /**
@@ -1208,9 +1228,14 @@ function logout() {
             // None, or not readable: nothing of this sign-in to take away.
         }
     }
-    if (JSON_OUT) return emit({ signed_out: forgot, site });
+    // The usage reports are the account's (3.12.2026): off with its sign-in, the install id and the counts not sent
+    // deleted, so nothing is counted signed out, nor sent as the next account's. What was sent stays shown as sent.
+    const consent = forgot ? usageConsent(credentialsHome()) : null;
+    const usageOff = Boolean(consent && (!consent.site || consent.site.replace(/\/+$/, '') === site.replace(/\/+$/, '')));
+    if (usageOff) setUsageConsent(credentialsHome(), false);
+    if (JSON_OUT) return emit({ signed_out: forgot, site, usage_off: usageOff });
     console.log(forgot
-        ? `Signed out of ${site} on this computer. The token still exists on the site: remove it under Settings → Agent plugins.`
+        ? `Signed out of ${site} on this computer. The token still exists on the site: remove it under Settings → Agent plugins.${usageOff ? ' Usage reports are off too: they go with an account (keepplain usage on, once you sign in again).' : ''}`
         : `This computer was not signed in to ${site}.`);
 }
 
@@ -1588,25 +1613,34 @@ async function rulesFetch() {
     if (!token || !rulesOn(site)) return;
     try {
         const root = projectRoot(option('cwd') || process.cwd());
-        const entry = await fetchRules(site, root, (path, headers) => signedGet(path, headers, 5000));
-        // The site's rules go into the memory as candidates (plan, stage M2): given to no session until the person
-        // accepts them. Only the installed program, as Bun runs it, has the memory store; under Node this does nothing.
-        if (globalThis.Bun && Array.isArray(entry?.records) && entry.records.length) {
-            const { memoryPath, openMemory, projectKeys } = await import('./local/memory-store.mjs');
-            const { ingestSiteRules } = await import('./local/memory-records.mjs');
-            const db = await openMemory(memoryPath(credentialsHome()));
-            try {
-                // A team's rules are kept for this repository's project only; its key is noted, so its sessions find them.
-                const project = projectOf(root);
-                if (project) projectKeys(db, project);
-                ingestSiteRules(db, entry.records, { project });
-            } finally {
-                db.close();
-            }
-        }
+        await keepSiteRules(root, await fetchRules(site, root, (path, headers) => signedGet(path, headers, 5000)));
     } catch {
         // The next start tries again.
     }
+}
+
+/**
+ * The site's rules of $entry into the memory as candidates (plan, stage M2): given to no session until the person
+ * accepts them. Only the installed program, as Bun runs it, has the memory store; under Node this does nothing. How
+ * many records the site gave.
+ */
+async function keepSiteRules(root, entry) {
+    const records = Array.isArray(entry?.records) ? entry.records : [];
+    if (globalThis.Bun && records.length) {
+        const { memoryPath, openMemory, projectKeys } = await import('./local/memory-store.mjs');
+        const { ingestSiteRules } = await import('./local/memory-records.mjs');
+        const db = await openMemory(memoryPath(credentialsHome()));
+        try {
+            // A team's rules are kept for this repository's project only; its key is noted, so its sessions find them.
+            const project = projectOf(root);
+            if (project) projectKeys(db, project);
+            ingestSiteRules(db, records, { project });
+        } finally {
+            db.close();
+        }
+    }
+
+    return records.length;
 }
 
 /**
@@ -1619,6 +1653,19 @@ async function rulesFetch() {
 async function rules(mode) {
     if (JSON_OUT && (mode === 'on' || mode === 'off' || !mode)) {
         if (mode) setRulesOn(site, mode === 'on');
+        // --refresh asks the site now (3.12.2026: it answered {rules} and asked nothing, signed in or not): the rules are
+        // the site's, so not signed in it is not_connected; what came waits in the memory as a fetch leaves it.
+        if (args.includes('--refresh')) {
+            if (!token) throw notConnected('Your rules come from the site.');
+            const root = projectRoot(option('cwd') || process.cwd());
+            let entry;
+            try {
+                entry = await fetchRules(site, root, (path, headers) => signedGet(path, headers, 8000));
+            } catch {
+                throw new Failure(`Could not reach ${site} to ask for the rules. Try again in a moment.`);
+            }
+            return emit({ rules: rulesOn(site), refreshed: true, records: await keepSiteRules(root, entry), off_on_site: Boolean(entry?.off) });
+        }
         return emit({ rules: rulesOn(site) });
     }
     // Where the rules go: the memory, which only the installed program has (Bun's SQLite); without it a session is told
@@ -3009,6 +3056,9 @@ function sleep(ms) {
 function limitsHooks() {
     return {
         site,
+        // limits share and share on need the account; share off and the rest do not.
+        signedIn: Boolean(token),
+        notConnected: () => notConnected('The fitted numbers go to your KeepPlain account.'),
         prices: async () => {
             const { priceEntry, priceTable } = await import('./local/pricing.mjs');
             const { models } = priceTable(credentialsHome());

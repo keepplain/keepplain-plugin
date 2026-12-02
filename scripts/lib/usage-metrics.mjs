@@ -6,7 +6,9 @@
  * Everything lives in one folder, ~/.keepplain/usage-reports/ (or under KEEPPLAIN_HOME), read alike by the terminal's
  * commands, `keepplain serve` and the agents' hooks:
  *   consent.json        {on: true, install, since, site, account}: the consent, the install id (a random UUID v4 made
- *                       at the yes, a new one for another account), when; no file means no consent
+ *                       at the yes, a new one when the site says another install took it), when; no file means no
+ *                       consent. Given signed in only, and an account's (3.12.2026): logout turns it off, and a send
+ *                       under another account turns it off and sends nothing (sendDue, skipped another_account)
  *   counts-<day>.jsonl  the counts of a UTC day, a line per count ({"k": "hooks.memory", "n": "codex"}): appended, so the
  *                       hooks of several sessions, serve and the terminal can count at once without reading anything
  *   app.json            {version, at}: the desktop app's version as it last told serve (the report's "app")
@@ -320,6 +322,8 @@ export async function sendDue({ home, site, token, version, gather, account = nu
     if ((reports.retry_at ?? 0) > now) return { sent: [], skipped: 'rate_limited' };
     if (!takeLock(home, now)) return { sent: [], busy: true };
     const out = [];
+    let skipped = null;
+    let c = consent;
     try {
         delete reports.blocked;
         reports.next_at = now + HOUR_MS;
@@ -329,12 +333,17 @@ export async function sendDue({ home, site, token, version, gather, account = nu
             if (r?.ok) reports.forget = reports.forget.filter((i) => i !== install);
         }
         if (!reports.forget?.length) delete reports.forget;
-        let c = consent;
+        // Another account than the one the consent was given under (3.12.2026; before, an install id of its own, and the
+        // days counted under the first went as the second's): the consent was that account's, so it ends here, with
+        // the counts not sent, and nothing goes. The person signed in now says yes for themselves.
+        if (c && account && c.account && c.account !== account) {
+            setUsageConsent(home, false);
+            c = null;
+            skipped = 'another_account';
+        }
         if (c) {
             dropOld(home, now);
-            // Another account than the one the consent was given under: an install id of its own (the contract).
-            if (account && c.account && c.account !== account) c = rewriteInstall(home, c, account, now);
-            else if (account && !c.account) {
+            if (account && !c.account) {
                 c = { ...c, account };
                 writeJson(consentFile(home), c);
             }
@@ -400,14 +409,14 @@ export async function sendDue({ home, site, token, version, gather, account = nu
             }
         }
         // Off, and the last delete the site owed done: nothing of the reports left on this computer.
-        if (!consent && !reports.forget?.length && !Object.keys(reports.days).length) rmSync(reportsFile(home), { force: true });
+        if (!c && !reports.forget?.length && !Object.keys(reports.days).length) rmSync(reportsFile(home), { force: true });
         else writeJson(reportsFile(home), reports);
     } finally {
         rmSync(lockFile(home), { force: true });
-        if (!consent) dropEmptyDir(home);
+        if (!c) dropEmptyDir(home);
     }
 
-    return { sent: out };
+    return { sent: out, ...(skipped ? { skipped } : {}) };
 }
 
 function rewriteInstall(home, c, account, now) {

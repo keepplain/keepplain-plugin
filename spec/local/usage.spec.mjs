@@ -99,6 +99,31 @@ test('without the consent nothing is counted, no file is written and no request 
 test('the consent is the person\'s: refused from an agent\'s shell and from a pipe; the app counts only what the contract lists', { timeout: 60_000 }, async () => {
     const home = join(temp, 'consent');
     mkdirSync(home, { recursive: true });
+    // The reports go with an account (3.12.2026): before a sign-in the yes is refused, and no install id is made.
+    const before = start(home, 'http://127.0.0.1:9');
+    try {
+        const refused = await before.send('usage.consent', { on: true });
+        assert.equal(refused.error?.code, -32009);
+        assert.deepEqual(refused.error?.data, { why: 'not_connected', site: 'http://127.0.0.1:9' });
+        assert.equal((await before.send('usage.status')).result.signed_in, false);
+        assert.equal(usageConsent(home), null);
+        assert.equal(existsSync(usageDir(home)), false, 'nothing written');
+        // A no always goes.
+        assert.equal((await before.send('usage.consent', { on: false })).result.on, false);
+    } finally {
+        await before.close();
+    }
+    const unsigned = { ...process.env, KEEPPLAIN_HOME: home, KEEPPLAIN_NO_UPDATE_CHECK: '1', KEEPPLAIN_URL: 'http://127.0.0.1:9' };
+    delete unsigned.KEEPPLAIN_TOKEN;
+    for (const args of [['usage', 'on'], ['usage', 'on', '--json']]) {
+        const r = spawnSync(process.execPath, [KEEPPLAIN, ...args, '--json'], { encoding: 'utf8', env: unsigned, input: 'yes\n' });
+        assert.equal(r.status, 1, args.join(' '));
+        assert.equal(JSON.parse(r.stdout.trim()).code, 'not_connected', args.join(' '));
+        assert.match(JSON.parse(r.stdout.trim()).error, /^Usage reports go with your KeepPlain account: without one nothing is counted or sent\. /);
+        assert.equal(usageConsent(home), null, args.join(' '));
+    }
+
+    writeFileSync(join(home, 'credentials.json'), JSON.stringify({ 'http://127.0.0.1:9': { token: 'ct_mara', username: 'mara' } }));
     const agent = start(home, 'http://127.0.0.1:9', { agent: { CLAUDECODE: '1' } });
     const app = start(home, 'http://127.0.0.1:9');
     try {
@@ -106,6 +131,7 @@ test('the consent is the person\'s: refused from an agent\'s shell and from a pi
         assert.equal((await agent.send('usage.forget')).error?.code, -32001);
         const on = (await app.send('usage.consent', { on: true })).result;
         assert.equal(on.on, true);
+        assert.equal(on.account, 'mara', 'the account it was given under');
         assert.match(on.install, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
         assert.equal((await app.send('usage.count', { screen: 'home' })).result.counted, true);
         assert.equal((await app.send('usage.count', { action: 'search_empty' })).result.counted, true);

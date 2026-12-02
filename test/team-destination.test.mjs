@@ -140,19 +140,28 @@ function session(remote) {
     writeFileSync(join(home, 'ct', 'sessions', `${id}.json`), JSON.stringify({ session_id: id, cwd: repo.dir, head: repo.hashes[0] }));
     return id;
 }
+/** goes_to without its words; the text has no flag in it (3.12.2026: the app shows it as it is), the hint is the terminal's. */
 const where = (p) => {
-    const { text, ...rest } = p.goes_to;
+    const { text, hint, ...rest } = p.goes_to;
     assert.equal(typeof text, 'string');
+    assert.doesNotMatch(text, /--[a-z]/, `no flag in goes_to.text: ${text}`);
+    assert.doesNotMatch(text, /nobody else/, 'who in a team sees the draft is the team\'s settings\'');
+    assert.ok(hint === null || /--(private|team)/.test(hint), `hint: ${hint}`);
     return rest;
 };
+const ACME = { slug: 'acme', name: 'Acme' };
+const LABS = { slug: 'labs', name: 'Acme Labs' };
 
 test('a team that keeps its sessions: the session goes to it, and --private is refused here in the site\'s words', async () => {
     teams = [team('acme', ['acme-inc'], { members_keep_private: false })];
     const id = session('git@github.com:acme-inc/billing.git');
 
-    assert.deepEqual(where(await json(['preview', id, '--whole'])), { space: 'team', team: { slug: 'acme', name: 'Acme' }, keep_private: false, choices: null });
+    const keeps = await json(['preview', id, '--whole']);
+    assert.deepEqual(where(keeps), { space: 'team', team: ACME, repository_teams: [ACME], keep_private: false, choices: null });
+    assert.equal(keeps.goes_to.text, "the Acme team, because acme-inc/* is the team's: who there sees the draft is up to the team's settings. Acme does not let its sessions stay private.");
+    assert.equal(keeps.goes_to.hint, null);
     const text = await cli(['preview', id, '--whole']);
-    assert.match(text.out, /Goes to: +the Acme team, because acme-inc\/\* is the team's: the team sees the draft, nobody else\. Acme does not let its sessions stay private\./);
+    assert.match(text.out, /Goes to: +the Acme team, because acme-inc\/\* is the team's: who there sees the draft is up to the team's settings\. Acme does not let its sessions stay private\.\n/);
     assert.doesNotMatch(text.out, /Add --private/);
 
     const before = imports.length;
@@ -167,8 +176,15 @@ test('a team that keeps its sessions: the session goes to it, and --private is r
 
     // The team lets it: --private is said to be there, and goes.
     teams = [team('acme', ['acme-inc'])];
-    assert.equal(where(await json(['preview', id, '--whole'])).keep_private, true);
-    assert.equal(where(await json(['preview', id, '--whole', '--private'])).space, 'personal');
+    const lets = await json(['preview', id, '--whole']);
+    assert.equal(where(lets).keep_private, true);
+    assert.equal(lets.goes_to.hint, 'Add --private to keep it to yourself.');
+    assert.match((await cli(['preview', id, '--whole'])).out, /settings\. Add --private to keep it to yourself\.\n/);
+    // Kept to the person: the team it is kept from is still named (repository_teams), in the words too.
+    const kept = await json(['preview', id, '--whole', '--private']);
+    assert.deepEqual(where(kept), { space: 'personal', team: null, repository_teams: [ACME], keep_private: true, choices: null });
+    assert.equal(kept.goes_to.text, "your private Builds: only you see the draft. The repository is Acme's, and Acme lets its sessions stay private.");
+    assert.equal(kept.goes_to.hint, 'Without --private it goes to Acme.');
     assert.equal((await cli(['send', id])).ok, true);
     assert.equal(imports.at(-1).space, 'personal');
 });
@@ -177,9 +193,12 @@ test('a team that waits for the person\'s consent: the preview says the session 
     teams = [team('acme', ['acme-inc'], { members_keep_private: false, consent_pending: true, consent_url: 'https://keepplain.test/t/acme/consent' })];
     const id = session('git@github.com:acme-inc/billing.git');
 
-    assert.deepEqual(where(await json(['preview', id, '--whole'])), { space: 'personal', team: null, keep_private: true, choices: null });
+    const held = await json(['preview', id, '--whole']);
+    assert.deepEqual(where(held), { space: 'personal', team: null, repository_teams: [ACME], keep_private: true, choices: null });
+    assert.equal(held.goes_to.text, 'your private Builds: only you see the draft. The Acme team changed what it sees and waits for you to agree: https://keepplain.test/t/acme/consent; until you do, its sessions stay with you.');
+    assert.equal(held.goes_to.hint, '--team=acme sends this one to it all the same.');
     const text = await cli(['preview', id, '--whole']);
-    assert.match(text.out, /Goes to: +your private Builds: only you see the draft\. The Acme team changed what it sees and waits for you to agree: https:\/\/keepplain\.test\/t\/acme\/consent; until you do, its sessions stay with you \(--team=acme sends this one to it all the same\)\./);
+    assert.match(text.out, /Goes to: +your private Builds: only you see the draft\. The Acme team changed what it sees and waits for you to agree: https:\/\/keepplain\.test\/t\/acme\/consent; until you do, its sessions stay with you\. --team=acme sends this one to it all the same\./);
     // Sent with no space named: the site decides, and holds it back.
     assert.equal((await cli(['send', id])).ok, true);
     assert.equal(imports.at(-1).space, null);
@@ -191,7 +210,9 @@ test('a repository of several teams, one of which keeps its sessions: the team i
     teams = [team('acme', ['acme-inc']), team('labs', ['acme-inc'], { members_keep_private: false })];
     const id = session('git@github.com:acme-inc/billing.git');
 
-    assert.deepEqual(where(await json(['preview', id, '--whole'])), { space: 'choose', team: null, keep_private: false, choices: [{ slug: 'acme', name: 'Acme' }, { slug: 'labs', name: 'Acme Labs' }] });
+    const choose = await json(['preview', id, '--whole']);
+    assert.deepEqual(where(choose), { space: 'choose', team: null, repository_teams: [ACME, LABS], keep_private: false, choices: [ACME, LABS] });
+    assert.equal(choose.goes_to.hint, 'Preview it again with --team=acme or --team=labs.');
     assert.match((await cli(['preview', id, '--whole'])).out, /Goes to: +no space yet: .*name the team the session goes to\. Preview it again with --team=acme or --team=labs\./);
     const before = imports.length;
     const send = await json(['send', id]);
@@ -201,13 +222,19 @@ test('a repository of several teams, one of which keeps its sessions: the team i
     assert.equal(imports.length, before, 'refused here, nothing uploaded');
 
     // Named: it goes there, the other team still offered to switch to.
-    assert.deepEqual(where(await json(['preview', id, '--whole', '--team=labs'])), { space: 'team', team: { slug: 'labs', name: 'Acme Labs' }, keep_private: false, choices: [{ slug: 'acme', name: 'Acme' }, { slug: 'labs', name: 'Acme Labs' }] });
+    const named = await json(['preview', id, '--whole', '--team=labs']);
+    assert.deepEqual(where(named), { space: 'team', team: LABS, repository_teams: [ACME, LABS], keep_private: false, choices: [ACME, LABS] });
+    assert.equal(named.goes_to.text, "the Acme Labs team: who there sees the draft is up to the team's settings. Acme Labs does not let its sessions stay private. The repository is also another of your teams'.");
+    assert.equal(named.goes_to.hint, '--team=acme or --team=labs names the team.');
     assert.equal((await cli(['send', id])).ok, true);
     assert.equal(imports.at(-1).space, 'labs');
 
     // Both let it: it stays private, either may be named.
     teams = [team('acme', ['acme-inc']), team('labs', ['acme-inc'])];
-    assert.deepEqual(where(await json(['preview', id, '--whole'])), { space: 'personal', team: null, keep_private: true, choices: [{ slug: 'acme', name: 'Acme' }, { slug: 'labs', name: 'Acme Labs' }] });
+    const both = await json(['preview', id, '--whole']);
+    assert.deepEqual(where(both), { space: 'personal', team: null, repository_teams: [ACME, LABS], keep_private: true, choices: [ACME, LABS] });
+    assert.equal(both.goes_to.text, "your private Builds: only you see the draft. The repository is several of your teams' (Acme, Acme Labs), each of which lets its sessions stay private.");
+    assert.equal(both.goes_to.hint, '--team=acme or --team=labs sends it to one of them.');
 });
 
 test('a site that does not say the setting: kept private as before; a refusal of its own comes with its reason and words', async () => {

@@ -140,6 +140,9 @@ export const USAGE_METHODS = {
         decision: true,
         run: (s, p) => {
             if (typeof p.on !== 'boolean') throw new RpcError(-32602, 'on is true (send daily usage reports) or false (stop: the install id and the counts not sent are deleted).');
+            // The reports go with an account (3.12.2026: the account is optional, and without one nothing is counted or
+            // sent): a yes before a sign-in is refused, and no install id is made. A no always goes.
+            if (p.on && !(s.site && savedToken(s.site, s.home))) throw new RpcError(-32009, `Usage reports go with your KeepPlain account: without one nothing is counted or sent. Sign in to ${s.site ?? 'KeepPlain'} first.`, { why: 'not_connected', site: s.site ?? null });
             setUsageConsent(s.home, p.on, { site: s.site, account: s.site ? savedUsername(s.site, s.home) : null });
             // The app's version told before the yes, kept now that it may be (serve.hello keeps it from here on).
             if (p.on && s.appVersion) noteAppVersion(s.home, s.appVersion);
