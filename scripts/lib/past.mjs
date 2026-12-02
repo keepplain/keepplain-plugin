@@ -249,7 +249,8 @@ export function teamOffers(sessions, teams, modeOf) {
         .map((team) => {
             const mine = sessions.filter((s) => {
                 const route = routeSession(known, s.remote ?? null);
-                return route.space === 'team' && route.team.slug === team.slug && route.keep_private;
+                // A team that waits for the person's consent (route.held) is still the repository's: offered, not ticked.
+                return (route.space === 'team' ? route.team : route.held)?.slug === team.slug && route.keep_private;
             });
             // Consent for the future sessions is consent for these: auto mode sends this computer's sessions there.
             const consents = (agent) => !team.consent_pending && (modeOf(agent) === 'all' || (modeOf(agent) === 'team' && team.auto_capture));

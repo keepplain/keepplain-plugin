@@ -122,19 +122,24 @@ export function routeSession(teams, remote, space = null) {
     const facts = { claimants: claim, keep_private: holding.length === 0 };
     const refuse = (reason, message) => ({ ...facts, refused: reason, message });
     if (space === 'personal') {
-        if (holding.length) return refuse('team_keeps_sessions', `This session is from ${called(holding[0])}'s repository, and ${called(holding[0])} does not let its sessions stay private: it goes to the team, and who there sees it is up to the team's settings.`);
+        // Every team that keeps them, as the site names them (checked against the site, 2.12.2026).
+        const names = holding.map(called).join(', ');
+        if (holding.length) return refuse('team_keeps_sessions', `This session is from ${names}'s repository, and ${names} does not let its sessions stay private: it goes to the team, and who there sees it is up to the team's settings.`);
         return { ...facts, space: 'personal' };
     }
     if (space) {
         const team = teams.find((t) => t.slug === space);
-        if (!team) return refuse('not_your_team', `You are not in a team called "${space}".${teams.length ? ` Your teams: ${teams.map((t) => t.slug).join(', ')}.` : ''}`);
+        if (!team) return refuse('not_your_team', `You are not in a team called "${space}". Your teams: ${teams.map((t) => t.slug).join(', ') || 'none'}.`);
         if (!claim.includes(team)) {
             if (!/^https:\/\/github\.com\//.test(remote ?? '')) return refuse('no_repository', `A session outside a GitHub repository stays private: it cannot go to ${called(team)}.`);
             return refuse('not_this_teams_repository', `This repository is not ${called(team)}'s: only sessions from ${called(team)}'s repositories go to it.`);
         }
         return { ...facts, space: 'team', team };
     }
-    if (claim.length === 1) return { ...facts, space: 'team', team: claim[0] };
+    // The repository's one team, unless it waits for the person to agree to what it sees now: until then the session
+    // stays with them (TeamRouter::agreed, heldBack; the site made such a draft private where the preview said the team,
+    // checked against the site 3.12.2026). A team named by hand takes it all the same.
+    if (claim.length === 1) return claim[0].consent_pending ? { ...facts, space: 'personal', held: claim[0] } : { ...facts, space: 'team', team: claim[0] };
     if (holding.length) return { ...facts, space: 'choose' };
 
     return { ...facts, space: 'personal' };
@@ -142,9 +147,9 @@ export function routeSession(teams, remote, space = null) {
 
 /** The site's refusal of a session of several teams' repository sent with no team named (routeSession's 'choose'). */
 export function nameTheTeam(route) {
-    const holding = route.claimants.find((t) => !mayKeep(t));
+    const holding = route.claimants.filter((t) => !mayKeep(t)).map(called).join(', ');
 
-    return { refused: 'name_the_team', message: `This repository belongs to several of your teams (${route.claimants.map((t) => t.slug).join(', ')}), and ${called(holding)} does not let its sessions stay private: name the team the session goes to.` };
+    return { refused: 'name_the_team', message: `This repository belongs to several of your teams (${route.claimants.map((t) => t.slug).join(', ')}), and ${holding} does not let its sessions stay private: name the team the session goes to.` };
 }
 
 /** The reasons the site refuses a space for (error.reason of a 422 from POST /api/v1/imports). */
@@ -158,7 +163,8 @@ export function teamDecision(teams, remote) {
     const route = routeSession(teams, remote);
     // Several teams' repository, one of which keeps its sessions: the person names the team, auto mode does not choose.
     if (route.space === 'choose') return { why: 'name the team', log: `skipped: ${nameTheTeam(route).message} Auto mode does not choose: send it with --team=<slug> (looked at again when the session grows).` };
-    const team = route.space === 'team' ? route.team : null;
+    // A team that waits for the person's consent holds its sessions back (route.held): said so below, not as no team's.
+    const team = route.space === 'team' ? route.team : (route.held ?? null);
     if (!team?.auto_capture) {
         const cut = teams.some((t) => t.truncated) ? ' The site cut the list of a team\'s repositories short: one under the team\'s GitHub owners always counts.' : '';
         return { why: 'not a team repository', log: `skipped: not a repository of a team that asks for automatic sending (looked at again when the session grows).${cut}` };

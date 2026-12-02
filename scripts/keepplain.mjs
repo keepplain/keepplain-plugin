@@ -1061,6 +1061,14 @@ async function destination(git) {
         return to(`the ${route.team.name ?? route.team.slug} team${why}: the team sees the draft, nobody else.${keep}${other}`);
     }
 
+    // The repository's one team waits for the person to agree to what it sees now: the site keeps the session with them.
+    if (route.held) {
+        const held = route.held.name ?? route.held.slug;
+        const agree = route.held.consent_url ? `: ${route.held.consent_url}` : '';
+
+        return to(`${own}. The ${held} team changed what it sees and waits for you to agree${agree}; until you do, its sessions stay with you (--team=${route.held.slug} sends this one to it all the same).`);
+    }
+
     return to(several && !SPACE ? `${own}. The repository is several of your teams' (${route.claimants.map((t) => t.slug).join(', ')}): ${slugs} sends it to one of them.` : own);
 }
 

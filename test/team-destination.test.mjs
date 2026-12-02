@@ -12,7 +12,7 @@ import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { teamOffers } from '../scripts/lib/past.mjs';
-import { routeSession, teamsOf } from '../scripts/lib/teams.mjs';
+import { nameTheTeam, routeSession, teamsOf } from '../scripts/lib/teams.mjs';
 import { coders, makeRepo } from './helpers.mjs';
 
 const run = promisify(execFile);
@@ -40,6 +40,17 @@ test('the rule: the repository\'s team, kept private where it lets it, a team na
     assert.equal(route([keeps], acme, 'personal').refused, 'team_keeps_sessions');
     // While the person has not agreed to the team's new setting, the old terms hold.
     assert.equal(route([{ ...keeps, consent_pending: true }], acme, 'personal').space, 'personal');
+    // ...and the session stays with the person when no team is named (TeamRouter::agreed holds it back: the site made
+    // such a draft private, checked against it 3.12.2026); a team named by hand takes it all the same.
+    const pending = route([{ ...keeps, consent_pending: true }], acme);
+    assert.deepEqual([pending.space, pending.held?.slug, pending.keep_private], ['personal', 'acme', true]);
+    assert.equal(route([{ ...lets, consent_pending: true }], acme).space, 'personal');
+    assert.equal(route([{ ...keeps, consent_pending: true }], acme, 'acme').team.slug, 'acme');
+    // The site's words, joined as it joins them: every team that keeps the sessions, and "none" for no teams.
+    const two = [keeps, team('labs', ['acme-inc'], { members_keep_private: false })];
+    assert.equal(route(two, acme, 'personal').message, 'This session is from Acme, Acme Labs\'s repository, and Acme, Acme Labs does not let its sessions stay private: it goes to the team, and who there sees it is up to the team\'s settings.');
+    assert.equal(route([], acme, 'acme').message, 'You are not in a team called "acme". Your teams: none.');
+    assert.equal(nameTheTeam(route(two, acme)).message, 'This repository belongs to several of your teams (acme, labs), and Acme, Acme Labs does not let its sessions stay private: name the team the session goes to.');
     // A site that does not say the setting (before 2.12.2026): it may stay private, as it could.
     const { members_keep_private: _, ...old } = keeps;
     assert.equal(route([{ ...old, members_keep_private: undefined }], acme, 'personal').space, 'personal');
@@ -160,6 +171,20 @@ test('a team that keeps its sessions: the session goes to it, and --private is r
     assert.equal(where(await json(['preview', id, '--whole', '--private'])).space, 'personal');
     assert.equal((await cli(['send', id])).ok, true);
     assert.equal(imports.at(-1).space, 'personal');
+});
+
+test('a team that waits for the person\'s consent: the preview says the session stays with them, as the site keeps it', async () => {
+    teams = [team('acme', ['acme-inc'], { members_keep_private: false, consent_pending: true, consent_url: 'https://keepplain.test/t/acme/consent' })];
+    const id = session('git@github.com:acme-inc/billing.git');
+
+    assert.deepEqual(where(await json(['preview', id, '--whole'])), { space: 'personal', team: null, keep_private: true, choices: null });
+    const text = await cli(['preview', id, '--whole']);
+    assert.match(text.out, /Goes to: +your private Builds: only you see the draft\. The Acme team changed what it sees and waits for you to agree: https:\/\/keepplain\.test\/t\/acme\/consent; until you do, its sessions stay with you \(--team=acme sends this one to it all the same\)\./);
+    // Sent with no space named: the site decides, and holds it back.
+    assert.equal((await cli(['send', id])).ok, true);
+    assert.equal(imports.at(-1).space, null);
+    // Named by hand, it goes to the team.
+    assert.deepEqual(where(await json(['preview', id, '--whole', '--team=acme'])).team, { slug: 'acme', name: 'Acme' });
 });
 
 test('a repository of several teams, one of which keeps its sessions: the team is named, and the send refuses until it is', async () => {
