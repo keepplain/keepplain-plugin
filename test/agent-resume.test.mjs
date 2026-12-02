@@ -90,10 +90,21 @@ test('Claude Code with no program: false', () => {
     assert.equal(agent('claude-code').resume, false);
 });
 
-test('where the line is not known here it is null, even with the program found', () => {
+test('where the line is not known here it is null, even with the program found: Cursor and Antigravity', () => {
     const cursor = file('local', 'cursor-agent', 'cursor-agent.exe');
     if (process.platform === 'win32') assert.equal(agent('cursor').cli, cursor);
-    for (const id of ['cursor', 'pi', 'antigravity']) assert.equal(agent(id).resume ?? null, null, id);
+    const agy = inPath('agy');
+    assert.equal(agent('antigravity').cli, agy);
+    for (const id of ['cursor', 'antigravity']) assert.equal(agent(id).resume, null, id);
+    // Not known stays not known with no program as well: "no program" is not said of them.
+    for (const id of ['cursor', 'antigravity']) assert.equal(detectAgents({ ...env, PATH: '', Path: '', LOCALAPPDATA: join(dir, 'none') }).find((a) => a.id === id).resume, null, id);
+});
+
+test('Pi goes on with a session by its id: pi --session <id>, the program by its full path; false without one', () => {
+    assert.equal(agent('pi').resume, false);
+    const pi = inPath('pi');
+    assert.deepEqual(agent('pi').resume, [pi, '--session', '{session}']);
+    assert.deepEqual(agent('pi').start, [pi, '{prompt}'], 'its start line stays as it was');
 });
 
 /** status --json's agents, run with the fake folders. */
@@ -117,6 +128,7 @@ async function statusAgents() {
 test('status --json gives each agent its resume next to its cli', async () => {
     const claude = inPath('claude');
     const codex = inPath('codex');
+    const pi = inPath('pi');
     mkdirSync(join(dir, 'claude'), { recursive: true });
     mkdirSync(join(dir, 'codex'), { recursive: true });
     const agents = await statusAgents();
@@ -125,7 +137,9 @@ test('status --json gives each agent its resume next to its cli', async () => {
     assert.deepEqual(of('claude-code').resume, [claude, '--resume', '{session}']);
     assert.equal(of('codex').cli, codex);
     assert.deepEqual(of('codex').resume, [codex, 'resume', '{session}']);
-    for (const a of agents.filter((x) => !['claude-code', 'codex'].includes(x.id))) assert.equal(a.resume, null, a.id);
+    assert.equal(of('pi').cli, pi);
+    assert.deepEqual(of('pi').resume, [pi, '--session', '{session}']);
+    for (const id of ['cursor', 'antigravity']) assert.equal(of(id).resume, null, id);
 });
 
 test('status --json keeps the no apart from the unknown: Codex here without a program is false', async () => {

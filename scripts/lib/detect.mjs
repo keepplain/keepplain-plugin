@@ -76,7 +76,8 @@ function commandLine(cli, words, slot) {
 /**
  * How a terminal goes on with one of the agent's sessions (resume, the session id as '{session}') and starts a new one
  * with a first message (start, the message as '{prompt}'): argvs, false when there is no program here to do it with,
- * null where it is not known (resume of Cursor, Pi, Antigravity).
+ * null where it is not known (resume of Cursor and Antigravity: no way of theirs was confirmed, and "no program" cannot
+ * be said of them either).
  *
  *   Claude Code  claude --resume <id>; claude <prompt>. The copy the Claude desktop app runs is the whole CLI (its help
  *                has both), and runs from outside the app.
@@ -87,7 +88,13 @@ function commandLine(cli, words, slot) {
  *                the server inside the one process. A `codex` in PATH (npm, the standalone installer) is packaged and is
  *                run as it is.
  *   Cursor       cursor-agent <prompt>, from PATH or where its installer puts it; the IDE alone has no start.
- *   Pi           pi <prompt>.
+ *   Pi           pi --session <id>; pi <prompt>. Its help: "--session <path|id>  Use specific session file or partial
+ *                UUID". The id is the one in the session file's name (pi.mjs, piIdOf), the header's id. Pi looks for it
+ *                among the sessions of the folder it runs in first, then of every folder, where it asks whether to fork
+ *                the session into the folder it runs in: it is run from the session's folder. It looks in its sessions
+ *                folder as its environment says (PI_CODING_AGENT_DIR, PI_CODING_AGENT_SESSION_DIR, the sessionDir
+ *                setting), so it finds the session where the index found it when it runs with the same; an id found
+ *                nowhere ends it with "No session found matching '<id>'" and 1.
  *   Antigravity  agy -i <prompt>: the message after -i, to stay open after it.
  */
 const LINES = {
@@ -97,7 +104,7 @@ const LINES = {
         return { resume: commandLine(cli, ['resume', ...words], '{session}'), start: commandLine(cli, words, '{prompt}') };
     },
     cursor: (cli) => ({ resume: null, start: commandLine(cli, [], '{prompt}') }),
-    pi: (cli) => ({ resume: null, start: commandLine(cli, [], '{prompt}') }),
+    pi: (cli) => ({ resume: commandLine(cli, ['--session'], '{session}'), start: commandLine(cli, [], '{prompt}') }),
     antigravity: (cli) => ({ resume: null, start: commandLine(cli, ['-i'], '{prompt}') }),
 };
 
