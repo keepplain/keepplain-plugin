@@ -495,8 +495,12 @@ test('what the snapshots saw cleared by the person: said apart from no snapshots
         const other = (await blame('other.ts'));
         assert.equal(other.edits[other.at('export const OTHER = 2;').edit]?.basis, 'snapshot');
         const before = (await verdicts())['other.ts'];
+        // What the Storage screen says before the clear: how many Bring back would return after it (snapshotted).
+        const would = (await app.ok('storage.usage')).parts.worktree.snapshotted;
+        assert.ok(would > 0);
         const cleared = await app.ok('storage.clear', { parts: ['worktree'] });
         assert.ok(cleared.usage.parts.worktree.cleared > 0, 'its sessions kept, as cleared');
+        assert.deepEqual([cleared.usage.parts.worktree.restorable, cleared.usage.parts.worktree.snapshotted], [would, 0], 'as many to bring back as were said');
         assert.equal(cleared.usage.parts.worktree.intervals, 0);
         // A had snapshots: what they saw is cleared, not "none".
         assert.equal((await blame('pay.ts')).at('// reviewed').snapshots, 'cleared');

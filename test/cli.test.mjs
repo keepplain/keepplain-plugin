@@ -1166,8 +1166,13 @@ test('secrets are redacted before anything leaves, and --keep sends a chosen val
     assert.deepEqual(privacy, { v: 1, found: { GITHUB_TOKEN: 1, TERM: 1 }, paths: 1, kept: [hash] });
 });
 
-test('logout forgets the token on this computer', async () => {
+test('logout forgets the token on this computer, and what was kept for that sign-in', async () => {
+    // The teams auto mode "team" decides by, and the library's tools, of this site; another site's stay.
+    writeFileSync(join(home, 'ct', 'teams.json'), JSON.stringify({ format: 1, site: env.KEEPPLAIN_URL, signed: 'x', at: Date.now(), teams: [] }));
+    writeFileSync(join(home, 'ct', 'library-tools.json'), JSON.stringify({ site: `${env.KEEPPLAIN_URL}/`, signed: 'x', at: Date.now(), tools: [] }));
     assert.match((await cli(['logout'])).out, /Signed out of .* remove it under Settings/);
+    assert.equal(existsSync(join(home, 'ct', 'teams.json')), false);
+    assert.equal(existsSync(join(home, 'ct', 'library-tools.json')), false);
     assert.match((await cli(['whoami'])).out, /not connected/);
     assert.match((await cli(['logout'])).out, /was not signed in/);
 });

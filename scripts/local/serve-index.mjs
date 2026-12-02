@@ -246,7 +246,8 @@ const SORTS = { active: AT, started: 'coalesce(started_at, source_mtime)', promp
  */
 function holds(row, cat, query) {
     const project = row.project ? cat.projects.get(row.project) : null;
-    const said = [row.title, firstPromptLine(row.first_prompt), row.prompt_title, row.task ? cat.tasks.get(row.task) : null, project?.name, project?.root];
+    const shown = sessionNames(row);
+    const said = [shown.title, shown.first_prompt_title, row.task ? cat.tasks.get(row.task) : null, project?.name, project?.root];
 
     return said.some((text) => text && String(text).toLocaleLowerCase().includes(query));
 }
@@ -284,13 +285,33 @@ function withCounts(db, items) {
     return items;
 }
 
+/**
+ * Whether a session was begun by someone else than the person (children.mjs: started by another session, a subagent's
+ * run, a program): its first "prompt" is that one's words (a brief, a Codex guardian's review, a copy of the starting
+ * session's history), so no name is taken from it. Known only once the sessions are linked, after their reading.
+ */
+const startedByOther = (row) => ['session', 'subagent', 'program'].includes(row.parent_kind);
+
+/**
+ * A session's names as the lists show them (a row with title, first_prompt, first_from, prompt_title, parent_kind):
+ * {title, title_from, first_prompt_title}. A first prompt not the person's names nothing (changed 2.12.2026, the
+ * program's re-check, finding 10): the title falls back on none, and the name from the person's words is none.
+ */
+function sessionNames(row) {
+    const fromPrompt = Boolean(row.first_prompt) && !(startedByOther(row) && (row.first_from ?? 'prompt') === 'prompt');
+    return {
+        title: visible(row.title || (fromPrompt ? firstPromptLine(row.first_prompt) : '')) || null,
+        title_from: row.title ? 'agent' : fromPrompt ? row.first_from ?? 'prompt' : null,
+        // The name from the person's words, kept at the index's reading (titles.mjs).
+        first_prompt_title: startedByOther(row) ? null : row.prompt_title ?? null,
+    };
+}
+
 /** A session as the lists give it (SessionItem in serve.mjs). */
 function sessionItem(row, cat) {
     return {
         id: row.id, agent: row.agent, agent_name: agentName(row.agent),
-        title: visible(row.title || firstPromptLine(row.first_prompt)) || null, title_from: row.title ? 'agent' : row.first_prompt ? row.first_from ?? 'prompt' : null,
-        // The name from the person's words, kept at the index's reading (titles.mjs).
-        first_prompt_title: row.prompt_title ?? null,
+        ...sessionNames(row),
         // Beside files_changed (in its folders: withCounts), the files it changed outside them, counted at its reading.
         files_outside: row.files_outside ?? 0,
         project: row.project ? cat.projects.get(row.project) ?? { key: row.project, name: null, root: null, here: false } : null, cwd: row.cwd ?? null,
@@ -666,7 +687,7 @@ export const INDEX_METHODS = {
             let rows;
             let found = total;
             if (match) {
-                const took = db.query(`select id, title, first_prompt, first_from, prompt_title, task, project from sessions ${sql} ${order}`).all(...binds).filter(match);
+                const took = db.query(`select id, title, first_prompt, first_from, prompt_title, parent_kind, task, project from sessions ${sql} ${order}`).all(...binds).filter(match);
                 found = took.length;
                 const ids = took.slice(offset, offset + limit).map((r) => r.id);
                 const byId = new Map(ids.length ? db.query(`select ${SESSION} from sessions where id in (${ids.map(() => '?').join(',')})`).all(...ids).map((r) => [r.id, r]) : []);
@@ -978,7 +999,7 @@ export const INDEX_METHODS = {
  */
 function sessionTrees(db, cat, sql, binds, { limit, offset, key = AT, match = null }) {
     const trees = new Map();
-    for (const m of db.query(`select id, coalesce(root, id) as root, title, first_prompt, first_from, prompt_title, task, project from sessions ${sql}`).all(...binds)) {
+    for (const m of db.query(`select id, coalesce(root, id) as root, title, first_prompt, first_from, prompt_title, parent_kind, task, project from sessions ${sql}`).all(...binds)) {
         if (match && !match(m)) continue;
         const t = trees.get(m.root) ?? { root: m.root, ids: new Set() };
         t.ids.add(m.id);

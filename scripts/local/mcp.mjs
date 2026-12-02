@@ -439,9 +439,11 @@ export function siteLibrary({ site, token, request, client, home = null, now = (
             if (before && now() - before.at >= 0 && now() - before.at < LIBRARY_TOOLS_MS && !before.stale) return { tools: tools(before), retry: false };
             try {
                 const { status, answer } = await post('tools/list', {});
-                // Without a token, a site that wants one: kept as no tools, asked again after LIBRARY_TOOLS_MS.
-                if (status === 401 && !token) {
-                    keep({ at: now(), needs_sign_in: true });
+                // A sign-in the site wants (no token) or refuses (401: revoked or not valid; 403: the account barred): kept
+                // as no tools for this sign-in, asked again after LIBRARY_TOOLS_MS or at a new sign-in (another hash).
+                // Changed 2.12.2026, the program's re-check, finding 4: a refused token was asked again at every start.
+                if (status === 401 || status === 403) {
+                    keep({ at: now(), needs_sign_in: true, ...(token ? { refused: status } : {}) });
                     return { tools: [], retry: false };
                 }
                 if (status < 200 || status >= 300 || !Array.isArray(answer?.result?.tools)) throw new Error(`The library answered ${status}.`);

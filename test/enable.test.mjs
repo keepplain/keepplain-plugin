@@ -265,6 +265,24 @@ test("disable stops the recording of Claude's limits too: the person's status li
     assert.equal(JSON.parse(readFileSync(join(dir, 'claude', 'settings.json'), 'utf8')).statusLine.command, 'my-line.sh');
 });
 
+test('disable of one agent: Claude Code takes the limits recording with it, Codex leaves it (it is Claude Code\'s)', async () => {
+    await cli(['enable', '--yes']);
+    assert.equal((await cli(['limits', 'install'])).ok, true);
+    const recording = () => existsSync(join(dir, 'ct', 'limits', 'enabled'));
+    // Claude Code alone, Codex still connected (not the whole of KeepPlain taken off): the recording goes with it.
+    const claudeOff = await cli(['disable', '--yes', '--agent=claude-code']);
+    assert.equal(claudeOff.ok, true, claudeOff.out);
+    assert.match(claudeOff.out, /- Limits: stop recording Claude's usage limits/);
+    assert.equal(recording(), false);
+    // Codex alone, Claude Code connected again and recording: the recording stays.
+    await cli(['enable', '--yes']);
+    assert.equal((await cli(['limits', 'install'])).ok, true);
+    const codexOff = await cli(['disable', '--yes', '--agent=codex']);
+    assert.equal(codexOff.ok, true, codexOff.out);
+    assert.doesNotMatch(codexOff.out, /Limits:/);
+    assert.equal(recording(), true);
+});
+
 /** The JSON lines a --json command printed. */
 const events = (out) => out.split('\n').filter((l) => l.startsWith('{')).map((l) => JSON.parse(l));
 

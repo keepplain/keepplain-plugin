@@ -5,10 +5,10 @@
  * Within one window (the same reset time) the percent only rises. Its changes, merged until each step is at least
  * `step` percent, cut time into intervals; each interval rose by so much and holds the responses written in it. A fit
  * without an intercept says how the rise follows the responses' list-price dollars:
- *   m0  rise = k x dollars                       one number: dollars per percent
+ *   m0  rise = k x dollars                       one number: dollars per percent (the kept work's, at its mix)
  *   m1  rise = sum of w_kind x dollars of kind   input, cache writes, cache reads, output
  *   m2  rise = sum of w_family x dollars         fable, opus, sonnet, haiku
- * Weights are given against m0's k: 1 means the plan counts that part as the API prices it.
+ * Weights are given against their mean at the mix of the work: 1 means the plan counts that part as it counts the rest.
  */
 import { dollars, FAMILIES, family as familyOf, KINDS } from './prices.mjs';
 
@@ -222,52 +222,194 @@ export function reading(d, y, by = 'dollars') {
 }
 
 /**
- * What the steps ($d dollars, $rise) say a percent costs: read by dollars, and again by steps (reading). Where the two
- * keep other steps and their prices, both fitted by dollars on what each kept, are apart beyond the spread of either
- * (their 90% bands over the kept steps resampled do not meet), the steps hold two answers: {readings: {dollars, steps}},
- * each {dollarsPerPercent, low, high, steps, dollars}. Else the one by dollars: {k, keep, band}. The bands decide, not a
- * number chosen here: two readings cannot be told apart more finely than their own resampling tells either.
+ * What the steps say a percent costs ($d each step's dollars, $rise how much it rose; $families each step's dollars by
+ * model family, $days the day each step ended, for the bands). Changed 2.12.2026, the program's re-check, findings 1-3.
  *
- * Not told apart here (so "no one answer" too): models the plan weighs about three times apart, each run in long
- * stretches, so that whole steps are one model's. Their steps part the same way, and the weights of the models would
- * explain it; but fitting those weights to make the readings meet made a week of heavy answers of one model, which the
- * plan hardly counted, look explained (1% ≈ $3.69 where the truth was $2.24), and no sign found in the steps told the
- * two apart without being chosen for the two cases. Left as it is, said, until something does.
+ * The models. A plan may count one model's dollars more than another's (the owner's: Fable 5.2 about 2.4 times Opus
+ * 5.5), and where a person runs each in long stretches, whole steps are one model's: their prices part in two groups,
+ * and the readings below kept one group each, so that two thirds of the owner's history said "no one answer" (and put
+ * it down to use elsewhere). So the steps are read on their dollars weighed by the models' weights (relative to their
+ * mean at the work's mix: equal weights read as before), those fitted on the steps both readings take for real work
+ * (priced: near their reading's price by their own; a step of use elsewhere with cents here, or one heavy answer the
+ * plan hardly counted, is neither), again until the readings keep the same steps. A model none of that work is of
+ * (whole days of it, all left out as far by both readings) gets its weight from its own steps (alone). Where the models
+ * are mixed within the steps, or one ran, the weights change little. On the grid of step 15 (3 400 synthetic weeks):
+ * right 530, no answer 2 802, sure and wrong 68, against 520, 2 816 and 64 before; with each step all one model's,
+ * 504, 2 848 and 48 against 396, 2 862 and 142.
+ *
+ * Read by dollars, and again by steps (reading). Where the two keep other steps and their k are apart beyond the spread
+ * of either (their 90% bands over days resampled do not meet), the steps hold two answers: {readings: {dollars, steps},
+ * weights}, each {dollarsPerPercent, low, high, steps, dollars}. Else one: {k, keep, priced, price, band, days,
+ * weights}: keep what the reading by dollars kept, priced those of them its price is made of, price their dollars
+ * over their rise (what the window holds of that work at its mix: changed 2.12.2026, it was k's inverse, a typical
+ * step's price, which on a mix of models the plan weighs apart said more than the window holds), band its 5th and 95th
+ * percentiles over the days resampled (days: how many), weights the models' (null for one, or none to tell).
+ *
+ * The bands are over days, not steps (changed 2.12.2026): the steps of one day are much alike (one task, one model),
+ * so steps resampled one by one gave a band of ±2% that each next estimate fell out of; days resampled, the next
+ * estimate on the owner's history (every six hours) fell inside the band before it 86 times in 92 (90% claimed). A
+ * window of one day: its steps resampled.
  *
  * Wrong and sure of it: where the wrong group of steps holds most of them and most of their dollars too (nine steps in
  * ten used elsewhere, each with a few dollars of work here, against one in ten of real work), both readings say the
- * same, and nothing in the steps tells. A rise between two samples with no answer here between them would be use
- * elsewhere for certain; but the samples come with the answers here (the hooks module, the status line), so that is
- * almost never seen: 1 rise of 471 in the owner's week. What would tell is a sample taken without an answer here.
+ * same, and nothing in the steps tells. Use elsewhere spread over the steps that had work here (claude.ai in parallel,
+ * a share of each percent) is not told either: a percent looks that much cheaper. A rise between two samples with no
+ * answer here between them would be use elsewhere for certain; but the samples come with the answers here (the hooks
+ * module, the status line), so that is almost never seen: 1 rise of 471 in the owner's week.
  */
-export function fitSteps(d, rise) {
-    const fit = reading(d, rise, 'dollars');
-    const band = bandOf(d, rise, fit.keep);
-    const byStep = reading(d, rise, 'steps');
-    const same = byStep.keep.length === fit.keep.length && byStep.keep.every((n, i) => n === fit.keep[i]);
-    if (!same) {
-        const k1 = l1(d, rise, byStep.keep, 'dollars');
-        const band1 = bandOf(d, rise, byStep.keep);
-        if (band1[1] < band[0] || band[1] < band1[0]) {
-            const said = (keep, k, ci) => ({ dollarsPerPercent: per(k), low: per(ci[1]), high: per(ci[0]), steps: keep.length, dollars: keep.reduce((s, n) => s + d[n], 0) });
-            return { readings: { dollars: said(fit.keep, fit.k, band), steps: said(byStep.keep, k1, band1) } };
+export function fitSteps(d, rise, { families = null, days = null } = {}) {
+    const day = days ?? d.map((_, n) => n);
+    const weighed = (w) => (w ? families.map((f) => Object.entries(f).reduce((t, [name, v]) => t + v * (w[name] ?? 1), 0)) : d);
+    let weights = null;
+    let a = d;
+    let D = reading(a, rise, 'dollars');
+    let S = reading(a, rise, 'steps');
+    if (families) {
+        for (let round = 0; round < 8; round++) {
+            // The work both readings take for real (priced by each): what the weights are fitted on. A model none of
+            // that work is of gets its weight from its own steps (alone).
+            const pD = priced(a, rise, D.keep, D.k);
+            const pS = new Set(priced(a, rise, S.keep, S.k));
+            const both = pD.filter((n) => pS.has(n));
+            const fitted = alone(d, rise, families, both.length >= WEIGHT_STEPS ? both : [...pS], familyWeights(d, rise, families, both.length >= WEIGHT_STEPS ? both : [...pS]));
+            const a2 = weighed(fitted);
+            const D2 = reading(a2, rise, 'dollars');
+            const S2 = reading(a2, rise, 'steps');
+            const stable = sameSteps(D2.keep, D.keep) && sameSteps(S2.keep, S.keep);
+            [weights, a, D, S] = [fitted, a2, D2, S2];
+            if (stable) break;
         }
     }
+    const bD = dayBand(day, (pick) => l1(a, rise, pick, 'dollars'), D.keep);
+    const one = (keep, k) => {
+        const p = priced(a, rise, keep, k);
+        const b = dayBand(day, (pick) => sum(d, pick) / sum(rise, pick), p);
+        return { price: sum(d, p) / sum(rise, p), priced: p, low: b[0], high: b[1], days: b[2], dollars: sum(d, p) };
+    };
+    if (!sameSteps(D.keep, S.keep)) {
+        const bS = dayBand(day, (pick) => l1(a, rise, pick, 'dollars'), S.keep);
+        if (bS[1] < bD[0] || bD[1] < bS[0]) {
+            const said = (r) => {
+                const o = one(r.keep, r.k);
+                return { dollarsPerPercent: o.price, low: o.low, high: o.high, steps: o.priced.length, dollars: o.dollars };
+            };
+            return { readings: { dollars: said(D), steps: said(S) }, weights };
+        }
+    }
+    const o = one(D.keep, D.k);
 
-    return { k: fit.k, keep: fit.keep, band };
+    return { k: D.k, keep: D.keep, priced: o.priced, price: o.price, band: [o.low, o.high], days: o.days, weights };
 }
 
-/** The 5th and 95th percentiles of k by dollars over the steps $n resampled. */
-function bandOf(d, y, n, rounds = BOOTSTRAP) {
+const sum = (v, n) => n.reduce((t, i) => t + v[i], 0);
+const sameSteps = (a, b) => a.length === b.length && a.every((n, i) => n === b[i]);
+
+/**
+ * The steps of $keep whose own price is near k's: in logs, within three robust deviations of them (weighed by dollars:
+ * the work's, not a step's that cost cents), at least a quarter of a step. The work a price is made of. A step a reading
+ * keeps for costing it nothing (a few cents here, a percent risen: use elsewhere) is not: in a sum of dollars over rise
+ * it would make a percent look cheap.
+ */
+function priced(d, y, keep, k) {
+    const l = keep.map((n) => Math.log(Math.max(d[n] * k, 1e-12) / y[n]));
+    const scale = 1.4826 * weightedMedian(l.map(Math.abs), keep.map((n) => d[n]));
+    const out = keep.filter((n, i) => Math.abs(l[i]) <= Math.max(3 * scale, Math.log1p(0.25 / y[n])));
+
+    // Never empty: the step nearest the price is in it (the median by dollars is one of them).
+    return out.length ? out : keep;
+}
+
+/** Below this, a model's relative weight is held there for reading the steps: no step is free of the plan. */
+const WEIGHT_FLOOR = 0.05;
+
+/**
+ * The models' relative weights from the steps $n (the work taken for real): least squares (NNLS) of the rise on each
+ * family's dollars, against their mean at the mix of those steps (so equal weights are 1 each); a family under THIN of
+ * their dollars keeps 1 (too little to tell), its dollars counted at the mean. Null with fewer than two to tell apart.
+ *
+ * Not on every step (a least squares, or least absolute deviations, over all of them): where the work is of one mix of
+ * models step after step, the weights are free along that mix, and the steps of another kind decide them. A heavy
+ * answer the plan hardly counted, all of one model, then read as that model counted at a third (1% ≈ $3.69 where the
+ * truth was $2.24, 2.12.2026).
+ */
+function familyWeights(d, y, families, n) {
+    const total = sum(d, n);
+    if (!(total > 0)) return null;
+    const share = {};
+    for (const i of n) for (const [f, v] of Object.entries(families[i])) if (v > 0) share[f] = (share[f] ?? 0) + v / total;
+    const used = Object.keys(share).filter((f) => share[f] >= THIN);
+    if (used.length < 2) return null;
+    const mean = sum(y, n) / total;
+    const X = n.map((i) => used.map((f) => families[i][f] ?? 0));
+    const rest = n.map((i, r) => y[i] - (d[i] - X[r].reduce((t, v) => t + v, 0)) * mean);
+    const { b } = nnls(X, rest);
+    const avg = used.reduce((t, f, c) => t + share[f] * b[c], 0) / used.reduce((t, f) => t + share[f], 0);
+    if (!(avg > 0)) return null;
+
+    return Object.fromEntries(Object.keys(share).map((f) => [f, used.includes(f) ? Math.max(b[used.indexOf(f)] / avg, WEIGHT_FLOOR) : 1]));
+}
+
+/**
+ * The weights $w (of the work $n taken for real; null: one model there) with a weight for each model none of that
+ * work is of (under THIN of its dollars) but whose own steps are many (at least three, all but a fifth of their dollars
+ * that model's): its steps' rise over their dollars against that of the work $n. The owner's history: whole days of
+ * Fable 5.2, whole days of Opus 5.5, the plan weighing them 2.4 apart; the Opus days, a fifth of the steps, were far
+ * from the Fable days' price and read as far off, so the price was Fable's alone. A model the work for real is of is
+ * not reweighed by its steps apart: those may be a heavy answer the plan hardly counted (its weight is told by the work).
+ */
+function alone(d, y, families, n, w) {
+    const total = sum(d, n);
+    if (!(total > 0)) return w;
+    const share = {};
+    for (const i of n) for (const [f, v] of Object.entries(families[i])) if (v > 0) share[f] = (share[f] ?? 0) + v / total;
+    const inWork = new Set(Object.keys(share).filter((f) => share[f] >= THIN));
+    const rate = sum(y, n) / total;
+    const own = {};
+    for (const f of new Set(families.flatMap((x) => Object.keys(x).filter((k) => x[k] > 0)))) {
+        if (inWork.has(f)) continue;
+        const steps = d.map((_, i) => i).filter((i) => d[i] > 0 && (families[i][f] ?? 0) >= 0.8 * d[i]);
+        if (steps.length < 3) continue;
+        // Its own price, read by steps as the others' (L1): steps of use elsewhere among them do not make it.
+        const r = reading(steps.map((i) => d[i]), steps.map((i) => y[i]), 'steps');
+        if (r.k > 0) own[f] = r.k / rate;
+    }
+    if (!Object.keys(own).length) return w;
+    const base = w ?? {};
+    // Against the mean at the mix of the work for real (the others' mean is 1 there): a share-weighted mean is kept at 1
+    // for the work the price is made of; these models are not in it.
+    return { ...Object.fromEntries([...inWork].map((f) => [f, base[f] ?? 1])), ...Object.fromEntries(Object.entries(own).map(([f, v]) => [f, Math.max(v, WEIGHT_FLOOR)])) };
+}
+
+/**
+ * The 5th and 95th percentiles of $stat over the steps $n resampled by their days, and how many days: [low, high,
+ * days]. The days with replacement, each with all its steps: the steps of one day are much alike (one task, one model),
+ * so it is the days that say how far the next estimate may go. One day: its steps resampled, the only spread there is.
+ * (Resampling the steps within each drawn day too made the band wider than the next estimates went: on the owner's
+ * history it held 91 of 92, against 90% claimed, and it let more sure-wrong answers through on the grid.)
+ */
+function dayBand(day, stat, n, rounds = BOOTSTRAP) {
+    const list = byDay(day, n);
     const next = random(7);
     const draws = [];
-    for (let i = 0; i < rounds; i++) {
-        const pick = n.map(() => n[Math.floor(next() * n.length)]);
-        draws.push(l1(d, y, pick, 'dollars'));
-    }
-    draws.sort((a, b) => a - b);
+    for (let r = 0; r < rounds; r++) draws.push(stat(resample(list, next)));
+    draws.sort((x, z) => x - z);
 
-    return [draws[Math.floor(0.05 * (draws.length - 1))], draws[Math.ceil(0.95 * (draws.length - 1))]];
+    return [draws[Math.floor(0.05 * (draws.length - 1))], draws[Math.ceil(0.95 * (draws.length - 1))], list.length];
+}
+
+/** The steps $n by their day. */
+function byDay(day, n) {
+    const groups = new Map();
+    for (const i of n) groups.set(day[i], [...(groups.get(day[i]) ?? []), i]);
+
+    return [...groups.values()];
+}
+
+/** One draw (dayBand): the days with replacement, each with all its steps; of a single day, its steps with replacement. */
+function resample(list, next) {
+    if (list.length === 1) return list[0].map(() => list[0][Math.floor(next() * list[0].length)]);
+
+    return list.map(() => list[Math.floor(next() * list.length)]).flat();
 }
 
 /** The typical miss: the median of |predicted - risen| / risen. Steps are all about `step` high, so a share of variance explained says nothing. */
@@ -286,15 +428,16 @@ function random(seed) {
     };
 }
 
-/** The 5th and 95th percentiles of each weight over resampled intervals. */
-function bootstrap(X, y, rounds = BOOTSTRAP) {
+/** The 5th and 95th percentiles of each weight (as $relative makes it) over the steps resampled by their $days. */
+function bootstrap(X, y, relative, days, rounds = BOOTSTRAP) {
+    const list = byDay(days, X.map((_, n) => n));
     const next = random(7);
     const draws = [];
-    for (let i = 0; i < rounds; i++) {
-        const pick = X.map(() => Math.floor(next() * X.length));
-        draws.push(nnls(pick.map((n) => X[n]), pick.map((n) => y[n])).b);
-    }
     const p = X[0]?.length ?? 0;
+    for (let i = 0; i < rounds; i++) {
+        const pick = resample(list, next);
+        draws.push(relative(nnls(pick.map((n) => X[n]), pick.map((n) => y[n])).b) ?? Array(p).fill(0));
+    }
 
     return [...Array(p).keys()].map((c) => {
         const s = draws.map((d) => d[c]).sort((a, b) => a - b);
@@ -315,23 +458,30 @@ const per = (k) => (k > 0 ? 1 / k : null);
  *     few        fewer than three steps yet: more work fills it;
  *     outside    too few steps with work here: the percent rose by use elsewhere (claude.ai, another computer);
  *     unpriced   a list price for the models that ran here would have made enough: more work with them will not;
- *     ambiguous  the steps hold two answers (fitSteps): readings {dollars, steps}, each {dollarsPerPercent, low, high
- *                (its 90% band), steps (how many it kept), dollars (theirs)}: what a typical percent costs read by the
- *                steps' dollars, and read one step one say. Either most of the percent rose by use elsewhere while
- *                work ran here (then the first is right), or the plan counted much of the work here for little (then
- *                the second). No one number is given: the person is shown both and why. lag as below.
- *   Fitted (enough true): lag (ms, the alignment of responses), usable, kept (steps fitted), outside, unpricedSteps,
- *   outliers (steps far off), unpriced (responses without a price, in the steps), from, to, risen (percent in all),
- *     m0 {dollarsPerPercent: what a typical 1% of the work costs at list prices (L1: a median of the steps' prices by
- *        their dollars; changed 1.12.2026, it was least squares), low, high (its 90% band), error (the typical miss of a
- *        step), sumsDollarsPerPercent (new 1.12.2026: the kept steps' dollars over their rise, the price of all that
- *        work together; apart for checking, not to be shown: on a mix of models the plan weighs apart it differs from
- *        a typical step's, and the weights explain that)},
- *     tokensPerPercent (tokens of a typical 1% at the mix of models and kinds), kinds and families: null under
- *     weightSteps kept steps, else {error, weights: {name: {relative, low, high, share, thin}}}: relative is the plan's
- *     weight of that part against list price, against the price of the kept work together (sumsDollarsPerPercent; 1.00
- *     for every part of a plan that counts each as priced; spread by share they come to 1.00), mix {kinds, families}
- *     (shares of the spend).
+ *     ambiguous  the steps hold two answers (fitSteps), the models' weights read in: readings {dollars, steps}, each
+ *                {dollarsPerPercent, low, high (its 90% band over days), steps (how many it is made of), dollars
+ *                (theirs)}: what a percent took of the work read by the steps' dollars, and read one step one say.
+ *                Either most of the percent rose by use elsewhere while work ran here (then the first is right), or
+ *                the plan counted much of the work here for little (then the second). No one number is given: the
+ *                person is shown both and why. models (new 2.12.2026): the models' weights the steps were read with
+ *                ({family: relative}, null when one model ran or none could be told): not what parts the two. lag as below.
+ *   Fitted (enough true): lag (ms, the alignment of responses), usable, kept (steps the price is made of), outside,
+ *   unpricedSteps, outliers (steps far from the price: usable less kept), unpriced (responses without a price, in the
+ *   steps), from, to, risen (percent in all of the kept),
+ *     m0 {dollarsPerPercent: what a percent took of the work here at list prices, at the mix of models and kinds that
+ *        ran (the kept steps' dollars over their rise: what the window holds of that work, a hundred of it; changed
+ *        2.12.2026, it was a typical step's price, which on a mix of models the plan weighs apart said up to a fifth more
+ *        than the window held), low, high (its 90% band, over the days resampled: changed 2.12.2026, over the steps it was
+ *        much too narrow), days (new 2.12.2026: how many days the band is over; 1: no band, low and high the price), error
+ *        (the typical miss of a step, its dollars weighed by the models)}; sumsDollarsPerPercent is gone (2.12.2026:
+ *        dollarsPerPercent is it now),
+ *     models (new 2.12.2026): the models' weights the steps were read with, {family: relative}, or null,
+ *     tokensPerPercent (tokens of a percent at that mix), kinds and families: null under weightSteps kept steps, else
+ *     {error, weights: {name: {relative, low, high, share, thin}}}: relative is the plan's weight of that part against
+ *     list price, against the mean of them at the mix of the kept work (Σ share × weight; changed 2.12.2026: against the
+ *     work's rise over its dollars, so they came to 0.94-0.97), 1.00 for every part of a plan that counts each as
+ *     priced; spread by share they make 1.00 exactly; low and high over days resampled. A family's own percent, work
+ *     all of it, takes dollarsPerPercent / its relative. mix {kinds, families} (shares of the spend).
  */
 export function analyze(samples, rows, which, { step = STEP } = {}) {
     const { intervals: raw, falls, moves, stale, runs: runCount } = cut(samples, which, step);
@@ -373,32 +523,43 @@ export function analyze(samples, rows, which, { step = STEP } = {}) {
         const reason = unpricedSteps && inside.length + unpricedSteps >= 3 ? 'unpriced' : 'outside';
         return { ...base, enough: false, usable: inside.length, reason, outside: intervals.length - inside.length - unpricedSteps, unpricedSteps };
     }
-    const fit = fitSteps(inside.map((i) => i.dollars), inside.map((i) => i.rise));
-    if (fit.readings) return { ...base, enough: false, reason: 'ambiguous', lag, usable: inside.length, outside: intervals.length - inside.length - unpricedSteps, unpricedSteps, readings: fit.readings };
-    const ci0 = fit.band;
-    const kept = fit.keep.map((n) => inside[n]);
+    // A step's day, for the bands: its end, in days since the epoch (UTC); the steps of one day go together.
+    const days = inside.map((i) => Math.floor(i.to / 86_400_000));
+    const fit = fitSteps(inside.map((i) => i.dollars), inside.map((i) => i.rise), { families: inside.map((i) => i.families), days });
+    if (fit.readings) return { ...base, enough: false, reason: 'ambiguous', lag, usable: inside.length, outside: intervals.length - inside.length - unpricedSteps, unpricedSteps, readings: fit.readings, models: fit.weights };
+    const kept = fit.priced.map((n) => inside[n]);
+    const keptDays = fit.priced.map((n) => days[n]);
     const y = kept.map((i) => i.rise);
-    const k0 = fit.k;
+    const risen = y.reduce((s, v) => s + v, 0);
 
     const spend = kept.reduce((s, i) => s + i.dollars, 0);
     const tokens = kept.reduce((s, i) => s + i.tokens, 0);
     const share = (pick) => Object.fromEntries(pick.map(([name, get]) => [name, spend ? kept.reduce((s, i) => s + get(i), 0) / spend : 0]));
     const kindShare = share(KINDS.map((k) => [k, (i) => i.kinds[k]]));
     const familyShare = share(FAMILIES.map((f) => [f, (i) => i.families[f]]));
+    // Each kept step's dollars as the plan weighs the models (fit.weights; as listed without them): the typical miss is of these.
+    const weighed = kept.map((i) => (fit.weights ? Object.entries(i.families).reduce((t, [f, v]) => t + v * (fit.weights[f] ?? 1), 0) : i.dollars));
+    const kW = risen / weighed.reduce((s, v) => s + v, 0);
 
-    // The weights of kinds and models: least squares (NNLS) on the kept steps, against the price of that work as it ran
-    // (its rise over its dollars), so that, spread by spend, they come to 1.00 together, and a plan counting every part as
-    // priced gives 1.00 each (against k0, an L1 fit, they would be off by the two fits' difference).
-    const kRef = y.reduce((s, v) => s + v, 0) / spend;
+    // The weights of kinds and models: least squares (NNLS) on the kept steps, each against their mean at the mix of that
+    // work (Σ share × weight), so that, spread by spend, they come to 1.00 exactly, and a plan counting every part as
+    // priced gives 1.00 each (changed 2.12.2026: against the work's rise over its dollars they came to 0.94-0.97, not 1).
+    // Their bands over days resampled, as the price's.
     const weights = (names, get, shares) => {
         const used = names.filter((n) => shares[n] > 0);
-        if (!used.length || k0 <= 0 || kRef <= 0) return null;
+        if (!used.length) return null;
         const X = kept.map((i) => used.map((n) => get(i, n)));
+        const relative = (b) => {
+            const mean = used.reduce((t, n, c) => t + shares[n] * b[c], 0) / used.reduce((t, n) => t + shares[n], 0);
+            return mean > 0 ? b.map((v) => v / mean) : null;
+        };
         const f = nnls(X, y);
-        const ci = bootstrap(X, y);
+        const r = relative(f.b);
+        if (!r) return null;
+        const ci = bootstrap(X, y, relative, keptDays);
         return {
             error: error(X, y, f.b),
-            weights: Object.fromEntries(used.map((n, c) => [n, { relative: f.b[c] / kRef, low: ci[c][0] / kRef, high: ci[c][1] / kRef, share: shares[n], thin: shares[n] < THIN }])),
+            weights: Object.fromEntries(used.map((n, c) => [n, { relative: r[c], low: ci[c][0], high: ci[c][1], share: shares[n], thin: shares[n] < THIN }])),
         };
     };
 
@@ -414,9 +575,10 @@ export function analyze(samples, rows, which, { step = STEP } = {}) {
         unpriced,
         from: kept[0].from,
         to: kept.at(-1).to,
-        risen: y.reduce((s, v) => s + v, 0),
-        m0: { dollarsPerPercent: per(k0), low: per(ci0[1]), high: per(ci0[0]), error: error(kept.map((i) => [i.dollars]), y, [k0]), sumsDollarsPerPercent: spend / y.reduce((s, v) => s + v, 0) },
-        tokensPerPercent: k0 > 0 && spend ? tokens / spend / k0 : null,
+        risen,
+        m0: { dollarsPerPercent: fit.price, low: fit.band[0], high: fit.band[1], days: fit.days, error: error(weighed.map((v) => [v]), y, [kW]) },
+        models: fit.weights,
+        tokensPerPercent: risen ? tokens / risen : null,
         kinds: kept.length >= WEIGHT_STEPS ? weights(KINDS, (i, k) => i.kinds[k], kindShare) : null,
         families: kept.length >= WEIGHT_STEPS ? weights(FAMILIES, (i, f) => i.families[f], familyShare) : null,
         weightSteps: WEIGHT_STEPS,

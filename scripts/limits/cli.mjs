@@ -121,6 +121,7 @@ function windowSummary(w) {
         dollars_per_percent: round(w.m0.dollarsPerPercent),
         low: round(w.m0.low),
         high: round(w.m0.high),
+        days: w.m0.days ?? null,
         miss: round(w.m0.error),
         tokens_per_percent: w.tokensPerPercent ? Math.round(w.tokensPerPercent) : null,
         kinds: part(w.kinds),
@@ -137,15 +138,18 @@ function windowSummary(w) {
  *   1  (until 1.12.2026) dollars_per_percent by least squares on the kept steps, after a start at the median price;
  *      the weights of kinds and models against that.
  *   2  (1.12.2026) dollars_per_percent is what a typical 1% of the work costs: L1, a median of the steps' prices by their
- *      dollars (fit.mjs, fitSteps); the weights against the price of the kept work together (its rise over its dollars),
- *      so that, spread by share, they come to 1.00. A window with no fit sends {enough: false, steps, reason, usable}:
+ *      dollars (fit.mjs, fitSteps); the weights against the price of the kept work together (its rise over its dollars).
+ *   3  (2.12.2026) dollars_per_percent is what a percent took of the work here at its mix: the kept steps' dollars over
+ *      their rise, the steps read with the plan's weights of the models (fit.mjs, fitSteps); low and high its 90% band
+ *      over days resampled, days how many; the weights of kinds and models against their mean at that mix, so that,
+ *      spread by share, they make 1.00 exactly. A window with no fit sends {enough: false, steps, reason, usable}:
  *      reason few, outside, unpriced, or ambiguous (the steps hold two answers: neither price is sent), and no number.
  * The plan as a name (planFrom: pro, max_5x, max_20x…), not the account's raw tier (changed 1.12.2026: the site kept
  * it and read it nowhere; the plan says what the medians are grouped by).
  */
 export function summary(report, { agent = 'claude', plan = null, version = null } = {}) {
     return {
-        method: 2,
+        method: 3,
         agent,
         plan,
         agent_version: version,
@@ -281,10 +285,15 @@ export function install({ dir = limitsDir(), claude = claudeDir() } = {}) {
     const current = settings.statusLine;
     const ours = isOurs(current?.command, dir);
     if (current && !ours) writeFileSync(join(dir, 'chain.json'), JSON.stringify({ statusLine: current, savedAt: new Date().toISOString() }, null, 2));
-    if (existsSync(path)) copyFileSync(path, join(dir, 'settings.json.bak'));
+    // No status line of the person's now: one an earlier install kept is not theirs to get back (2.12.2026).
+    else if (!ours) rmSync(join(dir, 'chain.json'), { force: true });
+    const had = existsSync(path);
+    if (had) copyFileSync(path, join(dir, 'settings.json.bak'));
+    // A settings.json this made (there was none): uninstall takes it away again when nothing else came into it.
+    else if (!ours) writeFileSync(join(dir, CREATED), new Date().toISOString() + '\n');
     settings.statusLine = { ...(current && !ours ? current : {}), type: 'command', command: command(dir) };
     mkdirSync(claude, { recursive: true });
-    writeFileSync(path, JSON.stringify(settings, null, 2) + '\n');
+    writeLike(path, settings);
     writeFileSync(join(dir, MARKER), new Date().toISOString() + '\n');
 
     return { settings: path, command: settings.statusLine.command, chained: readJson(join(dir, 'chain.json'), null)?.statusLine?.command ?? null, refreshed: Boolean(ours) };
@@ -295,13 +304,41 @@ export function uninstall({ dir = limitsDir(), claude = claudeDir() } = {}) {
     const settings = readJson(path, null);
     const marked = existsSync(join(dir, MARKER));
     rmSync(join(dir, MARKER), { force: true });
-    if (!isOurs(settings?.statusLine?.command, dir)) return { changed: marked, restored: null };
+    if (!isOurs(settings?.statusLine?.command, dir)) {
+        // The status line was changed by hand since: the file is the person's now.
+        rmSync(join(dir, CREATED), { force: true });
+        return { changed: marked, restored: null };
+    }
     const before = readJson(join(dir, 'chain.json'), null)?.statusLine;
     if (before) settings.statusLine = before;
     else delete settings.statusLine;
-    writeFileSync(path, JSON.stringify(settings, null, 2) + '\n');
+    // As the file was: a settings.json install made goes when nothing else is in it; otherwise written in its own
+    // indent and line endings (changed 2.12.2026, the program's re-check, finding 7: it was rewritten, or left as {}).
+    if (existsSync(join(dir, CREATED)) && !Object.keys(settings).length) rmSync(path, { force: true });
+    else writeLike(path, settings);
+    rmSync(join(dir, CREATED), { force: true });
+    // Given back: kept no longer, so a later install without a status line of the person's does not bring it back.
+    rmSync(join(dir, 'chain.json'), { force: true });
 
     return { changed: true, restored: before?.command ?? null };
+}
+
+/** The mark that install made settings.json (none was there). */
+const CREATED = 'settings-created';
+
+/**
+ * Writes $value to the JSON file $path in the indent, line endings and last newline the file has (two spaces, LF and
+ * a newline for a file not there yet): a person's own settings.json stays as they keep it, but for the key changed.
+ */
+function writeLike(path, value) {
+    let text = null;
+    try {
+        text = readFileSync(path, 'utf8');
+    } catch {}
+    const indent = text?.match(/^\{\r?\n([ \t]+)\S/)?.[1] ?? '  ';
+    const eol = text?.includes('\r\n') ? '\r\n' : '\n';
+    const last = text === null || /\r?\n$/.test(text) ? eol : '';
+    writeFileSync(path, JSON.stringify(value, null, indent).replace(/\n/g, eol) + last);
 }
 
 /** What recording has: its samples and the last limits; Codex's, those of its rollouts of the weeks before $now. */
@@ -349,6 +386,8 @@ const money = (v) => (v === null || v === undefined ? '—' : v >= 100 ? `$${Mat
 const big = (v) => (v === null ? '—' : v >= 1e6 ? `${(v / 1e6).toFixed(1)}M` : `${Math.round(v / 1e3)}K`);
 const pct = (v) => `${Math.round(v * 100)}%`;
 const NAMES = { input: 'uncached input', write: 'cache writes', read: 'cache reads', output: 'output' };
+/** The models' weights a fit read the steps with (fit.mjs, fitSteps), the told ones: "fable 1.84, opus 0.73". */
+const modelWeights = (w) => Object.entries(w).filter(([, v]) => v !== 1).map(([f, v]) => `${f} ${v.toFixed(2)}`).join(', ');
 
 const WHO = { claude: { agent: 'Claude Code', api: 'Claude API', plan: 'Claude plan:', elsewhere: 'claude.ai, another computer' }, codex: { agent: 'Codex', api: 'OpenAI API', plan: 'ChatGPT plan in Codex:', elsewhere: 'ChatGPT, Codex cloud, another computer' } };
 
@@ -366,6 +405,8 @@ function windowText(w, title, who = WHO.claude) {
                 `${title}: no one answer yet: the steps say two things.`,
                 `  By the dollars of the work here: 1% ≈ ${money(byD.dollarsPerPercent)} (90%: ${money(byD.low)} to ${money(byD.high)}), from ${byD.steps} steps with ${money(byD.dollars)} of it.`,
                 `  By the steps: 1% ≈ ${money(byS.dollarsPerPercent)} (90%: ${money(byS.low)} to ${money(byS.high)}), from ${byS.steps} steps with ${money(byS.dollars)} of it.`,
+                // The models' weights were read in (fit.mjs, fitSteps): what parts the two is not the mix of models.
+                ...(w.models ? [`  Read with the plan's weights of the models (${modelWeights(w.models)}): the models run here do not explain the two.`] : []),
                 `  Either most of the percent rose by use elsewhere (${who.elsewhere}) while you worked here (then the first), or the plan counted much of the work here for little (then the second). More work in ${who.agent} here, with no use elsewhere at the same time, tells them apart.`,
             ];
         }
@@ -374,18 +415,21 @@ function windowText(w, title, who = WHO.claude) {
     }
     const out = [
         `${title}`,
-        // The price of a typical step of the work, not of all of it (fit.mjs: L1, a median of the steps' prices by their
-        // dollars); the window is a hundred such, said as that, not as a sum of what was spent.
-        `  A typical 1% of your work ≈ ${money(w.m0.dollarsPerPercent)} at ${who.api} list prices (90%: ${money(w.m0.low)} to ${money(w.m0.high)}); the whole window, 100 such, ≈ ${money(w.m0.dollarsPerPercent * 100)}`,
-        `  A typical 1% ≈ ${big(w.tokensPerPercent)} tokens at your mix of models and kinds`,
-        `  Fitted on ${w.kept} steps (${w.risen.toFixed(1)}% in all, ${day(w.from)} to ${day(w.to)}), typical miss ${pct(w.m0.error)}; left out: ${w.outside} with no local work (use elsewhere), ${w.unpricedSteps ? `${w.unpricedSteps} with work only by models without a list price, ` : ''}${w.outliers} far off`,
+        // The kept work's dollars over its rise (fit.mjs, fitSteps): what a percent took of this work at its mix of models
+        // and kinds, and the window a hundred of it (changed 2.12.2026: a typical step's price, more than the window held).
+        `  1% of your work here ≈ ${money(w.m0.dollarsPerPercent)} at ${who.api} list prices (90%: ${money(w.m0.low)} to ${money(w.m0.high)}, over ${w.m0.days} day${w.m0.days === 1 ? '' : 's'}); the whole window, at this mix of work, ≈ ${money(w.m0.dollarsPerPercent * 100)}`,
+        `  1% ≈ ${big(w.tokensPerPercent)} tokens at this mix of models and kinds`,
+        `  Fitted on ${w.kept} steps (${w.risen.toFixed(1)}% in all, ${day(w.from)} to ${day(w.to)}), typical miss ${pct(w.m0.error)}; left out: ${w.outside} with no local work (use elsewhere), ${w.unpricedSteps ? `${w.unpricedSteps} with work only by models without a list price, ` : ''}${w.outliers} far from that price (the plan counted a heavy answer for little, or the percent rose by use elsewhere while little ran here)`,
     ];
     if (w.weightSteps && w.kept < w.weightSteps) out.push(`  Token kinds and models: from ${w.weightSteps} steps (${w.kept} so far); fewer fit noise.`);
     for (const [label, part] of [['Token kinds', w.kinds], ['Models', w.families]]) {
         if (!part) continue;
-        out.push(`  ${label} against list price (1.00 = counted as priced), typical miss ${pct(part.error)}:`);
+        // The weights against their mean at this mix: spread by spend they make 1.00. A model's own 1% is the mix's over
+        // its weight: what a percent takes of work all of that model.
+        out.push(`  ${label} against list price (1.00 = counted as priced, the mean at this mix), typical miss ${pct(part.error)}:`);
         for (const [name, v] of Object.entries(part.weights)) {
-            out.push(`    ${(NAMES[name] ?? name).padEnd(15)} ${v.relative.toFixed(2)}  (${v.low.toFixed(2)} to ${v.high.toFixed(2)})  ${pct(v.share)} of spend${v.thin ? ', too little to tell' : ''}`);
+            const own = label === 'Models' && !v.thin && v.relative > 0 ? `; 1% of its work ≈ ${money(w.m0.dollarsPerPercent / v.relative)}` : '';
+            out.push(`    ${(NAMES[name] ?? name).padEnd(15)} ${v.relative.toFixed(2)}  (${v.low.toFixed(2)} to ${v.high.toFixed(2)})  ${pct(v.share)} of spend${v.thin ? ', too little to tell' : own}`);
         }
     }
     if (w.falls) out.push(`  The percent fell ${w.falls} time(s) where no reset time came with it: each is taken as a reset.`);
@@ -403,7 +447,8 @@ export function render(r) {
     if (r.otherQuotas) lines.push('', `${r.otherQuotas} snapshot(s) of another quota than Codex's own (a model's) were left out.`);
     const unpriced = Object.entries(r.unpriced ?? {});
     if (unpriced.length) lines.push('', `No list price for ${unpriced.map(([m, n]) => `${m} (${n} answers)`).join(', ')}: their tokens count for nothing here, so a percent looks cheaper than it is where they ran.`);
-    lines.push('', `List prices are the yardstick, not what the plan costs. Use of this account elsewhere (${who.elsewhere}) is left out as noise.`);
+    // What is left out of use elsewhere, and what is not (changed 2.12.2026: "left out as noise" promised more).
+    lines.push('', `List prices are the yardstick, not what the plan costs. Use of this account elsewhere (${who.elsewhere}) is left out where a whole step rose by it; while work ran here it cannot be told apart, and a percent then looks cheaper than it is.`);
 
     return lines.join('\n');
 }
@@ -477,7 +522,7 @@ export async function main(args = [], hooks = {}) {
         }
         const line = (p) => {
             const w = p.seven_day.enough ? p.seven_day : p.five_hour.enough ? p.five_hour : null;
-            return `  ${p.agent === 'codex' ? 'Codex' : 'Claude Code'}: plan ${p.plan ?? 'unknown'}, ${p.samples} samples${w ? `, a typical 1% ≈ ${money(w.dollars_per_percent)}` : ', not enough steps for a fit yet'}`;
+            return `  ${p.agent === 'codex' ? 'Codex' : 'Claude Code'}: plan ${p.plan ?? 'unknown'}, ${p.samples} samples${w ? `, 1% ≈ ${money(w.dollars_per_percent)}` : ', not enough steps for a fit yet'}`;
         };
         return print(
             { ...r, on: what === 'on' || shareState().on },

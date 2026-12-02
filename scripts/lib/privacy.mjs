@@ -1,6 +1,6 @@
 // Generated from the site's resources/js/lib/privacyScan.ts by `npm run plugin:sync`. Do not edit here: change the site's
 // file and sync again. test/generated.test.mjs checks this hash of everything below, so an edit here fails the tests.
-// sha256:d93d80fccabed5379c02453416dcdb84b5d83f53fdd87ce64ed5e5f61e30bf1c
+// sha256:e8db119b05480a63a68f40e4a6a5d231cfaee7e1ca1745d29b52c729a7e85bf7
 
 /**
  * The privacy check that runs where the session lives (plan: local-first privacy, stage 2): in the browser before an
@@ -87,14 +87,19 @@ const RULES = [
     // placeholder). A doubled backslash is a backslash of the value itself. How long a value must be: MIN_VALUE.
     // Between quotes the value runs to the closing one: a password may have a space, a #, a comma or a semicolon in it,
     // where a value with no quotes ends (a # , ; stays in that one only with more of the value right after it).
-    { type: 'SECRET_ASSIGNMENT', pattern: /(?:\b|(?<=\\[nrt]))[A-Z0-9_]{0,64}(?:SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|PRIVATE_KEY|ACCESS_KEY|AUTH_KEY)[A-Z0-9_]{0,64}(?:\\*["'])?\s*[:=]\s*(?:\\*"([^"\\\s]*(?:(?:[ \t]|\\\\|\\(?=[^\s"\\nrt]))[^"\\\s]*)*)\\?"|\\*'([^'\\\s]*(?:(?:[ \t]|\\\\|\\(?=[^\s'\\nrt]))[^'\\\s]*)*)\\?'|(?:\\*["'])?((?:[^\s"'#,;\\]+|[#,;](?=[^\s"'\\])|\\\\|\\(?=[^\s"'\\nrt]))*))/g, group: [1, 2, 3] },
+    // A value is read in at most 16 384 pieces: unbounded, JavaScriptCore (Bun, the KeepPlain program) gave up on a value
+    // of a hundred thousand pieces (x_token=a#a#…) after 0.2 s and matched nothing, and every secret after it in the
+    // text went as it was (2.12.2026, the program's re-check, finding 5); bounded, it reads one in a millisecond, and the
+    // rest is scanned on. SecretScanner reads any number (PCRE gives nothing back there, and compiles no such bound): the
+    // two differ only on a value of more pieces than that.
+    { type: 'SECRET_ASSIGNMENT', pattern: /(?:\b|(?<=\\[nrt]))[A-Z0-9_]{0,64}(?:SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|PRIVATE_KEY|ACCESS_KEY|AUTH_KEY)[A-Z0-9_]{0,64}(?:\\*["'])?\s*[:=]\s*(?:\\*"([^"\\\s]*(?:(?:[ \t]|\\\\|\\(?=[^\s"\\nrt]))[^"\\\s]*){0,16384})\\?"|\\*'([^'\\\s]*(?:(?:[ \t]|\\\\|\\(?=[^\s'\\nrt]))[^'\\\s]*){0,16384})\\?'|(?:\\*["'])?((?:[^\s"'#,;\\]+|[#,;](?=[^\s"'\\])|\\\\|\\(?=[^\s"'\\nrt])){0,16384}))/g, group: [1, 2, 3] },
     // The same with a name not all in capitals, whose last word is a secret's (FIELD_WORDS): the way configs, JSON and
     // command lines write it. Such names are common words in code too, so the value is judged harder (strict,
     // isNotAFieldValue), and = or : is not == => or :: (a comparison, an array's arrow, a class's member). Without quotes
     // the value also ends at an &, where a URL's next parameter starts, and closing brackets after it are not its own.
     {
         type: 'SECRET_ASSIGNMENT',
-        pattern: new RegExp(String.raw `(?:\b|(?<=\\[nrt]))(?=[A-Za-z0-9_]*[a-z])[A-Za-z0-9_]{0,64}?(?:${FIELD_WORDS})(?:\\*["'])?\s*(?::(?!:)|=(?![=>]))\s*(?:\\*"([^"\\\s]*(?:(?:[ \t]|\\\\|\\(?=[^\s"\\nrt]))[^"\\\s]*)*)\\?"|\\*'([^'\\\s]*(?:(?:[ \t]|\\\\|\\(?=[^\s'\\nrt]))[^'\\\s]*)*)\\?'|(?:\\*["'])?((?:[^\s"'#,;&\\]+|[#,;](?=[^\s"'\\])|\\\\|\\(?=[^\s"'\\nrt]))*))`, 'g'),
+        pattern: new RegExp(String.raw `(?:\b|(?<=\\[nrt]))(?=[A-Za-z0-9_]*[a-z])[A-Za-z0-9_]{0,64}?(?:${FIELD_WORDS})(?:\\*["'])?\s*(?::(?!:)|=(?![=>]))\s*(?:\\*"([^"\\\s]*(?:(?:[ \t]|\\\\|\\(?=[^\s"\\nrt]))[^"\\\s]*){0,16384})\\?"|\\*'([^'\\\s]*(?:(?:[ \t]|\\\\|\\(?=[^\s'\\nrt]))[^'\\\s]*){0,16384})\\?'|(?:\\*["'])?((?:[^\s"'#,;&\\]+|[#,;](?=[^\s"'\\])|\\\\|\\(?=[^\s"'\\nrt])){0,16384}))`, 'g'),
         group: [1, 2, 3],
         strict: true,
     },
@@ -125,9 +130,10 @@ const IGNORED_EMAIL = /^(?:git|[^@＠]*no-?reply)[@＠]|[@＠]users\.noreply\./i
  * your_…, changeme), Paddle's client-side token (live_ or test_ and 27 hex digits: Paddle has it put in a page's code
  * for anyone to read, PADDLE_KEY); and without quotes a word of code: a chain (req.body.password, this.secret,
  * $request->input), a call (getToken(), bcrypt(…)), or one name with no digit in it (hashedPassword, string). A value
- * people choose has digits or signs, or quotes around it.
+ * people choose has digits or signs, or quotes around it. A date or a time (password: 2026-12-01, token:
+ * 2026-12-01T10:00:00Z, a log's 2026-12-01 10:00:00,123) is no secret either (2.12.2026).
  */
-const FIELD_NO_VALUE = /^(?:-?\d+(?:\.\d+)?|true|false|none|nil)$|^(?:your[_-]|<)|^x{3,}$|\*{3,}|•{3,}|changeme|^(?:live|test)_[0-9a-f]{27}$/i;
+const FIELD_NO_VALUE = /^(?:-?\d+(?:\.\d+)?|true|false|none|nil)$|^(?:your[_-]|<)|^x{3,}$|\*{3,}|•{3,}|changeme|^(?:live|test)_[0-9a-f]{27}$|^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?$/i;
 const FIELD_CODE = /^(?:[A-Za-z_$][\w$]*(?:(?:\?\.|\.|->|::)[A-Za-z_$][\w$]*)+|[A-Za-z_$][\w$.]*\(|[A-Za-z_$]+$)/;
 /**
  * More of what such a value is not, seen in real sessions (SecretScanner::FIELD_*): a reference (env:NAME); words or a
@@ -137,12 +143,13 @@ const FIELD_CODE = /^(?:[A-Za-z_$][\w$]*(?:(?:\?\.|\.|->|::)[A-Za-z_$][\w$]*)+|[
  * a file and its line (src/handlers/bot.py:42); and code, quoted or not: brackets, && or ||, ->, a variable put into a
  * string (.$x, $(x), a $ before a brace), a negation of a name (!!a.token), an operator first (.$request, + x), a string
  * joined around it (" + s.Secrets.Cloud + "). Closing brackets and signs after a value without quotes are the code's
- * around it (channel_token), PluginToken):).
+ * around it (channel_token), PluginToken):). And a pattern's alternative (grep "token=\|password="), or another name's
+ * assignment (token=abc_def=1: a parameter's list), 2.12.2026.
  */
 const FIELD_CLOSE = /[)\]}>:;,.]+$/;
 const FIELD_REFERENCE = /^env:/i;
 const FIELD_WORDS_ONLY = /^(?=.*[\s_\-./:\\])[\p{L}\s_\-./:\\]+$|^[\p{Ll}_-]{1,15}$/u;
-const FIELD_CODE_SIGNS = /[()[\]{}<>\x60]|&&|\|\||->|\.\$|\$[{(]|^!+[a-z_$(]|^[.+:>]|\s[+.]\s*$|^\\*["']?\+|\+\\*["']?$|[;,][A-Za-z_$][\w$.]*[=:]|\?\s*[A-Za-z_$][\w$]*\.|;\s|\.[A-Za-z]{1,6}(?::\d+)+$/;
+const FIELD_CODE_SIGNS = /[()[\]{}<>\x60]|&&|\|\||->|\.\$|\$[{(]|^!+[a-z_$(]|^[.+:>]|\s[+.]\s*$|^\\*["']?\+|\+\\*["']?$|[;,][A-Za-z_$][\w$.]*[=:]|\?\s*[A-Za-z_$][\w$]*\.|;\s|\.[A-Za-z]{1,6}(?::\d+)+$|\\\||^[A-Za-z_][\w]*=(?!=*$)/;
 /**
  * A home folder names the person: C:\Users\ann, /Users/ann, /home/ann become ~, and each counts in `paths`. Only
  * here: the server has no such rule, a session that came without this check keeps its paths as they are.

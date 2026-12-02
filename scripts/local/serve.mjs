@@ -178,8 +178,9 @@
  *   at 120 characters; not the frame around the person's words (Codex's IDE context and the files
  *   mentioned or pasted: the request after "## My request:"; a KeepPlain handoff brief: its task; the Claude app's reply
  *   to a quote: the comment and the quoted lines). null when no prompt has such a line, or when the session's first
- *   message was not the person's: another session's, a scheduled run's, or that of the agent or program that started it
- *   (started_by kind subagent, a Codex guardian; program). files_changed: how many different files it changed in its
+ *   message was not the person's: another session's, a scheduled run's, or that of the agent, program or session that
+ *   started it (started_by kind subagent, a Codex guardian; program; session, its brief or a copy of the starting
+ *   session's history: changed 2.12.2026, the name was that copy's first prompt). files_changed: how many different files it changed in its
  *   folders, as sessions.files lists them in files (its subagents' with them, what the git snapshots saw a command write
  *   too; one path in two of its folders is two files); files_outside (new 1.12.2026): how many outside them, as
  *   sessions.files lists them in outside. Their sum is the count the session's head shows. tokens: what its usage
@@ -189,7 +190,10 @@
  *   stop before it is none), in a session another one ran the first message it was sent (message), else a scheduled
  *   task's "Scheduled run · <name>" (scheduled). That line, as a prompt's in sessions.get (changed 1.12.2026: its first
  *   line, a reply's "<!-- reply -->" too): the line first_prompt_title takes, without the frame; where no line says
- *   something, the first line of the person's words ("ok", "/compact"), else of the quote they replied to; cut at 120. at: its last activity, what lists are ordered by. turns: how many turns it has
+ *   something, the first line of the person's words ("ok", "/compact"), else of the quote they replied to; cut at 120.
+ *   None from a first prompt that is not the person's (started_by kind session, subagent or program: a brief, a Codex
+ *   guardian's review, a copy of the starting session's history): title null and title_from null then (changed
+ *   2.12.2026: that text was the title). at: its last activity, what lists are ordered by. turns: how many turns it has
  *   (prompts, replies, tool calls, results, changed files); prompts: how many of them are the person's prompts, and
  *   messages how many other sessions sent (the stats of sessions.get). task_link, how it came into its task: new (it began it), score (it shared enough with it),
  *   continues / fork (it continues or forks a session of it), subagent (a subagent its session ran: started_by kind
@@ -472,8 +476,10 @@
  * sessions.calls {id, failed?: true|false, cursor?: n, limit?: 1..500 (default 100)} → {session_id, calls, failed,
  *   items: [{cursor, tool, summary, failed, at, result_cursor: n|null, output_head: text|null, no_output?: true,
  *   rewound?: true}], next_cursor: n|null} (new 1.12.2026): the agent's calls of tools in order, each with its result
- *   as the viewer pairs them (the results answer the calls in order within a run of tool turns: calls made at once
- *   too). calls and failed: how many there are, and how many failed (its result flagged tool_error), in the whole
+ *   as the viewer pairs them (lib/turns.mjs, pairCalls): within a run of tool turns (it ends at a turn that is not a
+ *   tool's, or where rewound changes), a result names its call by id where the agent wrote one (Claude Code, Codex),
+ *   so calls made at once get each its own result however they finished; a result without one answers the first call
+ *   still waiting. calls and failed: how many there are, and how many failed (its result flagged tool_error), in the whole
  *   session. failed true: the failed ones alone. summary: what the call did on one line, up to 200 characters: a shell
  *   call's command as typed, another's file, pattern, address or task from its input, else its input; output_head: the
  *   first 300 characters of its result (an edit's: its diff), null with none; no_output: its result had nothing to
@@ -575,7 +581,7 @@
  *   its turns as kept (compressed) and its lines' ids: attributed in all; shared, the rest of the file (the words for
  *   search, the grouping, free pages), which is not any one session's.
  *   memory: {bytes, records}.
- *   worktree (new 29.11.2026): {bytes, sessions, intervals, cleared, restorable}: what the git snapshots saw change
+ *   worktree (new 29.11.2026): {bytes, sessions, intervals, cleared, restorable, snapshotted}: what the git snapshots saw change
  *   between sessions' turns (tree.db), kept for good beside the index: it lives on after the snapshots go (14 days) and
  *   through every rebuild and clear of the index, and is what Blame's lines by an agent's command or by hand come from,
  *   and (new 30.11.2026) what a send to the site puts of the working tree's changes into a session (local/tree-lines.mjs),
@@ -585,8 +591,10 @@
  *   clear, and a session sent goes without those changes of its working tree. What its snapshots see after the clear (it
  *   went on) is kept as any. The snapshots themselves are not touched by it: they stay in the person's repository's
  *   folder for 14 days, so storage.restore can bring what they saw back, and only it. cleared: the sessions cleared;
- *   restorable: of those, the ones whose snapshots are still there (the button's count). The keeping time takes a
- *   session's part with it.
+ *   restorable: of those, the ones whose snapshots are still there (the button's count). snapshotted (new 2.12.2026):
+ *   of the sessions not cleared (sessions), the ones whose snapshots are there now, by the same test: how many Bring back
+ *   would return if the part were cleared now (the rest would not come back). The keeping time takes a session's part
+ *   with it.
  *   snapshots, readers: {bytes, files, sessions, agents: PartAgents, projects: PartProjects, not_indexed: {sessions,
  *   files, bytes}}: each file is its session's (by its name); agent and project as the index has that session. A
  *   reader's files are by agent always (their folder says), a snapshot's only when its session is in the index; what the

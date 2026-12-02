@@ -35,6 +35,30 @@ test('the main working tree and its worktrees, also removed ones, list each othe
     assert.equal(ids(other), '4');
 });
 
+test('a Claude Code session in two project folders is its fuller file, the same one whatever their times', async () => {
+    // The copy that went on holds every line of the other and more; the other's time may be later (moved on its own).
+    const home = mkdtempSync(join(tmpdir(), 'ct-twins-'));
+    const id = 'b0000000-0000-4000-8000-000000000001';
+    const at = (n) => JSON.stringify({ type: 'user', sessionId: id, uuid: `u${n}`, cwd: 'C:/w', message: { role: 'user', content: `step ${n}` } });
+    const lines = (n) => `${Array.from({ length: n }, (_, i) => at(i)).join('\n')}\n`;
+    for (const [folder, n] of [['C--w', 40], ['C--w--claude-worktrees-x', 12]]) {
+        mkdirSync(join(home, 'projects', folder), { recursive: true });
+        writeFileSync(join(home, 'projects', folder, `${id}.jsonl`), lines(n));
+    }
+    const full = join(home, 'projects', 'C--w', `${id}.jsonl`);
+    const part = join(home, 'projects', 'C--w--claude-worktrees-x', `${id}.jsonl`);
+    const { allSessions } = await import('../scripts/lib/sessions.mjs');
+    const { findTranscript } = await import('../scripts/lib/session.mjs');
+    const now = Date.now();
+    for (const [fullTime, partTime] of [[now - 60_000, now], [now, now - 60_000], [now, now]]) {
+        utimesSync(full, fullTime / 1000, fullTime / 1000);
+        utimesSync(part, partTime / 1000, partTime / 1000);
+        const listed = allSessions({ env: { CLAUDE_CONFIG_DIR: home, CODEX_HOME: join(home, 'none') }, now }).filter((s) => s.id === id);
+        assert.deepEqual(listed.map((s) => s.path), [full]);
+        assert.equal(findTranscript(id, home), full);
+    }
+});
+
 test('--all: every folder\'s sessions, newest first, each with the folder it ran in (the desktop app\'s list)', async () => {
     const { allSessions, sessionCwd } = await import('../scripts/lib/sessions.mjs');
     const home = mkdtempSync(join(tmpdir(), 'ct-all-'));

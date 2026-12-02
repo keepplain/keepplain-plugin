@@ -47,11 +47,30 @@ export function folderSessions(folder, { env = process.env, now = Date.now(), re
     const folders = [...new Set([folder, repositoryRoot(folder), root, ...worktrees(root)].filter(Boolean).map(normal))];
     const removed = root ? join(normal(root), '.claude', 'worktrees') : null;
     const found = [...claudeSessions(folders, configDir(env), removed), ...codexSessions(folders, codexHome(env), now, removed), ...piSessions(folders, env), ...cursorSessions(folders, env), ...antigravitySessions(folders, env), ...(readers ? readerSessions(folders, env) : [])];
-    // A Codex thread reverted has several rollouts: the newest stands for it.
-    const newest = new Map();
-    for (const s of found.sort((a, b) => b.mtimeMs - a.mtimeMs)) if (!newest.has(`${s.agent}:${s.id}`)) newest.set(`${s.agent}:${s.id}`, s);
+    return oneFileEach(found);
+}
 
-    return [...newest.values()];
+/**
+ * One file for each session, newest first. A Codex thread reverted has several rollouts: the newest stands for it. A
+ * Claude Code session in two project folders (it moved into a worktree and out, or the projects were copied to another
+ * drive) is the largest file: Claude Code only appends, and the copy that went on holds every line of the other (all
+ * 20 such sessions on the owner's computer, 2.12.2026). Changed 2.12.2026, the program's re-check, finding 13: the
+ * newest stood for it, and the copies' times move on their own, so one rebuild read 2 404 turns of a session and the
+ * next 1 376. Ties: the newest, then the path, so it is the same file every time.
+ */
+function oneFileEach(found) {
+    const chosen = new Map();
+    const better = (a, b) =>
+        a.agent === 'claude-code'
+            ? (a.size ?? 0) - (b.size ?? 0) || a.mtimeMs - b.mtimeMs || (a.path < b.path ? 1 : a.path > b.path ? -1 : 0)
+            : a.mtimeMs - b.mtimeMs;
+    for (const s of found) {
+        const key = `${s.agent}:${s.id}`;
+        const was = chosen.get(key);
+        if (!was || better(s, was) > 0) chosen.set(key, s);
+    }
+
+    return [...chosen.values()].sort((a, b) => b.mtimeMs - a.mtimeMs);
 }
 
 /**
@@ -61,10 +80,8 @@ export function folderSessions(folder, { env = process.env, now = Date.now(), re
 export function allSessions({ env = process.env, now = Date.now(), days = CODEX_DAYS } = {}) {
     const since = now - days * 86_400_000;
     const found = [...claudeSessions(null, configDir(env), null), ...codexSessions(null, codexHome(env), now, null, days), ...piSessions(null, env), ...cursorSessions(null, env), ...antigravitySessions(null, env), ...readerSessions(null, env, { since })].filter((s) => s.mtimeMs >= since);
-    const newest = new Map();
-    for (const s of found.sort((a, b) => b.mtimeMs - a.mtimeMs)) if (!newest.has(`${s.agent}:${s.id}`)) newest.set(`${s.agent}:${s.id}`, s);
 
-    return [...newest.values()];
+    return oneFileEach(found);
 }
 
 /**
@@ -285,7 +302,8 @@ function files(dir) {
 
 function withTime(s) {
     try {
-        return { ...s, mtimeMs: statSync(s.path).mtimeMs };
+        const stat = statSync(s.path);
+        return { ...s, mtimeMs: stat.mtimeMs, size: stat.size };
     } catch {
         return null;
     }

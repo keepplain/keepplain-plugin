@@ -48,13 +48,17 @@ export function findTranscript(sessionId, dir = configDir()) {
     const projects = join(dir, 'projects');
     if (!existsSync(projects)) return null;
 
+    // In two project folders (a worktree entered and left, projects copied to another drive): the largest, the copy
+    // that went on (Claude Code only appends); ties the newest, then the path. As the index takes it
+    // (lib/sessions.mjs, oneFileEach; changed 2.12.2026: the newest, and the copies' times move on their own).
     const found = readdirSync(projects, { withFileTypes: true })
         .filter((entry) => entry.isDirectory())
         .map((entry) => join(projects, entry.name, `${sessionId}.jsonl`))
         .filter((path) => existsSync(path))
-        .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
+        .map((path) => ({ path, stat: statSync(path) }))
+        .sort((a, b) => b.stat.size - a.stat.size || b.stat.mtimeMs - a.stat.mtimeMs || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 
-    return found[0] ?? null;
+    return found[0]?.path ?? null;
 }
 
 /**

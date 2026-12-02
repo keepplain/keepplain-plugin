@@ -301,17 +301,21 @@ export function carryTree(index, tree) {
 
 /**
  * The store's size on disk (with its journal), its sessions with facts, their intervals, and the sessions whose facts
- * the person cleared (cleared); {bytes: 0, …} when there is none.
+ * the person cleared (cleared); {bytes: 0, …} when there is none. restorable: of the cleared, those whose snapshots are
+ * still there; snapshotted (new 2.12.2026): of the not cleared, those whose snapshots are there, by the same test, so
+ * how many a clear now could bring back.
  */
 export async function treeUsage(home) {
     const bytes = ['', '-wal', '-shm'].reduce((n, x) => n + (statSync(`${treePath(home)}${x}`, { throwIfNoEntry: false })?.size ?? 0), 0);
-    if (!bytes) return { bytes: 0, sessions: 0, intervals: 0, cleared: 0, restorable: 0 };
+    if (!bytes) return { bytes: 0, sessions: 0, intervals: 0, cleared: 0, restorable: 0, snapshotted: 0 };
     const tree = await openTree(home, { readonly: true });
     try {
         const cleared = clearedSessions(tree);
-        // Of those, how many could be brought back: their snapshots are still there (14 days).
-        const restorable = [...cleared].filter((id) => existsSync(join(home, 'snapshots', `${id}.json`))).length;
-        return { bytes, sessions: tree.query('select count(*) as n from sessions').get().n - cleared.size, intervals: tree.query('select count(*) as n from intervals').get().n, cleared: cleared.size, restorable };
+        // Whether a session's snapshots are still there (14 days): what storage.restore brings back from.
+        const snapshotsThere = (id) => existsSync(join(home, 'snapshots', `${id}.json`));
+        const restorable = [...cleared].filter(snapshotsThere).length;
+        const kept = tree.query('select session from sessions').all().map((r) => r.session).filter((id) => !cleared.has(id));
+        return { bytes, sessions: kept.length, intervals: tree.query('select count(*) as n from intervals').get().n, cleared: cleared.size, restorable, snapshotted: kept.filter(snapshotsThere).length };
     } finally {
         tree.close();
     }

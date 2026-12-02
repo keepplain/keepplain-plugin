@@ -38,7 +38,10 @@ function repository(dir, manifests = {}) {
 const revise = (args) => reviseMemory(db, args, { newScan });
 
 let db;
-const project = () => projectOf(repo);
+// The project of the repository, worked out once: its git does not change here, and each projectOf runs git, which
+// under load took seconds a time and ran past Bun's five (2.12.2026, the program's re-check, finding 12).
+let projectOnce;
+const project = () => (projectOnce ??= projectOf(repo));
 const keys = () => projectKeys(db, project());
 const STACKS = ['laravel', 'php'];
 
@@ -212,7 +215,10 @@ async function quiet(run) {
     return lines;
 }
 
-test('the CLI: add, show, export; review and archive ask at a keyboard, with no --yes', async () => {
+// The CLI as it runs: each command finds its project with git (memory-cli.mjs, projectOf), about twenty git processes
+// here. Bun's own five seconds are for a test that starts none; a test that starts processes has the hundred and
+// twenty the other specs have (finding 12 of the re-check: under load it ran past five).
+test('the CLI: add, show, export; review and archive ask at a keyboard, with no --yes', { timeout: 120_000 }, async () => {
     const t = mkdtempSync(join(temp, 'cli-'));
     repository(t);
     const opts = { home, cwd: t };

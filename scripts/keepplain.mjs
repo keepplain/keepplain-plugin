@@ -1146,6 +1146,16 @@ async function waitForApproval(until = Date.now() + LOGIN_WAIT_MS) {
 function logout() {
     const forgot = forgetToken(site);
     clearPendingLogin();
+    // What was kept for this sign-in goes with it (changed 2.12.2026, the program's re-check, finding 8): the teams
+    // auto mode "team" decides by (lib/teams.mjs) and the library's tools as the site listed them (local/mcp.mjs).
+    for (const name of ['teams.json', 'library-tools.json']) {
+        const file = join(credentialsHome(), name);
+        try {
+            if (String(JSON.parse(readFileSync(file, 'utf8')).site ?? '').replace(/\/+$/, '') === site.replace(/\/+$/, '')) rmSync(file, { force: true });
+        } catch {
+            // None, or not readable: nothing of this sign-in to take away.
+        }
+    }
     if (JSON_OUT) return emit({ signed_out: forgot, site });
     console.log(forgot
         ? `Signed out of ${site} on this computer. The token still exists on the site: remove it under Settings → Agent plugins.`

@@ -1,12 +1,12 @@
 // `keepplain limits` (scripts/limits/): what a Claude plan's percent is made of. The fit is checked on synthetic work
 // whose weights are known; the recorder, the transcript reader and the status line wiring on throwaway folders.
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { enabled, install, isOurs, planFrom, planOf, recordCommand, recordSample, render, shareDue, shareNow, shareState, status, summary, uninstall } from '../scripts/limits/cli.mjs';
-import { analyze, cut, nnls, report } from '../scripts/limits/fit.mjs';
+import { analyze, cut, fitSteps, nnls, report } from '../scripts/limits/fit.mjs';
 import { dollars, modelKey, setPrices } from '../scripts/limits/prices.mjs';
 import { readSamples, record, sample } from '../scripts/limits/samples.mjs';
 import { readRows, transcriptFiles } from '../scripts/limits/tokens.mjs';
@@ -272,17 +272,83 @@ test('fit: use elsewhere in some steps is left out; in most of them, no one answ
     assert.ok(m.readings.steps.dollarsPerPercent < 1);
 });
 
-test('fit: steps the plan hardly counts with most of the dollars here: no one answer, both named, not a sure wrong one', () => {
+test('fit: steps the plan hardly counts with most of the dollars here: never a sure wrong answer; the heavy steps left out', () => {
     // Seventeen heavy steps among some ninety hold half the dollars: by dollars they are the work, by steps the rest is.
-    // The same picture as most steps rising by use elsewhere at another scale (fit.mjs, reading): the fit says it cannot
-    // tell, and gives both.
-    const { rows, samples, truth } = heavyWeek(300);
+    // The same picture as most steps rising by use elsewhere at another scale (fit.mjs, reading). Read with the models'
+    // weights (the heavy answers are one model's, the rest a mix of two) the readings meet, and the price is made of the
+    // steps near it by their own price: the heavy ones are far (2.12.2026; before, no one answer, both named).
+    const { rows, samples, truth, big } = heavyWeek(300);
     const w = analyze(samples, rows, 'w');
-    assert.deepEqual([w.enough, w.reason], [false, 'ambiguous']);
-    const { dollars: byD, steps: byS } = w.readings;
-    assert.ok(Math.abs(byS.dollarsPerPercent - truth) / truth < 0.1, `by steps 1% ≈ $${byS.dollarsPerPercent} against $${truth}`);
-    assert.ok(byD.dollarsPerPercent > 3 * truth, `by dollars 1% ≈ $${byD.dollarsPerPercent}`);
-    assert.match(render({ ...report(samples, rows), agent: 'claude' }), /Weekly window: no one answer yet: the steps say two things\.\n {2}By the dollars of the work here: 1% ≈ \$\d+\.\d\d .*\n {2}By the steps: 1% ≈ \$2\.\d\d /);
+    assert.equal(w.enough, true, w.reason);
+    assert.ok(Math.abs(w.m0.dollarsPerPercent - truth) / truth < 0.1, `1% ≈ $${w.m0.dollarsPerPercent} against $${truth}`);
+    assert.ok(w.outliers >= big * 0.7, `left out ${w.outliers} of ${big} heavy`);
+});
+
+test("fit: the owner's history: two models in whole days of their own, weighed 2.4 times apart, one answer, the window's price", () => {
+    // Fable 5.2 a whole day, then Opus 5.5 a day, and again: steps all of one model, their prices about 2.4 apart. Read
+    // without the models' weights the two kinds of days were two answers ("no one answer", put down to use elsewhere),
+    // and a typical step's price was more than the window held (the program's re-check, findings 1 and 2).
+    let seed = 9;
+    const next = () => ((seed = (seed * 1664525 + 1013904223) % 4294967296) / 4294967296);
+    const per = { 'claude-opus-5-5': 0.71 / 25, 'claude-fable-5-2': 1.67 / 25 };
+    const [rows, samples] = [[], []];
+    let [used, usd] = [0, 0];
+    const start = Date.parse('2026-11-02T00:00:00Z');
+    const reset = Math.floor(start / 1000) + 30 * 86400;
+    let at = start;
+    for (let i = 0; i < 6000; i++) {
+        at += 40_000 + Math.floor(next() * 40_000);
+        const dayOf = Math.floor((at - start) / 86_400_000);
+        const model = dayOf % 2 ? 'claude-opus-5-5' : 'claude-fable-5-2';
+        const r = { at, model, input: 20, w5: Math.floor(next() * 40_000), w1: 0, read: 200_000 + Math.floor(next() * 2_000_000), output: 1000 + Math.floor(next() * 8000), fast: false };
+        rows.push(r);
+        const d = dollars(r);
+        const total = d.input + d.write + d.read + d.output;
+        used += total * per[model];
+        usd += total;
+        samples.push({ at: at + 300, s: 'abcd1234', h: null, w: [Math.round(used * 10) / 10, reset] });
+    }
+    const truth = usd / used;
+    const w = analyze(samples, rows, 'w');
+    assert.equal(w.enough, true, `${w.reason} ${JSON.stringify(w.readings ?? {})}`);
+    // What the window holds of this work: its dollars over the percent it raised.
+    assert.ok(Math.abs(w.m0.dollarsPerPercent - truth) / truth < 0.05, `1% ≈ $${w.m0.dollarsPerPercent} against $${truth}`);
+    const { fable, opus } = w.families.weights;
+    assert.ok(Math.abs(fable.relative / opus.relative - 1.67 / 0.71) < 0.35, `fable / opus ${fable.relative / opus.relative}`);
+    // Spread by spend the weights make 1.00, exactly.
+    assert.ok(Math.abs(fable.share * fable.relative + opus.share * opus.relative - 1) < 1e-9);
+    // Each model's own percent, as the words give it: the mix's over its weight.
+    const text = render({ ...report(samples, rows), agent: 'claude' });
+    assert.match(text, /the whole window, at this mix of work, ≈ \$\d+/);
+    for (const [name, v, rate] of [['fable', fable, 25 / 1.67], ['opus', opus, 25 / 0.71]]) {
+        assert.ok(Math.abs(w.m0.dollarsPerPercent / v.relative - rate) / rate < 0.1, `${name}: $${w.m0.dollarsPerPercent / v.relative} against $${rate}`);
+        assert.match(text, new RegExp(`${name} +\\d\\.\\d\\d .*1% of its work ≈ \\$\\d+\\.\\d\\d`));
+    }
+});
+
+test('fit: the band is over days: days of other prices make it as wide as they part, a band of one day is the price', () => {
+    // Ten days of twelve steps, all steps of a day at the day's price, the days 15% apart around $25: the next day's
+    // price is that uncertain, whatever the number of steps (resampled one by one they made a band of ±2%).
+    const d = [];
+    const days = [];
+    for (let day = 0; day < 10; day++) for (let s = 0; s < 12; s++) {
+        d.push(25 * (1 + 0.15 * Math.sin(day * 2.1)));
+        days.push(day);
+    }
+    const rise = d.map(() => 1);
+    const f = fitSteps(d, rise, { days });
+    assert.equal(f.days, 10);
+    assert.ok((f.band[1] - f.band[0]) / f.price > 0.08, `band ${f.band[0]} to ${f.band[1]} of ${f.price}`);
+    // One day: its steps resampled, the spread there is.
+    const day = fitSteps([20, 25, 30, 22, 28], [1, 1, 1, 1, 1], { days: [7, 7, 7, 7, 7] });
+    assert.ok(day.days === 1 && day.band[0] < day.price && day.price < day.band[1], JSON.stringify(day));
+});
+
+test('fit: a price made of the steps near it only, however few: two steps of cents (use elsewhere) do not halve it', () => {
+    // The check's quiet start: four steps, two of them a percent risen elsewhere with cents here.
+    const f = fitSteps([25, 27, 0.1, 0.2], [1, 1, 1, 1]);
+    assert.ok(Math.abs(f.price - 26) < 0.5, `1% ≈ $${f.price}`);
+    assert.deepEqual(f.priced, [0, 1]);
 });
 
 test('fit: steps enough but none usable says why, and more work is not the answer', () => {
@@ -315,10 +381,14 @@ test('fit: the alignment is found when the percent a response shows leaves that 
     assert.equal(w.lag, 5000);
     const r = report(samples, rows);
     assert.equal(r.five_hour.enough, false);
-    assert.match(render(r), /Weekly window\n {2}A typical 1% of your work ≈ \$\d+\.\d\d at Claude API list prices \(90%: .*\); the whole window, 100 such, ≈ \$/);
-    // The dollars of all the kept steps over their rise, given apart (--json only): on work of one price, the same.
+    // The window is a hundred of the percent's price: what it holds of this work at its mix.
     const { m0 } = r.seven_day;
-    assert.ok(Math.abs(m0.sumsDollarsPerPercent - m0.dollarsPerPercent) / m0.dollarsPerPercent < 0.05, `${m0.sumsDollarsPerPercent} against ${m0.dollarsPerPercent}`);
+    const window = Math.round(m0.dollarsPerPercent * 100);
+    assert.match(render(r), /Weekly window\n {2}1% of your work here ≈ \$\d+\.\d\d at Claude API list prices \(90%: .*, over \d+ days?\); the whole window, at this mix of work, ≈ \$\d+/);
+    assert.ok(render(r).includes(`the whole window, at this mix of work, ≈ $${window}`));
+    // What is left out of use elsewhere, and what cannot be: no promise of noise left out.
+    assert.match(render(r), /is left out where a whole step rose by it; while work ran here it cannot be told apart, and a percent then looks cheaper than it is\./);
+    assert.doesNotMatch(render(r), /left out as noise/);
 });
 
 test('record: a line when a percent changes or ten minutes passed, nothing without limits', () => {
@@ -387,6 +457,36 @@ test('install keeps the status line you had and shows it; uninstall puts it back
     assert.deepEqual(uninstall({ dir, claude }), { changed: false, restored: null });
 });
 
+test('uninstall leaves settings.json as it was: none where there was none, the same bytes where it had its own way', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ct-limits-home-'));
+    // No settings.json: install makes one, uninstall takes it away again.
+    const none = mkdtempSync(join(tmpdir(), 'ct-limits-claude-'));
+    install({ dir, claude: none });
+    assert.ok(readFileSync(join(none, 'settings.json'), 'utf8').includes('statusLine'));
+    uninstall({ dir, claude: none });
+    assert.equal(existsSync(join(none, 'settings.json')), false);
+    // A file of the person's: tabs, CRLF, its own status line, or none: back byte for byte.
+    for (const original of [
+        '{\r\n\t"model": "opus",\r\n\t"statusLine": {\r\n\t\t"type": "command",\r\n\t\t"command": "echo mine",\r\n\t\t"padding": 2\r\n\t},\r\n\t"theme": "dark"\r\n}\r\n',
+        '{\n    "model": "opus"\n}',
+    ]) {
+        const claude = mkdtempSync(join(tmpdir(), 'ct-limits-claude-'));
+        writeFileSync(join(claude, 'settings.json'), original);
+        install({ dir, claude });
+        uninstall({ dir, claude });
+        assert.equal(readFileSync(join(claude, 'settings.json'), 'utf8'), original);
+    }
+    // A folder an older program left a kept status line in (it kept chain.json after uninstall): an install with no
+    // status line of the person's does not give that one back.
+    const old = mkdtempSync(join(tmpdir(), 'ct-limits-home-'));
+    writeFileSync(join(old, 'chain.json'), JSON.stringify({ statusLine: { type: 'command', command: 'echo long-gone' } }));
+    const fresh = mkdtempSync(join(tmpdir(), 'ct-limits-claude-'));
+    writeFileSync(join(fresh, 'settings.json'), '{\n  "model": "opus"\n}\n');
+    install({ dir: old, claude: fresh });
+    assert.deepEqual(uninstall({ dir: old, claude: fresh }), { changed: true, restored: null });
+    assert.equal(readFileSync(join(fresh, 'settings.json'), 'utf8'), '{\n  "model": "opus"\n}\n');
+});
+
 test("the hooks module's samples are kept only while recording is on", () => {
     const dir = mkdtempSync(join(tmpdir(), 'ct-limits-home-'));
     const claude = mkdtempSync(join(tmpdir(), 'ct-limits-claude-'));
@@ -445,7 +545,9 @@ test('share: the summary holds the fitted numbers and dates only', () => {
     const { rows, samples } = week();
     const r = report(samples, rows);
     const s = summary(r, { plan: 'max_20x', tier: 'default_claude_max_20x', version: '2.1.310' });
-    assert.equal(s.method, 2);
+    // Method 3 (2.12.2026): the kept work's dollars over its rise, read with the models' weights; bands over days.
+    assert.equal(s.method, 3);
+    assert.ok(s.seven_day.days >= 1);
     assert.equal(s.plan, 'max_20x');
     // The plan says it; the account's raw tier stays here.
     assert.equal('tier' in s, false);
@@ -457,7 +559,7 @@ test('share: the summary holds the fitted numbers and dates only', () => {
     for (const leak of ['claude-opus-5-5', 'session', 'path']) assert.ok(!text.includes(leak), leak);
     assert.deepEqual(summary({ samples: 0, responses: 0, first: null, last: null, five_hour: { enough: false, intervals: 1 }, seven_day: { enough: false, intervals: 0 }, fiveHourWindowsPerWeek: null }).seven_day, { enough: false, steps: 0 });
     // A window of two answers: why, never either price.
-    const two = heavyWeek(300);
+    const two = elsewhereWeek(0.65);
     const sent = summary(report(two.samples, two.rows)).seven_day;
     assert.deepEqual([sent.enough, sent.reason, sent.dollars_per_percent], [false, 'ambiguous', undefined]);
     assert.ok(!JSON.stringify(sent).includes('readings'));

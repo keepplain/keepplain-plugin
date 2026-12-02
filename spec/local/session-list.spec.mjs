@@ -133,8 +133,9 @@ test('each session: the first line of the person\'s first prompt that says somet
     await ready;
     const by = Object.fromEntries((await app.ok('sessions.list')).sessions.map((s) => [s.id, s]));
     assert.deepEqual([by[A].first_prompt_title, by[B].first_prompt_title, by[C].first_prompt_title], ['Fix the login page redirect please', null, 'Моя страница входа ломается на редиректе']);
-    // Cut at 120; none for a session another one began by its message.
-    assert.deepEqual([by[D].first_prompt_title, by[E].first_prompt_title], [NOTES.slice(0, 120), null]);
+    // None for a session another one began: by its message (E), or started by it (D, linked to A: its first prompt is
+    // A's brief; changed 2.12.2026, the program's re-check, finding 10). Cut at 120 for the person's own (below).
+    assert.deepEqual([by[D].first_prompt_title, by[E].first_prompt_title], [null, null]);
     assert.deepEqual([by[A].files_changed, by[C].files_changed], [2, 0]);
     const per = USAGE.input_tokens + USAGE.output_tokens + USAGE.cache_read_input_tokens + USAGE.cache_creation_input_tokens;
     assert.deepEqual([by[A].tokens, by[B].tokens], [3 * per, per]);

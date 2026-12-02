@@ -196,6 +196,17 @@ test("the library's tools: kept on disk a day, so an agent's start asks nothing;
     answer = 'ok';
     assert.deepEqual(names(await lib('kp_b').list()), ['search_coding_agent_sessions']);
     assert.equal(asked.length, before + 2);
+    // A token the site refuses (revoked): kept as such for that sign-in too, one question a day, not two at each start.
+    answer = '401';
+    const refused = asked.length;
+    assert.deepEqual(await lib('kp_revoked').list().then((r) => [names(r), r.retry]), [[], false]);
+    assert.deepEqual(names(await lib('kp_revoked').list()), []);
+    assert.equal(asked.length, refused + 1);
+    assert.equal(JSON.parse(readFileSync(join(libHome, 'library-tools.json'), 'utf8')).refused, 401);
+    // Signing in again (another token) asks at once.
+    answer = 'ok';
+    assert.deepEqual(names(await lib('kp_new').list()), ['search_coding_agent_sessions']);
+    assert.equal(asked.length, refused + 2);
 });
 
 test('blame from this computer: the session behind a commit, as the site answers it', async () => {

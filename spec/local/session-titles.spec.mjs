@@ -150,6 +150,8 @@ test('a prompt\'s line in the viewer, a session\'s title, its task\'s and the me
     assert.equal(alone?.title, 'убрал, проверь ещё раз');
     // A reply with no words of the person's: the quote's first line.
     assert.equal(promptLine('<!-- reply -->\n> Только цитата\n> и её продолжение'), 'Только цитата');
+    // A list's name is cut at 120 characters.
+    assert.equal(lineTitle(`Write the release notes ${'and more of them '.repeat(12)}`).length, 120);
 });
 
 test('the name and the request read the person\'s words by the site\'s one rule: its shared cases', () => {
@@ -167,6 +169,27 @@ test('no name from a session another agent or a program started: its first messa
     assert.equal(promptTitleOf(turns, { firstFrom: 'prompt', launcherKind: 'subagent' }), null);
     assert.equal(promptTitleOf(turns, { firstFrom: 'prompt', launcherKind: 'program' }), null);
     assert.equal(promptTitleOf(turns, { firstFrom: 'message' }), null);
+});
+
+test('a session another one, a subagent or a program started: no title and no name from its first prompt', { timeout: 120_000 }, async () => {
+    await ready;
+    // As children.mjs links them once read: a Codex guardian's run (subagent), a session another started with a copy of
+    // its history (session).
+    const db = new Database(dbPath(home));
+    const kinds = [[NEXT, 'subagent'], [REPLY, 'session']];
+    for (const [id, kind] of kinds) db.query('update sessions set parent_kind = ? where id = ?').run(kind, id);
+    db.close();
+    try {
+        const by = Object.fromEntries((await app.ok('sessions.list')).sessions.map((s) => [s.id, [s.title, s.title_from, s.first_prompt_title]]));
+        assert.deepEqual(by[NEXT], [null, null, null]);
+        assert.deepEqual(by[REPLY], [null, null, null]);
+        // The person's own still named so.
+        assert.equal(by[WORD][2], 'Посмотри этот файл внимательно');
+    } finally {
+        const back = new Database(dbPath(home));
+        for (const [id] of kinds) back.query('update sessions set parent_kind = null where id = ?').run(id);
+        back.close();
+    }
 });
 
 test('files changed in its folders and outside them, as the head counts them', { timeout: 120_000 }, async () => {
