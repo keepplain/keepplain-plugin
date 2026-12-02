@@ -5,7 +5,7 @@
  *
  *   Claude Code  `claude` in PATH; its config folder (~/.claude, CLAUDE_CONFIG_DIR) says it is here without one
  *   Codex        `codex` in PATH, or the CLI the desktop app keeps in ~/.codex/plugins/.plugin-appserver (fit for its
- *                plugins; a terminal conversation with it needs --no-daemon, see resumeLine); ~/.codex (CODEX_HOME)
+ *                plugins; a terminal conversation with it needs --no-daemon, see LINES); ~/.codex (CODEX_HOME)
  *                says it is here without one
  *   Cursor       ~/.cursor says the IDE is here; `cursor-agent` (the CLI) is looked for in PATH and where its installer
  *                puts it. Nothing is installed through a command of its own: the hooks, skills and library entry are files
@@ -66,28 +66,49 @@ function desktopClaudeCli(env) {
 }
 
 /**
- * How a terminal goes on with one of the agent's sessions: the command line, its session id as '{session}', or false
- * when there is no program here to do it with.
- *
- *   Claude Code  claude --resume <id>. The copy the Claude desktop app runs is the whole CLI (its help has --resume).
- *   Codex        codex resume <id>. The copy the Codex desktop app keeps in ~/.codex/plugins/.plugin-appserver is not
- *                a packaged CLI: its terminal UI stops at once with "this CLI has no complete local package" when it
- *                would start the shared background server, so that copy is given --no-daemon (its own help: "Run
- *                without the shared background server"), which runs the server inside the one process. A `codex` in
- *                PATH (npm, the standalone installer) is packaged and is run as it is.
+ * A command line a person runs in a terminal: the program (its full path, so one found outside PATH runs too), its
+ * words, and last the slot ('{session}' or '{prompt}') the caller fills in; false when there is no program here.
  */
-function resumeLine(cli, ...words) {
-    return cli ? [cli, ...words, '{session}'] : false;
+function commandLine(cli, words, slot) {
+    return cli ? [cli, ...words, slot] : false;
 }
 
 /**
- * Every agent: {id, name, cli (a path or null), resume, home, present}; native: the plugin goes in as files of the
- * agent's own folder (Cursor, Antigravity), so it needs no command of the agent's to install. Antigravity is there when
- * its CLI is in PATH or one of its surfaces (the App, the CLI, the IDE) has its folder in ~/.gemini.
+ * How a terminal goes on with one of the agent's sessions (resume, the session id as '{session}') and starts a new one
+ * with a first message (start, the message as '{prompt}'): argvs, false when there is no program here to do it with,
+ * null where it is not known (resume of Cursor, Pi, Antigravity).
+ *
+ *   Claude Code  claude --resume <id>; claude <prompt>. The copy the Claude desktop app runs is the whole CLI (its help
+ *                has both), and runs from outside the app.
+ *   Codex        codex resume <id>; codex <prompt>. The copy the Codex desktop app keeps in ~/.codex/plugins/.plugin-appserver
+ *                is not a packaged CLI: its terminal UI, resumed or new, stops at once with "this CLI has no complete
+ *                local package" when it would start the shared background server, so that copy is given --no-daemon
+ *                (its own help, at the top and under resume: "Run without the shared background server"), which runs
+ *                the server inside the one process. A `codex` in PATH (npm, the standalone installer) is packaged and is
+ *                run as it is.
+ *   Cursor       cursor-agent <prompt>, from PATH or where its installer puts it; the IDE alone has no start.
+ *   Pi           pi <prompt>.
+ *   Antigravity  agy -i <prompt>: the message after -i, to stay open after it.
+ */
+const LINES = {
+    'claude-code': (cli) => ({ resume: commandLine(cli, ['--resume'], '{session}'), start: commandLine(cli, [], '{prompt}') }),
+    codex: (cli, packaged) => {
+        const words = packaged ? [] : ['--no-daemon'];
+        return { resume: commandLine(cli, ['resume', ...words], '{session}'), start: commandLine(cli, words, '{prompt}') };
+    },
+    cursor: (cli) => ({ resume: null, start: commandLine(cli, [], '{prompt}') }),
+    pi: (cli) => ({ resume: null, start: commandLine(cli, [], '{prompt}') }),
+    antigravity: (cli) => ({ resume: null, start: commandLine(cli, ['-i'], '{prompt}') }),
+};
+
+/**
+ * Every agent: {id, name, cli (a path or null), resume, start, home, present}; native: the plugin goes in as files of
+ * the agent's own folder (Cursor, Antigravity), so it needs no command of the agent's to install. Antigravity is there
+ * when its CLI is in PATH or one of its surfaces (the App, the CLI, the IDE) has its folder in ~/.gemini.
  *
  * cli is the program this one runs for the agent's plugins and servers (plugin list, marketplace add, mcp remove), and
- * means only that. resume (resumeLine above) is whether a person can go on with a session in a terminal with it: an
- * argv, false (no), or null where it is not known here (Cursor, Pi, Antigravity).
+ * means only that. resume and start (LINES above) are what a person runs in a terminal with it: the app's "In a
+ * terminal" (status --json) and handoff (lib/handoff.mjs) take them from here, and from nowhere else.
  */
 export function detectAgents(env = process.env) {
     const exe = process.platform === 'win32' ? '.exe' : '';
@@ -102,10 +123,10 @@ export function detectAgents(env = process.env) {
     const antigravityHome = join(geminiHome(env), 'antigravity-cli');
 
     return [
-        { id: 'claude-code', name: 'Claude Code', cli: claudeCli, resume: resumeLine(claudeCli, '--resume'), home: claudeHome, present: Boolean(claudeCli) || existsSync(claudeHome) },
-        { id: 'codex', name: 'Codex', cli: codexCli, resume: pathCodex ? resumeLine(pathCodex, 'resume') : resumeLine(codexCli, 'resume', '--no-daemon'), home: codexHome(env), present: Boolean(codexCli) || existsSync(codexHome(env)) },
-        { id: 'cursor', name: 'Cursor', cli: cursorCli, home: cursorHome(env), native: true, present: Boolean(cursorCli) || existsSync(cursorHome(env)) },
-        { id: 'pi', name: 'Pi', cli: piCli, home: piHome(env), present: Boolean(piCli) || existsSync(piHome(env)) },
-        { id: 'antigravity', name: 'Antigravity', cli: agyCli, home: antigravityHome, native: true, present: Boolean(agyCli) || SURFACES.some((s) => existsSync(join(geminiHome(env), s))) },
+        { id: 'claude-code', name: 'Claude Code', cli: claudeCli, ...LINES['claude-code'](claudeCli), home: claudeHome, present: Boolean(claudeCli) || existsSync(claudeHome) },
+        { id: 'codex', name: 'Codex', cli: codexCli, ...LINES.codex(codexCli, Boolean(pathCodex)), home: codexHome(env), present: Boolean(codexCli) || existsSync(codexHome(env)) },
+        { id: 'cursor', name: 'Cursor', cli: cursorCli, ...LINES.cursor(cursorCli), home: cursorHome(env), native: true, present: Boolean(cursorCli) || existsSync(cursorHome(env)) },
+        { id: 'pi', name: 'Pi', cli: piCli, ...LINES.pi(piCli), home: piHome(env), present: Boolean(piCli) || existsSync(piHome(env)) },
+        { id: 'antigravity', name: 'Antigravity', cli: agyCli, ...LINES.antigravity(agyCli), home: antigravityHome, native: true, present: Boolean(agyCli) || SURFACES.some((s) => existsSync(join(geminiHome(env), s))) },
     ];
 }

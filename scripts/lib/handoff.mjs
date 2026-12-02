@@ -172,32 +172,45 @@ export function pruneHandoffs(dir = home(), now = Date.now()) {
     }
 }
 
-/** The agents on this computer the session could go on in, other than the one it runs in: [{id, name, cli}]. */
+/**
+ * The agents on this computer the session could go on in, other than the one it runs in: [{id, name, cli, start}].
+ * start is how a terminal starts the agent with a first message, from lib/detect.mjs (the same place that says how the
+ * app's "In a terminal" goes on with a session): an argv with '{prompt}' for the message, or false when no program here
+ * can (Cursor's IDE alone, an agent whose folder is here but not its program).
+ */
 export function handoffTargets(current, env = process.env) {
     return detectAgents(env)
         .filter((a) => a.present && a.id !== current)
-        .map((a) => ({ id: a.id, name: a.name, cli: a.cli ? (CLI_NAMES[a.id] ?? a.id).split(' ')[0] : null }));
+        .map((a) => ({ id: a.id, name: a.name, cli: a.cli ?? null, start: Array.isArray(a.start) ? a.start : false }));
 }
-
-/** How each agent is started with a first message: Antigravity takes it after -i, to stay open after it. */
-const CLI_NAMES = { 'claude-code': 'claude', codex: 'codex', pi: 'pi', cursor: 'cursor-agent', antigravity: 'agy -i' };
 
 /** The first message on Windows: one line without quotes that names the brief's file, last, so a path with spaces reads whole. */
 export const briefPointer = (file) => `Continue the work another agent session handed off. Its brief is a file on this computer; read it first: ${file}`;
 
+/** A word of a command line as the shell reads it back: bare when it is plain, else in single quotes. */
+const PLAIN = /^[\w@%+=:,./\\-]+$/;
+const powershellWord = (word) => (PLAIN.test(word) ? word : `'${word.replace(/'/g, "''")}'`);
+const shellWord = (word) => (PLAIN.test(word) && !word.includes('\\') ? word : `'${word.replace(/'/g, `'\\''`)}'`);
+
 /**
- * The shell line that starts the target with the brief as its first message. Null for a target with no CLI (Cursor's
- * IDE). On Windows (a PowerShell line) the first message names the brief's file instead of carrying it: a message of
- * many lines does not get through there. An agent installed by npm starts through a .cmd file, and cmd.exe ends its
- * arguments at the first line break; Windows PowerShell 5.1 hands a program its argument with the quotes inside it
- * unescaped, so the brief came apart at each of them.
+ * The shell line that starts the target with the brief as its first message, from its start line (handoffTargets):
+ * the program by its full path, so one that is not in PATH (the copy the Claude or the Codex desktop app keeps, the
+ * Cursor CLI where its installer put it) starts as well. Null for a target with no start line: no command is printed
+ * that would not work. On Windows (a PowerShell line, the program after &) the first message names the brief's file
+ * instead of carrying it: a message of many lines does not get through there. An agent installed by npm starts through
+ * a .cmd file, and cmd.exe ends its arguments at the first line break; Windows PowerShell 5.1 hands a program its
+ * argument with the quotes inside it unescaped, so the brief came apart at each of them.
  */
 export function startCommand(target, file, platform = process.platform) {
-    const cli = CLI_NAMES[target.id] ?? target.id;
-    if (target.cli === null) return null;
-    if (platform === 'win32') return `${cli} '${briefPointer(file).replace(/'/g, "''")}'`;
+    if (!Array.isArray(target.start) || !target.start.length) return null;
+    const [program, ...words] = target.start;
+    if (platform === 'win32') {
+        const rest = words.map((w) => (w === '{prompt}' ? `'${briefPointer(file).replace(/'/g, "''")}'` : powershellWord(w)));
+        return ['&', `'${program.replace(/'/g, "''")}'`, ...rest].join(' ');
+    }
+    const rest = words.map((w) => (w === '{prompt}' ? `"$(cat '${file.replace(/'/g, `'\\''`)}')"` : shellWord(w)));
 
-    return `${cli} "$(cat '${file.replace(/'/g, `'\\''`)}')"`;
+    return [shellWord(program), ...rest].join(' ');
 }
 
 /** PowerShell reads what it is given as UTF-8 (by itself it takes the console's code page, and everything but ASCII comes out wrong). */

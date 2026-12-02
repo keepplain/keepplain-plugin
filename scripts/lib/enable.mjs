@@ -497,7 +497,7 @@ export function status({ site, version }) {
  * managed: ours (keepplain@keepplain-local), the one enable and disable put in and take out. unanswered: its command
  * did not answer in time, so connected and managed are not known (both false, and a note says why). cli: the program
  * run for its plugins; resume: how a terminal goes on with one of its sessions, an argv with '{session}' in place of
- * the session id, false when no program here can, null when it is not known (lib/detect.mjs, resumeLine).
+ * the session id, false when no program here can, null when it is not known (lib/detect.mjs, LINES).
  */
 export function agentStatus({ site, version }) {
     return detectAgents().map((agent) => {

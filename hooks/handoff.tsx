@@ -12,7 +12,7 @@ import { registerLimits } from './limits.tsx';
 const PROGRAM: string[] | null = null;
 const LABELS: Record<string, string> = { five_hour: '5-hour', seven_day: '7-day', spend_limit: 'spend' };
 
-type Target = { id: string; name: string; cli: string | null };
+type Target = { id: string; name: string; cli: string | null; start: string[] | false };
 type Offer = { hit: SessionRateLimit; targets: Target[] };
 
 /** `keepplain` as the plugin's script runs it. */

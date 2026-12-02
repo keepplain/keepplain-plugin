@@ -83,21 +83,25 @@ test('the message names the limit and every target with its command', () => {
 });
 
 test('the start command puts the brief first, for a shell and for PowerShell', () => {
-    const codex = { id: 'codex', name: 'Codex', cli: 'codex' };
-    assert.equal(startCommand(codex, '/home/you/.keepplain/handoff/claude-code-s1.md', 'linux'), `codex "$(cat '/home/you/.keepplain/handoff/claude-code-s1.md')"`);
-    assert.equal(startCommand({ id: 'cursor', name: 'Cursor', cli: null }, '/x.md', 'linux'), null, 'the IDE alone takes no first message');
+    const codex = { id: 'codex', name: 'Codex', cli: '/usr/local/bin/codex', start: ['/usr/local/bin/codex', '{prompt}'] };
+    assert.equal(startCommand(codex, '/home/you/.keepplain/handoff/claude-code-s1.md', 'linux'), `/usr/local/bin/codex "$(cat '/home/you/.keepplain/handoff/claude-code-s1.md')"`);
+    assert.equal(startCommand({ id: 'cursor', name: 'Cursor', cli: null, start: false }, '/x.md', 'linux'), null, 'the IDE alone takes no first message');
+    const spaced = { id: 'claude-code', name: 'Claude Code', cli: "/Users/Mara O'Neil/bin/claude", start: ["/Users/Mara O'Neil/bin/claude", '{prompt}'] };
+    assert.equal(startCommand(spaced, '/b.md', 'darwin'), `'/Users/Mara O'\\''Neil/bin/claude' "$(cat '/b.md')"`, 'a program path with a space or a quote is quoted');
 });
 
 test('on Windows the first message is one line that names the brief\'s file: nothing a command line there would break', () => {
-    const claude = { id: 'claude-code', name: 'Claude Code', cli: 'claude' };
+    const exe = 'C:\\Users\\Mara O\'Neil\\.local\\bin\\claude.exe';
+    const claude = { id: 'claude-code', name: 'Claude Code', cli: exe, start: [exe, '{prompt}'] };
     const file = 'C:\\Users\\Mara O\'Neil\\.keepplain\\handoff\\codex-t1.md';
     const command = startCommand(claude, file, 'win32');
 
-    assert.equal(command, "claude 'Continue the work another agent session handed off. Its brief is a file on this computer; read it first: C:\\Users\\Mara O''Neil\\.keepplain\\handoff\\codex-t1.md'");
+    assert.equal(command, "& 'C:\\Users\\Mara O''Neil\\.local\\bin\\claude.exe' 'Continue the work another agent session handed off. Its brief is a file on this computer; read it first: C:\\Users\\Mara O''Neil\\.keepplain\\handoff\\codex-t1.md'");
     // No line break (cmd.exe ends a .cmd's arguments there) and no double quote (PowerShell 5.1 does not escape them).
     assert.doesNotMatch(command, /[\r\n"]/);
     assert.ok(briefPointer(file).endsWith(file), 'the path comes last, so one with spaces reads whole');
-    assert.equal(startCommand({ id: 'antigravity', name: 'Antigravity', cli: 'agy' }, 'C:\\b.md', 'win32'), "agy -i 'Continue the work another agent session handed off. Its brief is a file on this computer; read it first: C:\\b.md'");
+    const agy = 'C:\\Tools\\agy.exe';
+    assert.equal(startCommand({ id: 'antigravity', name: 'Antigravity', cli: agy, start: [agy, '-i', '{prompt}'] }, 'C:\\b.md', 'win32'), "& 'C:\\Tools\\agy.exe' -i 'Continue the work another agent session handed off. Its brief is a file on this computer; read it first: C:\\b.md'");
 });
 
 test('the clipboard on Windows is given text it reads as written, not in the console\'s code page', () => {

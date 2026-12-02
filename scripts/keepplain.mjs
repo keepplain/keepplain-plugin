@@ -2734,7 +2734,7 @@ async function handoff(what) {
     const targets = handoffTargets(AGENT.id);
     if (args.includes('--targets')) {
         if (JSON_OUT) return emit({ targets, threshold: handoffThreshold(), on: handoffOn() });
-        return console.log(targets.length ? targets.map((t) => `${t.id}: ${t.name}${t.cli ? '' : ' (no command line here: the brief goes to the clipboard only)'}`).join('\n') : `No other agent found on this computer (${SESSION_KINDS}).`);
+        return console.log(targets.length ? targets.map((t) => `${t.id}: ${t.name}${t.start ? '' : ' (no program here starts it from a terminal: the brief goes to the clipboard only)'}`).join('\n') : `No other agent found on this computer (${SESSION_KINDS}).`);
     }
     const target = what ? targets.find((t) => t.id === agentId(what) || t.id === what) : null;
     if (what && !target) throw new Failure(targets.length ? `No ${what} here. Hand to one of: ${targets.map((t) => t.id).join(', ')}.` : `No other agent found on this computer (${SESSION_KINDS}).`);
@@ -2756,8 +2756,9 @@ async function handoff(what) {
     else if (!args.includes('--no-copy')) lines.push('Nothing on this computer takes the clipboard: paste the file instead.');
     if (opened) lines.push(`A new window runs ${target.name} on it.`);
     else if (commands.length) {
-        lines.push(target ? `Or start ${target.name} on it:` : 'Or start the next agent on it:');
-        for (const c of commands) lines.push(c.command ? `  ${c.command}` : `  ${c.name}: no command line here; paste the brief into its chat.`);
+        // No command that would not work: an agent no program here starts is said in words (its start line, lib/detect.mjs).
+        if (commands.some((c) => c.command)) lines.push(target ? `Or start ${target.name} on it:` : 'Or start the next agent on it:');
+        for (const c of commands) lines.push(c.command ? `  ${c.command}` : `  ${c.name}: no program on this computer starts it from a terminal; paste the brief into its chat.`);
     } else lines.push(`No other agent found on this computer (${SESSION_KINDS}).`);
     lines.push(`Sign in (${run('login')}) and the next agent reads the whole session instead, on any machine: ${run('resume')}.`);
     console.log(lines.join('\n'));
