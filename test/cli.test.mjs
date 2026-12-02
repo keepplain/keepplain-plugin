@@ -597,11 +597,16 @@ test('a session in a team repository goes to the team, unless the person keeps i
     assert.match((await cli(['send', work])).out, /private: only you see it/);
     assert.match(received.toString('latin1'), /name="space"\r\n\r\npersonal/);
 
-    assert.match((await cli(['preview', id, '--team=acme'])).out, /Goes to: +the Acme team: the team sees the draft/);
-    assert.equal((await cli(['send', id])).ok, true);
+    // A session goes only to the team whose repository it is (2.12.2026): another team named is refused here, in the
+    // site's words, before anything is sent.
+    const elsewhere = await cli(['preview', id, '--team=acme']);
+    assert.equal(elsewhere.ok, false);
+    assert.match(elsewhere.out, /This repository is not Acme's: only sessions from Acme's repositories go to it\./);
+    assert.match((await cli(['preview', work, '--team=acme'])).out, /Goes to: +the Acme team: the team sees the draft/);
+    assert.equal((await cli(['send', work])).ok, true);
     assert.match(received.toString('latin1'), /name="space"\r\n\r\nacme/);
 
-    const unknown = await cli(['preview', id, '--team=globex']);
+    const unknown = await cli(['preview', work, '--team=globex']);
     assert.equal(unknown.ok, false);
     assert.match(unknown.out, /not in a team called "globex"\. Your teams: acme\./);
 });
@@ -1256,16 +1261,19 @@ test('--json: preview gives what the confirmation shows, findings without values
     assert.equal(typeof p.prompts, 'number');
     assert.deepEqual(p.privacy.findings, [{ n: 1, type: 'GITHUB_TOKEN', label: p.privacy.findings[0].label, count: 1, kept: false }]);
     assert.doesNotMatch(JSON.stringify(preview.events), /ZZZZ/, 'no value and no part of one');
-    // The teams come along, for the app to offer them; this repository is nobody's team's.
-    assert.equal(p.goes_to.space, 'personal');
-    assert.deepEqual(p.goes_to.teams, [{ slug: 'acme', name: 'Acme' }]);
+    // Only what the person may choose here: no team's repository, so it stays theirs, and no team to choose among.
+    const { text, ...where } = p.goes_to;
+    assert.equal(typeof text, 'string');
+    assert.deepEqual(where, { space: 'personal', team: null, keep_private: true, choices: null });
 
-    const team = (await jsonCli(['preview', sid, '--whole', '--team=acme'])).events[0];
-    assert.equal(team.goes_to.space, 'team');
-    assert.deepEqual(team.goes_to.team, { slug: 'acme', name: 'Acme' });
+    // A team named for a session outside a GitHub repository: refused before anything goes, with the site's reason.
+    const team = await jsonCli(['preview', sid, '--whole', '--team=acme']);
+    assert.equal(team.ok, false);
+    assert.deepEqual({ code: team.events[0].code, reason: team.events[0].reason }, { code: 'space_refused', reason: 'no_repository' });
+    assert.equal(team.events[0].error, 'A session outside a GitHub repository stays private: it cannot go to Acme.');
     const own = (await jsonCli(['preview', sid, '--whole', '--private'])).events[0];
     assert.equal(own.goes_to.space, 'personal');
-    assert.deepEqual(own.goes_to.teams, [{ slug: 'acme', name: 'Acme' }], 'the teams are listed to switch back');
+    assert.equal(own.goes_to.keep_private, true);
 
     polls = 0;
     const send = await jsonCli(['send', sid]);

@@ -48,6 +48,7 @@ import { piPrompt } from './pi.mjs';
 import { appEarlierLinks } from './continuation.mjs';
 import { isCodexPrompt, promptText, rolloutFiles, SESSION_ID, transcriptStream } from './session.mjs';
 import { allSessions, sentAt, sessionCwd } from './sessions.mjs';
+import { routeSession, teamsOf } from './teams.mjs';
 
 export const PAST_DAYS = 30;
 export const MAX_PAST_DAYS = 90;
@@ -240,14 +241,15 @@ export function describeProjects(sessions, shown = 3) {
  * auto mode for that agent here ('all', 'team', 'push' or null). A repository two teams name is neither's, as on the site.
  */
 export function teamOffers(sessions, teams, modeOf) {
-    const ownerOf = (remote) => remote?.match(/^https:\/\/github\.com\/([^/]+)\//)?.[1]?.toLowerCase() ?? null;
+    // The site's rule (lib/teams.mjs, routeSession; 2.12.2026): a session is offered to the team whose repository it is,
+    // by its owners or the repository's name. Not one the import leaves out: of a team that keeps its sessions.
+    const known = teamsOf({ teams: teams ?? [] });
 
-    return (teams ?? [])
+    return known
         .map((team) => {
             const mine = sessions.filter((s) => {
-                const owner = ownerOf(s.remote);
-                const named = owner ? teams.filter((t) => (t.github_owners ?? []).includes(owner)) : [];
-                return named.length === 1 && named[0].slug === team.slug;
+                const route = routeSession(known, s.remote ?? null);
+                return route.space === 'team' && route.team.slug === team.slug && route.keep_private;
             });
             // Consent for the future sessions is consent for these: auto mode sends this computer's sessions there.
             const consents = (agent) => !team.consent_pending && (modeOf(agent) === 'all' || (modeOf(agent) === 'team' && team.auto_capture));

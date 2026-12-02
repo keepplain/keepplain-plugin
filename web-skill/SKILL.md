@@ -17,7 +17,7 @@ The session goes to the user's KeepPlain drafts: private to them, or to their te
 
    If the user asked to keep the draft to themselves, add ` --private`; if they named a team, add ` --team=<its name>`.
 
-2. Show the user what it printed, word for word, including where the draft goes and the privacy check. If it printed an error, show the error and stop.
+2. Show the user what it printed, word for word, including where the draft goes and the privacy check. If it printed an error, show the error and stop. If it says the draft has no space yet because the repository belongs to several of the user's teams, ask the user which of the teams it names, run the command from step 1 again with ` --team=<that team>` at the end, and go on with what that printed.
 3. If the privacy check listed findings, everything it found already goes as `[REDACTED]`. Ask the user whether to send the session like that, or to send some findings as they are (by their numbers, only when they know the value is not secret). If they name numbers, run the step 1 command again with ` --keep=<numbers>` added (comma-separated), show its output word for word, and ask again. Never suggest keeping a finding yourself.
 4. Ask the user whether to send this session to KeepPlain. Continue only if they clearly say yes. Otherwise run the command below, show what it printed, and stop:
 

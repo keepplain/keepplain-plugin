@@ -4,8 +4,8 @@
  * Claude Code it never sends Codex, Cursor or Pi sessions, and the other way round. A team can ask for it, never switch
  * it on.
  *
- *   all   every session: to the team's space when the repository is one of the person's teams', else to their
- *         private Builds
+ *   all   every session: to the team whose repository it is, else to the person's private Builds; one of a
+ *         repository several of their teams have stays here when one of them keeps its sessions (lib/teams.mjs)
  *   team  only sessions in repositories of teams that ask for it (auto_capture); everything else stays here
  *   push  only sessions whose commits are pushed, when they are (plan, stage 13.5: the repository's pre-push hook,
  *         lib/githooks.mjs); the agents' hooks send nothing in this mode

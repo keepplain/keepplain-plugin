@@ -9,8 +9,9 @@
  *   node keepplain.mjs preview [session-id]   trims the session, checks it for secrets, saves it next to the temp dir, prints
  *                                                 what would go and where
  *     --keep=<numbers>                            send these findings of the last preview as they are (see lib/privacy-settings.mjs)
- *     --private | --team=<slug>                   only you see the draft / that team does; by default the site decides by the
- *                                                 repository: a team's repositories go to the team, the rest stays private
+ *     --private | --team=<slug>                   a session goes to the team whose repository it is, the rest stays private;
+ *                                                 --private keeps one to you where that team lets it, --team names the team
+ *                                                 of a repository several of your teams have (lib/teams.mjs, routeSession)
  *   node keepplain.mjs send [session-id]      sends what preview saved, waits for the import, prints the draft link
  *     --continues=<slug or link>                  the draft continues that Build of yours: they become a series
  *   node keepplain.mjs discard [session-id]   the person said no: deletes what preview saved (it goes after 30 minutes anyway)
@@ -122,7 +123,7 @@ import { siteUrl } from './lib/config.mjs';
 import { clearPendingLogin, forgetToken, home as credentialsHome, pendingLogin, savedToken, savedUsername, savePendingLogin, saveToken, writePrivate } from './lib/credentials.mjs';
 import { Failure } from './lib/failure.mjs';
 import { fileRepository, folderGitContexts, gitContext, githubRemote, normalizeRemote, projectOf, repositoryRoot, worktrees } from './lib/git.mjs';
-import { keptTeams, saveTeams, teamDecision } from './lib/teams.mjs';
+import { keptTeams, nameTheTeam, routeSession, saveTeams, SPACE_REFUSALS, teamDecision, teamsOf } from './lib/teams.mjs';
 import { placeNested } from './lib/places.mjs';
 import { AGENT_IDS, AGENTS, agentArgs, agentId, commandIn, hasPluginOptions } from './lib/agent.mjs';
 import { detectAgents } from './lib/detect.mjs';
@@ -393,14 +394,18 @@ function notConnected() {
  * (the agent's sandbox refused the network), proxy_refused (a proxy on the way refused the site), not_connected (no
  * sign-in on this computer), unauthorized (401: the saved token was not accepted), forbidden (403), not_found (404),
  * too_large (413), rate_limited (429, try again later), limit_reached (429, a limit of the plan), unavailable (5xx),
- * site_error (another answer of the site), failed (anything else the program says in a sentence), unexpected (a fault
- * of the program). status: the site's HTTP status, when it answered; site_code: the site's own error.code.
+ * site_error (another answer of the site), space_refused (the session may not go where it was asked: the site's 422, or
+ * the same refused here before the send, with reason), failed (anything else the program says in a sentence), unexpected
+ * (a fault of the program). status: the site's HTTP status, when it answered; site_code: the site's own error.code;
+ * reason, with space_refused: not_your_team | not_this_teams_repository | no_repository | team_keeps_sessions |
+ * name_the_team (lib/teams.mjs, routeSession), the error the person's words.
  */
 function failureCode(e) {
     const status = Number.isInteger(e?.status) ? e.status : null;
-    const code = e?.kind ?? (status !== null ? httpKind(status, e?.code) : e instanceof Failure ? 'failed' : 'unexpected');
+    const refused = SPACE_REFUSALS.includes(e?.reason);
+    const code = refused ? 'space_refused' : (e?.kind ?? (status !== null ? httpKind(status, e?.code) : e instanceof Failure ? 'failed' : 'unexpected'));
 
-    return { code, ...(status !== null ? { status } : {}), ...(typeof e?.code === 'string' && status !== null ? { site_code: e.code } : {}) };
+    return { code, ...(refused ? { reason: e.reason } : {}), ...(status !== null ? { status } : {}), ...(typeof e?.code === 'string' && status !== null ? { site_code: e.code } : {}) };
 }
 
 /** The code of an answer of the site's by its status (failureCode). */
@@ -546,12 +551,19 @@ async function preview(id) {
     const live = inAgent || (path ? Date.now() - (transcriptStat(path)?.mtimeMs ?? 0) < RUNNING_MS : false);
     const { session, slim, stats, gz, git, gitFolders, usage, privacy, fork, library, project, continuation, title, taskKeys, earlier, subagents } = await prepare(id, inAgent && !args.includes('--whole'), false, { live });
 
-    const goesTo = await destination(git);
+    let goesTo;
+    try {
+        goesTo = await destination(git);
+    } catch (e) {
+        // Refused where it was asked to go: what an earlier preview of it prepared does not go in its place.
+        discardPrepared(id);
+        throw e;
+    }
 
     writePrepared(out.file, gz);
     // Findings by number and hash, for --keep; the values stay in memory only.
     const findings = privacy.findings().map((f) => ({ n: f.n, type: f.type, hash: sha256(f.value) }));
-    writePrepared(out.meta, JSON.stringify({ session_id: id, created_at: Date.now(), git, git_folders: gitFolders, space: SPACE, usage, privacy: privacySummary(privacy), findings, fork, library, project, continuation, title, task_keys: taskKeys, chain: earlier, subagents }));
+    writePrepared(out.meta, JSON.stringify({ session_id: id, created_at: Date.now(), git, git_folders: gitFolders, space: SPACE, refusal: goesTo.refusal ?? null, usage, privacy: privacySummary(privacy), findings, fork, library, project, continuation, title, task_keys: taskKeys, chain: earlier, subagents }));
     // Sent before, by hand or by auto mode: the site updates that draft rather than make a second one.
     const draft = sentUrl(site, id) ?? autoSession(site, id)?.sent?.url;
 
@@ -579,7 +591,7 @@ async function preview(id) {
             fork: fork?.session_id ?? null,
             includes: earlier,
             continues: continuation?.session_id ?? null,
-            goes_to: goesTo,
+            goes_to: { ...goesTo, refusal: undefined },
             draft_url: draft ?? null,
             privacy: {
                 findings: privacy.findings().map((f) => ({ n: f.n, type: f.type, label: PRIVACY_LABELS[f.type] ?? f.type, count: f.count, kept: Boolean(f.kept) })),
@@ -862,6 +874,7 @@ async function send(id) {
     }
 
     const meta = JSON.parse(readFileSync(out.meta, 'utf8'));
+    refusedBefore(meta);
     // The Build this session continues, as a slug or a link: the draft becomes its next part (a series).
     const continues = option('continues');
     // Only a space the person chose; otherwise the site routes by the repository, as the preview said.
@@ -933,6 +946,15 @@ async function send(id) {
 }
 
 /**
+ * A send whose preview found the repository several of the person's teams', one of which keeps its sessions, with no
+ * team named (destination): the site would refuse it (name_the_team), so it is refused here in its words, before the
+ * upload. The preview again with --team names it.
+ */
+function refusedBefore(meta) {
+    if (meta.refusal?.message) throw Object.assign(new Failure(meta.refusal.message), { reason: meta.refusal.refused });
+}
+
+/**
  * A cloud session's send (App\Services\Import\CloudUploads on the site): the session and the fields POST
  * /api/v1/imports takes, in one JSON envelope, put at the connector's one-time link in the site's bucket. The cloud
  * lets a session reach that bucket (R2) and not KeepPlain; finish_session_upload then makes the draft.
@@ -952,6 +974,7 @@ async function sendToLink(id, link) {
         throw new Failure('Nothing prepared to send. Run the preview step first, then confirm.');
     }
     const meta = JSON.parse(readFileSync(out.meta, 'utf8'));
+    refusedBefore(meta);
     const form = importForm(id, readFileSync(out.file), { git: meta.git, gitFolders: meta.git_folders, usage: meta.usage, space: meta.space, continues: option('continues'), privacy: meta.privacy, fork: meta.fork, library: meta.library, project: meta.project, continuation: meta.continuation, title: meta.title, taskKeys: meta.task_keys, chain: meta.chain });
     const fields = {};
     let file = null;
@@ -978,21 +1001,25 @@ async function sendToLink(id, link) {
 }
 
 /**
- * Where the draft will go, said before anything is sent. The site decides in the end (TeamRouter), by the same rule:
- * a named team, else the one team whose GitHub owners include the repository's, else the sender's private Builds.
- * The teams come from /api/v1/me; without them (offline, not connected) the rule is spelled out instead.
+ * Where the draft will go, said before anything is sent, by the site's rule (TeamRouter, lib/teams.mjs routeSession;
+ * changed 2.12.2026, the owner's decision: a session goes to the team whose repository it is, not where the person
+ * likes): the repository's one team; several teams', the person's own unless one of them keeps its sessions, then the
+ * team must be named; no team's, the person's own. --private keeps it to the person where the team lets it; --team names
+ * one of the repository's teams. What the site would refuse is refused here, in its words, before anything is sent
+ * (the preview keeps nothing to send); the teams come from /api/v1/me, and without them (offline, not connected) the rule is spelled out.
+ *
+ * {text, space, team, keep_private, choices, refusal} — what preview --json gives as goes_to (refusal aside, kept for
+ * the send): space personal | team | choose (the team must be named) | unknown (the teams could not be had); team
+ * {slug, name} where it goes; keep_private whether --private is allowed here (null unknown); choices [{slug, name}]
+ * only for a repository of several of the person's teams, the ones it may go to.
  */
 async function destination(git) {
     const own = 'your private Builds: only you see the draft';
     let teams = null;
-    // {text, space: personal|team|unknown, team, teams}: the teams too, for the desktop app to offer the others.
-    const to = (text, team = null, space = team ? 'team' : 'personal') => ({ text, space, team: team ? { slug: team.slug, name: team.name } : null, teams: teams?.map((t) => ({ slug: t.slug, name: t.name })) ?? null });
-    if (SPACE === 'personal' && !JSON_OUT) return to(own);
-
     if (token) {
         try {
             const me = await fetchMe(5000);
-            teams = me.teams ?? [];
+            teams = teamsOf(me);
             // Settings → GitHub on the site: the SessionStart hook's share auto mode starts or stops from here (lib/share.mjs).
             if (me.share) rememberAuto(site, Boolean(me.share.auto_pr));
         } catch {
@@ -1000,24 +1027,41 @@ async function destination(git) {
         }
     }
 
-    if (SPACE === 'personal') return to(own);
-    if (SPACE) {
-        const team = teams?.find((t) => t.slug === SPACE);
-        if (teams && !team) throw new Failure(`You are not in a team called "${SPACE}".${teams.length ? ` Your teams: ${teams.map((t) => t.slug).join(', ')}.` : ''}`);
-
-        return to(`the ${team?.name ?? SPACE} team: the team sees the draft, nobody else`, team ?? { slug: SPACE, name: SPACE });
-    }
-
-    const owner = git?.remote?.match(/^https:\/\/github\.com\/([^/]+)\//)?.[1]?.toLowerCase();
+    const remote = git?.remote ?? null;
+    const owner = remote?.match(/^https:\/\/github\.com\/([^/]+)\//)?.[1]?.toLowerCase();
+    const shape = (t) => (t ? { slug: t.slug, name: t.name ?? t.slug } : null);
     if (teams === null) {
-        return to(`${own}, or your team's space if ${owner ? `${owner}/* belongs to one of your teams` : 'the site finds the repository belongs to a team'}`, null, 'unknown');
-    }
-    const matches = owner ? teams.filter((t) => (t.github_owners ?? []).includes(owner)) : [];
-    if (matches.length === 1) {
-        return to(`the ${matches[0].name} team, because ${owner}/* is the team's: the team sees the draft, nobody else.${JSON_OUT ? '' : ' Add --private to keep it to yourself.'}`, matches[0]);
+        const to = (text, space, team = null) => ({ text, space, team, keep_private: null, choices: null, refusal: null });
+        if (SPACE === 'personal') return to(`${own}, where the repository's team lets its sessions stay private (the site checks)`, 'personal');
+        if (SPACE) return to(`the ${SPACE} team, if the repository is the team's (the site checks): the team sees the draft, nobody else`, 'team', { slug: SPACE, name: SPACE });
+
+        return to(`the team whose repository it is, ${owner ? `if ${owner}/* belongs to one of your teams` : 'if the site finds it belongs to one of your teams'}; else ${own}`, 'unknown');
     }
 
-    return to(own);
+    const route = routeSession(teams, remote, SPACE);
+    if (route.refused) throw Object.assign(new Failure(route.message), { reason: route.refused });
+    const several = route.claimants.length > 1;
+    const to = (text) => ({
+        text,
+        space: route.space,
+        team: shape(route.team),
+        keep_private: route.keep_private,
+        choices: several ? route.claimants.map(shape) : null,
+        refusal: route.space === 'choose' ? nameTheTeam(route) : null,
+    });
+    const slugs = route.claimants.map((t) => `--team=${t.slug}`).join(' or ');
+    if (route.space === 'choose') {
+        return to(`no space yet: ${nameTheTeam(route).message.replace(/^This repository/, 'the repository')} Preview it again with ${slugs}.`);
+    }
+    if (route.space === 'team') {
+        const why = SPACE ? '' : `, because ${owner}/* is the team's`;
+        const keep = route.keep_private ? (JSON_OUT ? '' : ' Add --private to keep it to yourself.') : ` ${route.team.name ?? route.team.slug} does not let its sessions stay private.`;
+        const other = several && !JSON_OUT ? ` The repository is also another of your teams': ${slugs} names the one.` : '';
+
+        return to(`the ${route.team.name ?? route.team.slug} team${why}: the team sees the draft, nobody else.${keep}${other}`);
+    }
+
+    return to(several && !SPACE ? `${own}. The repository is several of your teams' (${route.claimants.map((t) => t.slug).join(', ')}): ${slugs} sends it to one of them.` : own);
 }
 
 /**
@@ -1953,7 +1997,7 @@ async function auto(mode) {
     if (chosen === 'push') {
         console.log(`Auto mode is push. A ${AGENT.name} session is sent to ${site} as @${me.username} when you push its commits, from repositories with the KeepPlain git hooks (keepplain enable in each repository puts them in): to your team's space when the repository is one of your team's, else to your private Builds. Sessions whose code you never push stay on this computer. Nothing is published.`);
     } else if (chosen === 'all') {
-        console.log(`Auto mode is on. ${AGENT.name} sessions on this computer are sent to ${site} as @${me.username} by themselves, every five minutes while they run and once more ${ends}: to your team's space when the repository is one of your team's, else to your private Builds, where only you see them. Nothing is published. Keys, tokens and other secrets the privacy check recognises are redacted on this computer before a session is sent; anything it does not recognise goes as it is, so read a draft before you publish it. Moments are suggested once a session is over.${trust}`);
+        console.log(`Auto mode is on. ${AGENT.name} sessions on this computer are sent to ${site} as @${me.username} by themselves, every five minutes while they run and once more ${ends}: to the team whose repository it is, else to your private Builds, where only you see them; one of a repository several of your teams have stays here until you name the team, where one of them does not let its sessions stay private. Nothing is published. Keys, tokens and other secrets the privacy check recognises are redacted on this computer before a session is sent; anything it does not recognise goes as it is, so read a draft before you publish it. Moments are suggested once a session is over.${trust}`);
     } else {
         console.log(asking.length
             ? `Auto mode is on for team repositories. Sessions in repositories of ${asking.map((t) => `${t.name} (${t.github_owners.map((o) => `${o}/*`).join(', ')})`).join('; ')} are sent to the team while they run and ${ends}. Everything else stays on this computer. Which repositories are the team's is decided here, from the list of your teams the site gives, asked for again at most once an hour and never naming a repository. A team's repository under another owner counts once a team admin adds that owner to the team or the repository to the team's GitHub App; ${run('whoami')} takes the new list at once.${trust}`
@@ -2008,7 +2052,7 @@ async function autoForSession(endsOne, trust) {
     const me = await fetchMe();
     const path = autoSession(site, id)?.path ?? sessionPath(AGENT.id, id, env, hookNotes(id)?.transcript_path ?? null);
     trackSession(site, id, { own: 'on', agent: AGENT.id, path: path ?? undefined });
-    console.log(`Auto mode is on for this session. It is sent to ${site} as @${me.username} by itself, every five minutes while it runs and once more ${endsOne}: to your team's space when the repository is one of your team's, else to your private Builds, where only you see them. Nothing is published. Keys, tokens and other secrets the privacy check recognises are redacted on this computer before it is sent; anything it does not recognise goes as it is, so read the draft before you publish it. Other sessions follow the auto mode for this computer (${computerSays}).${trust}`);
+    console.log(`Auto mode is on for this session. It is sent to ${site} as @${me.username} by itself, every five minutes while it runs and once more ${endsOne}: to the team whose repository it is, else to your private Builds, where only you see them; one of a repository several of your teams have stays here until you name the team, where one of them does not let its sessions stay private. Nothing is published. Keys, tokens and other secrets the privacy check recognises are redacted on this computer before it is sent; anything it does not recognise goes as it is, so read the draft before you publish it. Other sessions follow the auto mode for this computer (${computerSays}).${trust}`);
     console.log(`Turn it off for this session with ${run('auto')} session off. What it sent is listed in ${logFile()}.`);
 }
 
@@ -2022,6 +2066,8 @@ function skipReason(reason) {
     if (reason === 'superseded') return 'the conversation went on in a later session, whose draft has this one';
     // The import of past sessions: the session already has a draft, sent by hand, by auto mode or from another computer.
     if (reason === 'already_sent') return 'already on the site';
+    // The import of past sessions: a session of a team's repository whose team does not let its sessions stay private.
+    if (reason === 'team_keeps_sessions') return 'its repository is a team\'s that does not let its sessions stay private, and past sessions go only to your private drafts';
 
     return 'its draft is not yours to change';
 }
@@ -2112,9 +2158,28 @@ async function autoSend(id, { final = true, caughtUp = false, push = false, past
         space = decided.team.slug;
     }
 
-    // Past sessions go private, as the question said, whatever the repository: those the person shares with a team move
-    // there after they went (import-past share, pastRun).
+    // Past sessions go private, as the question said: those the person shares with a team move there after they went
+    // (import-past share, pastRun). But not one of a team's repository whose team keeps its sessions: the site leaves it
+    // (skipped, team_keeps_sessions), and it is not sent for that.
     if (past) space = 'personal';
+    // The site's rule where the teams are known here (lib/teams.mjs, routeSession; 2.12.2026): what it would refuse is
+    // not sent. The import of past sessions asks for the list as auto mode "team" does; auto mode "all" and "push" go by
+    // the list kept, else the site decides alone (a refusal of its own is held below the same way).
+    let known = teams ?? keptTeams(site, token);
+    if (!known && past) {
+        try {
+            await fetchMe(15000);
+            known = keptTeams(site, token);
+        } catch {
+            // The site skips it itself.
+        }
+    }
+    const route = known ? routeSession(known, session.git?.remote ?? null, space) : null;
+    if (route?.refused === 'team_keeps_sessions' && past) {
+        remember({ skip: 'team_keeps_sessions' });
+        return log(`skipped: ${skipReason('team_keeps_sessions')}`);
+    }
+    if (route?.space === 'choose') return hold(session.session.bytes, 'name the team', `skipped: ${nameTheTeam(route).message} Auto mode does not choose: send it with --team=<slug> (looked at again when the session grows).`);
     const form = () => importForm(id, session.gz, { git: session.git, gitFolders: session.gitFolders, usage: session.usage, space, trigger: past ? 'backfill' : 'auto', final, privacy: privacySummary(session.privacy), fork: session.fork, library: session.library, project: session.project, continuation: session.continuation, title: session.title, taskKeys: session.taskKeys, chain: session.earlier });
     // A sync still being imported holds the draft for a moment; the end of the session waits for it rather than get lost.
     for (let attempt = 1; ; attempt++) {
@@ -2143,6 +2208,15 @@ async function autoSend(id, { final = true, caughtUp = false, push = false, past
             }
             return early ? undefined : log(sentLine);
         } catch (e) {
+            // The site refused where it was to go (422 with a reason, lib/teams.mjs): no try again will change that. Held
+            // until the session grows (a team named meanwhile, a setting changed), a past one left with the reason.
+            if (SPACE_REFUSALS.includes(e.reason)) {
+                if (past) {
+                    remember({ skip: e.reason });
+                    return log(`skipped: ${e.message}`);
+                }
+                return hold(session.session.bytes, e.reason, `skipped: ${e.message} (looked at again when the session grows)`);
+            }
             if (final && attempt < AUTO_TRIES && (['import_running', 'rate_limited'].includes(e.code) || e.unavailable)) {
                 await sleep(RETRY_MS[Math.min(attempt, RETRY_MS.length) - 1]);
                 continue;
@@ -2389,7 +2463,7 @@ function pastStartedLine(total, signedIn) {
     const what = `${total} past session${total === 1 ? '' : 's'}`;
 
     return signedIn
-        ? `Importing ${what} to your private drafts in the background, oldest first. Secrets the check recognises are redacted on this computer first, as in auto mode. keepplain import-past status says how far it got; keepplain import-past stop stops it.`
+        ? `Importing ${what} to your private drafts in the background, oldest first; those of a team's repository whose team does not let its sessions stay private are left out. Secrets the check recognises are redacted on this computer first, as in auto mode. keepplain import-past status says how far it got; keepplain import-past stop stops it.`
         : `${what} will go to your private drafts once you sign in (${run('login')}).`;
 }
 

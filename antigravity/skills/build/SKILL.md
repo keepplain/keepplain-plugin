@@ -16,7 +16,7 @@ In the commands below, `<plugin>` is the absolute path of the plugin folder: thi
 
    If the user wrote `--private` after the command name, add ` --private` at the end of this command; if they wrote `--team <name>` or `--team=<name>`, add ` --team=<name>`. Nothing else goes on it.
 
-2. Show the user what it printed, word for word, including where the draft goes and the privacy check. If it printed an error, show the error and stop.
+2. Show the user what it printed, word for word, including where the draft goes and the privacy check. If it printed an error, show the error and stop. If it says the draft has no space yet because the repository belongs to several of the user's teams, ask the user which of the teams it names, run the command from step 1 again with ` --team=<that team>` at the end, and go on with what that printed.
 3. If the privacy check listed findings, everything it found already goes as `[REDACTED]`. Ask the user whether to send the conversation like that, or to send some findings as they are (by their numbers, only when they know the value is not secret). If they name numbers, run the preview command from step 1 again with ` --keep=<numbers>` added at the end (comma-separated, for example ` --keep=2,3`), show its output word for word, and ask again. Never suggest keeping a finding yourself.
 4. Ask the user whether to send this conversation to KeepPlain. Continue only if they clearly say yes. Otherwise run the command below, which deletes what the preview prepared, show what it printed, and stop:
 
