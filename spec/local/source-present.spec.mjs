@@ -1,6 +1,7 @@
 // Whether the agent still has a session's file, for "continue it in its agent" (sessions.get's session.source_present):
-// asked at the answer, the path not given. Made-up sessions in a made-up Claude Code, Codex and Pi; real sqlite. Run
-// with Bun.
+// asked at the answer, the path not given. And the conversation of the agent's app it opens in (app_conversation: the
+// Claude app's local_…) or where a Codex thread was begun (started_in). Made-up sessions in a made-up Claude Code, Claude
+// app, Codex and Pi; real sqlite. Run with Bun.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -25,7 +26,9 @@ const env = { ...process.env, KEEPPLAIN_HOME: home, CLAUDE_CONFIG_DIR: claude, C
 for (const name of ['CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_SESSION_ID', 'CLAUDE_CODE_ENTRYPOINT', 'CODEX_THREAD_ID', 'PI_SESSION_FILE']) delete env[name];
 
 const T0 = Date.now() - 24 * 3_600_000;
-const ids = ['HERE', 'GONE', 'FOLDER', 'TWIN', 'CODEX', 'ZST', 'ARCHIVED', 'CODEX_GONE', 'PI', 'PI_GONE', 'CURSOR', 'READER'];
+const ids = ['HERE', 'GONE', 'FOLDER', 'TWIN', 'CODEX', 'ZST', 'ARCHIVED', 'CODEX_GONE', 'PI', 'PI_GONE', 'CURSOR', 'READER',
+    'EARLIER', 'LATER', 'REMOVED', 'MOVED_ON', 'TWO', 'UNREAD', 'CODEX_CLI', 'CODEX_EXEC', 'CODEX_IDE', 'CODEX_ODD',
+    'CONT_OLD', 'CONT_NEW', 'CONT_TWO', 'CHAIN1', 'CHAIN2', 'FORKED'];
 const ID = Object.fromEntries(ids.map((name, k) => [name, `7272e000-0000-4000-8000-${String(k + 1).padStart(12, '0')}`]));
 const project = (folder) => join(claude, 'projects', folder.replace(/[^A-Za-z0-9]/g, '-'));
 const fileOf = (id) => join(project(work), `${id}.jsonl`);
@@ -40,6 +43,16 @@ function session(id, folder = work) {
     ].map((l) => JSON.stringify(l)).join('\n') + '\n');
 }
 
+const appDir = join(temp, 'app', 'account', 'org');
+const LOCAL = Object.fromEntries(['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I'].map((x, k) => [x, `local_7373e000-0000-4000-8000-${String(k + 1).padStart(12, '0')}`]));
+/** A record of the Claude app's conversation $local: its Claude Code session $cli, the earlier ones $prior. */
+const record = (local, cli, prior = []) => {
+    mkdirSync(appDir, { recursive: true });
+    writeFileSync(join(appDir, `${local}.json`), JSON.stringify({ sessionId: local, cliSessionId: cli, ...(prior.length ? { priorCliSessionIds: prior } : {}), createdAt: T0, cwd: work, title: 'x' }));
+};
+/** A rollout's first line, as Codex writes it: its thread's id and who began it. */
+const meta = (id, originator) => `${JSON.stringify({ timestamp: new Date(T0).toISOString(), type: 'session_meta', payload: { id, cwd: work, originator, source: 'vscode' } })}\n`;
+
 const put = (path, text = '{}\n') => {
     mkdirSync(join(path, '..'), { recursive: true });
     writeFileSync(path, text);
@@ -50,9 +63,23 @@ let app;
 const ready = (async () => {
     mkdirSync(work, { recursive: true });
     for (const id of Object.values(ID)) session(id);
+    // The Claude app's conversations: one session; an earlier one (a rewind, a resume) and the later; one the app removes
+    // after the index read it; one that names another session since; two naming the same; one the index never read.
+    record(LOCAL.A, ID.HERE);
+    record(LOCAL.B, ID.LATER, [ID.EARLIER]);
+    record(LOCAL.C, ID.REMOVED);
+    record(LOCAL.D, ID.MOVED_ON);
+    record(LOCAL.E, ID.TWO);
+    record(LOCAL.F, 'aaaaaaaa-0000-4000-8000-000000000000', [ID.TWO]);
+    // A record that names the id of a session of another agent (the Cursor one below): the Claude app has no such one.
+    record(LOCAL.H, ID.CURSOR);
+    record(LOCAL.I, ID.CONT_NEW);
     mkdirSync(home, { recursive: true });
     writeFileSync(join(home, 'local.json'), JSON.stringify({ enabled: true }));
     await indexAll({ home, env });
+    rmSync(join(appDir, `${LOCAL.C}.json`));
+    record(LOCAL.D, 'bbbbbbbb-0000-4000-8000-000000000000');
+    record(LOCAL.G, ID.UNREAD);
 
     // What became of each file since the index read it.
     rmSync(fileOf(ID.GONE));
@@ -65,7 +92,11 @@ const ready = (async () => {
     const rollout = (id, folder = join(codex, 'sessions', '2026', '12', '01'), ext = '.jsonl') => join(folder, `rollout-2026-12-01T10-00-00-${id}${ext}`);
     const piFile = (id) => join(pi, '--work--', `2026-12-01T10-00-00-000Z_${id}.jsonl`);
     const rows = {
-        CODEX: ['codex', put(rollout(ID.CODEX))],
+        CODEX: ['codex', put(rollout(ID.CODEX), meta(ID.CODEX, 'Codex Desktop'))],
+        CODEX_CLI: ['codex', put(rollout(ID.CODEX_CLI), meta(ID.CODEX_CLI, 'codex_cli_rs'))],
+        CODEX_EXEC: ['codex', put(rollout(ID.CODEX_EXEC), meta(ID.CODEX_EXEC, 'codex_exec'))],
+        CODEX_IDE: ['codex', put(rollout(ID.CODEX_IDE), meta(ID.CODEX_IDE, 'codex_vscode'))],
+        CODEX_ODD: ['codex', put(rollout(ID.CODEX_ODD), meta(ID.CODEX_ODD, 'some_other_client'))],
         // Compressed by Codex after the index read it: the .zst only.
         ZST: ['codex', rollout(ID.ZST)],
         ARCHIVED: ['codex', rollout(ID.ARCHIVED)],
@@ -78,6 +109,15 @@ const ready = (async () => {
     put(rollout(ID.ZST, undefined, '.jsonl.zst'));
     put(rollout(ID.ARCHIVED, join(codex, 'archived_sessions')));
     const db = new Database(dbPath(home));
+    // What continues what, as the index finds it by the lines copied: CONT_NEW (its conversation I) continues CONT_OLD;
+    // CONT_TWO is continued by HERE (A) and LATER (B); CHAIN1 by CHAIN2, which no conversation names, and that by
+    // EARLIER (B); FORKED only by a fork, LATER's.
+    const link = db.query('update sessions set continues = ?, fork_of = ? where id = ?');
+    link.run(ID.CONT_OLD, null, ID.CONT_NEW);
+    link.run(ID.CONT_TWO, null, ID.HERE);
+    link.run(ID.CONT_TWO, ID.FORKED, ID.LATER);
+    link.run(ID.CHAIN1, null, ID.CHAIN2);
+    link.run(ID.CHAIN2, null, ID.EARLIER);
     for (const [name, [agent, path]] of Object.entries(rows)) {
         db.query('update sessions set agent = ?, path = ? where id = ?').run(agent, path, ID[name]);
         rmSync(fileOf(ID[name]));
@@ -124,6 +164,9 @@ test('whether the agent still has the session\'s file: true, false, or null wher
         PI: true, PI_GONE: false,
         // The agent goes on from its own store; the index's file is the program's copy.
         CURSOR: null, READER: null,
+        EARLIER: true, LATER: true, REMOVED: true, MOVED_ON: true, TWO: true, UNREAD: true,
+        CODEX_CLI: true, CODEX_EXEC: true, CODEX_IDE: true, CODEX_ODD: true,
+        CONT_OLD: true, CONT_NEW: true, CONT_TWO: true, CHAIN1: true, CHAIN2: true, FORKED: true,
     });
 });
 
@@ -138,4 +181,30 @@ test('asked at the answer: a file that comes back is there again, and the path i
     // The answer names no file of the agent's.
     const text = JSON.stringify(await app.ok('sessions.get', { id: ID.HERE }));
     assert.ok(!text.includes(`${ID.HERE}.jsonl`) && !text.includes(claude.replace(/\\/g, '\\\\')), text.slice(0, 300));
+});
+
+test('the Claude app\'s conversation a session opens in, and where a Codex thread was begun: ids from the records, checked now', { timeout: 120_000 }, async () => {
+    await ready;
+    const got = {};
+    for (const name of ids) {
+        const { session } = await app.ok('sessions.get', { id: ID[name] });
+        got[name] = [session.app_conversation, session.started_in];
+    }
+    const want = Object.fromEntries(ids.map((name) => [name, [null, null]]));
+    Object.assign(want, {
+        // Its conversation; an earlier session of a conversation (a rewind, a resume in the app) and its latest.
+        HERE: [LOCAL.A, null], EARLIER: [LOCAL.B, null], LATER: [LOCAL.B, null],
+        // REMOVED, MOVED_ON, TWO, UNREAD stay null: the app removed the conversation, it names another session now, two
+        // name it, the index never read it; no guess. GONE, FOLDER, TWIN were begun in a terminal: no conversation.
+        // A Codex thread's id is the session's: where it was begun, by its rollout's originator; another originator, a
+        // file without one (the .zst and the archived one here hold '{}'), none there: not known.
+        CODEX: [null, 'app'], CODEX_CLI: [null, 'cli'], CODEX_EXEC: [null, 'exec'], CODEX_IDE: [null, 'ide'],
+        // Named by none: the conversation of the session that continues it, through those none names; two conversations
+        // that way, or a fork only: null.
+        CONT_NEW: [LOCAL.I, null], CONT_OLD: [LOCAL.I, null], CHAIN2: [LOCAL.B, null], CHAIN1: [LOCAL.B, null],
+    });
+    assert.deepEqual(got, want);
+    // The app's folders are not named.
+    const text = JSON.stringify(await app.ok('sessions.get', { id: ID.HERE }));
+    assert.ok(!text.includes(`${LOCAL.A}.json`) && !text.includes('account'), text.slice(0, 300));
 });

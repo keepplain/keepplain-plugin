@@ -370,7 +370,8 @@
  *   with children 3 and nested 1 under a filter has two more that the filters did not take. A session whose parent is
  *   not in the index is the top of its tree, started_by.id null. Without tree (or false) the list is flat as above,
  *   each session with started_by and children. Changed 28.11.2026: tree is new.
- * sessions.get {id} → {session: SessionItem & {continues: id|null, fork_of: id|null, source_present: bool|null}, stats: {prompts, messages,
+ * sessions.get {id} → {session: SessionItem & {continues: id|null, fork_of: id|null, source_present: bool|null, app_conversation: string|null,
+ *   started_in: app|ide|cli|exec|null}, stats: {prompts, messages,
  *   replies, calls, files, started_at, ended_at}, redacted: {values, home_paths}, prompts: [{kind: "prompt", cursor, n,
  *   text} | {kind: "message", cursor, m, from: name|null, text}], total}. What the viewer shows above the turns, of the
  *   whole session: stats as the site's transcriptStats counts them (prompts the person's, messages those other sessions
@@ -400,6 +401,18 @@
  *   beside the conversation, and the agent goes on from its own store); the agents read through a reader (the index's
  *   file is the program's own copy). false: the agent no longer has it; null, as without the field (an older program):
  *   not known.
+ *   session.app_conversation and session.started_in (new 2.12.2026), to open the session in its agent's app, ids only:
+ *   app_conversation, a Claude Code session's conversation in the Claude app, local_… (its link
+ *   claude://claude.ai/epitaxy/<it>): the one whose record names the session, as its Claude Code session or an earlier
+ *   one of it (a rewind, a resume in the app); from the app's records the index copied (app_sessions), checked at the
+ *   answer against the record itself. Named by none: the conversation of the session that continues it (its lines are
+ *   copied there; not a fork), through such sessions up to the first a conversation names, when that is one. null for
+ *   a session begun in a terminal and not taken into the app, one whose record the index has not read yet, one the app
+ *   no longer has or no longer names it (and nothing that continues it is named), one two conversations name (which
+ *   shows it is not known), and every other agent. A Codex thread is the session's own id (the rollout's session_meta id, which its file name
+ *   carries: codex://threads/<id>); started_in says where it was begun, by the rollout's originator: app (Codex's
+ *   desktop app), ide (its editor extension), cli (its terminal), exec (`codex exec`, a program's run); null for an
+ *   originator not known here, a rollout no longer there, and every other agent.
  *   subagents: Subagents (new 29.11.2026): a Claude Code session's subagents and workflow runs, to draw it as the site
  *   does (see Subagents below). With them stats.calls and stats.files are the whole session's (its own and its
  *   subagents', a file both changed once) and stats has subagents (how many), subagent_calls and subagent_files (their

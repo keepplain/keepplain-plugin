@@ -12,7 +12,7 @@
  * server watches them and tells the app by notifications.
  */
 import { spawn } from 'node:child_process';
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { AGENTS } from '../lib/agent.mjs';
 import { selfCommand } from '../lib/runtime.mjs';
@@ -22,7 +22,8 @@ import { RpcError, WAY } from './rpc.mjs';
 import { visible } from './safety.mjs';
 import { dbPath, indexStateOf, NewerStore, openStore, ranOf, speedIndexes, stillOurs, unpackJson, upgradeOf } from './store.mjs';
 import { pairCalls } from '../lib/turns.mjs';
-import { codexHome, configDir, findRollout, findTranscript } from '../lib/session.mjs';
+import { codexHome, configDir, findRollout, findTranscript, rolloutMeta } from '../lib/session.mjs';
+import { appSessionsDir } from '../lib/continuation.mjs';
 import { findPiSession } from '../lib/pi.mjs';
 import { samePlace } from '../lib/paths.mjs';
 import { isShellCall, outsideChange, shellCommand } from './changes.mjs';
@@ -340,7 +341,7 @@ function sourcePresent(row, env) {
         if (row.agent === 'claude-code') return Boolean(there(row.path) ?? there(findTranscript(row.id, configDir(env))));
         if (row.agent === 'pi') return Boolean(there(row.path) ?? there(findPiSession(row.id, env)));
         if (row.agent === 'codex') {
-            const found = there(row.path) ?? there(findRollout(row.id, codexHome(env)));
+            const found = codexRollout(row, env);
             if (!found) return false;
 
             return samePlace(dirname(found), join(codexHome(env), 'archived_sessions')) ? null : true;
@@ -350,6 +351,100 @@ function sourcePresent(row, env) {
     }
 
     return null;
+}
+
+/** A Codex session's rollout now: the one the index read, or the thread's file found as lib/session.mjs finds it; null. */
+function codexRollout(row, env) {
+    return [row.path, findRollout(row.id, codexHome(env))].find(isFileNow) ?? null;
+}
+
+/**
+ * Where a Codex thread was begun (sessions.get's session.started_in), by the originator its rollout's first line names
+ * (session_meta; lib/unsaid.mjs reads it so too): app (Codex's desktop app: "Codex Desktop", "codex_work_desktop"),
+ * ide (its editor extension: codex_vscode), cli (its terminal: codex_cli_rs), exec (`codex exec`, run by a program).
+ * null for another originator, a rollout without one, one no longer there, and every other agent.
+ */
+function startedIn(row, env) {
+    if (row.agent !== 'codex') return null;
+    const origin = (() => {
+        try {
+            const path = codexRollout(row, env);
+            return path ? rolloutMeta(path)?.originator : null;
+        } catch {
+            return null;
+        }
+    })();
+    // By the originator's words (codex_cli_rs: codex, cli, rs), not its letters: a client is no cli.
+    const words = new Set(typeof origin === 'string' ? origin.toLowerCase().split(/[^a-z0-9]+/) : []);
+    if (words.has('desktop')) return 'app';
+    if (['vscode', 'jetbrains', 'ide'].some((w) => words.has(w))) return 'ide';
+    if (words.has('exec')) return 'exec';
+    if (words.has('cli') || words.has('tui')) return 'cli';
+
+    return null;
+}
+
+/** A conversation of the Claude app's: local_ and a UUID. */
+const APP_CONVERSATION = /^local_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * The Claude app's conversation a Claude Code session is seen in (sessions.get's session.app_conversation): its id,
+ * local_…, for claude://claude.ai/epitaxy/<id>; null for a session begun in a terminal and for every other agent.
+ * From the copy of the app's records the index keeps (app_sessions, children.mjs: a conversation and its Claude Code
+ * sessions, the earlier ones a rewind or a resume left in the app too), checked at the answer against the record
+ * itself: the record still there and still naming the session (the index keeps a record the app removed, for the
+ * sessions' link). Named by two conversations that both still name it (not seen on the owner's computer: a fork the
+ * person made gets a session of its own): null, which of them shows it is not known here. Named by none: the
+ * conversation of the session that continues it (continues, from the lines it copied: they are seen there), through
+ * such sessions up to the first a conversation names, when that is one conversation (39 of the owner's 139 sessions of
+ * the app no record names; the other 100 went on nowhere, their conversations removed). Else null, no guess: begun in a
+ * terminal, its record not read yet, removed, no longer naming it.
+ */
+function appConversation(db, row, env) {
+    if (row.agent !== 'claude-code') return null;
+    const dir = appSessionsDir(env);
+    // The app keeps its records a folder or two down (an account's, an organization's): its folders are few.
+    const folders = [];
+    const walk = (folder, depth) => {
+        folders.push(folder);
+        if (depth === 0) return;
+        let entries = [];
+        try {
+            entries = readdirSync(folder, { withFileTypes: true });
+        } catch {
+            return;
+        }
+        for (const e of entries) if (e.isDirectory()) walk(join(folder, e.name), depth - 1);
+    };
+    if (dir) walk(dir, 3);
+    // The conversations that name session $session now.
+    const conversationsOf = (session) => db.query('select id from app_sessions where sessions like ?').all(`%"${session}"%`).map((r) => r.id)
+        .filter((id) => APP_CONVERSATION.test(id) && folders.some((folder) => {
+            const path = join(folder, `${id}.json`);
+            if (!isFileNow(path)) return false;
+            try {
+                const meta = JSON.parse(readFileSync(path, 'utf8'));
+                return meta?.sessionId === id && (meta.cliSessionId === session || (Array.isArray(meta.priorCliSessionIds) && meta.priorCliSessionIds.includes(session)));
+            } catch {
+                return false;
+            }
+        }));
+    if (!folders.length) return null;
+    const own = conversationsOf(row.id);
+    if (own.length) return own.length === 1 ? own[0] : null;
+    // No conversation names it (its own the app removed, or one that went on in another did not list it): the session
+    // that continues it (continues: it copied this one's lines, so they are seen there), or the one after that, up to
+    // the first the app names; one conversation reached, else null. Not a fork: it copied a part only.
+    const reached = new Set();
+    const seen = new Set([row.id]);
+    let level = [row.id];
+    while (level.length && !reached.size && seen.size < 200) {
+        const after = level.flatMap((id) => db.query('select id from sessions where continues = ? and agent = ?').all(id, 'claude-code').map((r) => r.id)).filter((id) => !seen.has(id) && seen.add(id));
+        for (const id of after) for (const c of conversationsOf(id)) reached.add(c);
+        level = after;
+    }
+
+    return reached.size === 1 ? [...reached][0] : null;
 }
 
 /** A session as the lists give it (SessionItem in serve.mjs). */
@@ -777,8 +872,10 @@ export const INDEX_METHODS = {
                 .map((r) => ({ ...sessionItem(r, cat), how: r.continues === id ? 'continues' : 'fork' }));
 
             return {
-                // Whether its agent still has its file, to go on with it there (sourcePresent): asked now, the path not given.
-                session: { ...sessionItem(row, cat), continues: row.continues ?? null, fork_of: row.fork_of ?? null, source_present: sourcePresent(row, s.env) },
+                // Whether its agent still has its file, to go on with it there (sourcePresent), and the conversation of the agent's
+                // app it is seen in or where it was begun (appConversation, startedIn): asked now, ids only, no path.
+                session: { ...sessionItem(row, cat), continues: row.continues ?? null, fork_of: row.fork_of ?? null, source_present: sourcePresent(row, s.env),
+                    app_conversation: appConversation(db, row, s.env), started_in: startedIn(row, s.env) },
                 stats, redacted: { values: row.redacted ?? 0, home_paths: row.home_paths ?? 0 }, prompts, total: turns.length,
                 parent: parent ? sessionItem(parent, cat) : null, children, continued_by: continuedBy,
                 // Its tokens as stats.usage counts them, and the part its subagents spent (no price: stats.usage has it).
