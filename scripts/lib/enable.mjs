@@ -495,11 +495,13 @@ export function status({ site, version }) {
 /**
  * status --json's agents: what status says of each, as data. connected: a KeepPlain plugin is in it, from wherever;
  * managed: ours (keepplain@keepplain-local), the one enable and disable put in and take out. unanswered: its command
- * did not answer in time, so connected and managed are not known (both false, and a note says why).
+ * did not answer in time, so connected and managed are not known (both false, and a note says why). cli: the program
+ * run for its plugins; resume: how a terminal goes on with one of its sessions, an argv with '{session}' in place of
+ * the session id, false when no program here can, null when it is not known (lib/detect.mjs, resumeLine).
  */
 export function agentStatus({ site, version }) {
     return detectAgents().map((agent) => {
-        const about = { id: agent.id, name: agent.name, present: agent.present, cli: agent.cli ?? null, home: agent.home, restart: restartOf(agent), ...(agent.reads ? { reads: true } : {}) };
+        const about = { id: agent.id, name: agent.name, present: agent.present, cli: agent.cli ?? null, resume: agent.resume ?? null, home: agent.home, restart: restartOf(agent), ...(agent.reads ? { reads: true } : {}) };
         if (!agent.present) return { ...about, can_install: false, connected: false, managed: false, outdated: false, plugins: [], mcp_by_hand: [], auto: 'off', notes: [] };
         const { plugins, unanswered } = pluginState(agent);
         const ours = plugins.find((p) => p.marketplace === MARKETPLACE);
