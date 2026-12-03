@@ -15,7 +15,8 @@
  *     Claude Code gets no copy of ours next to it and the person is told what it lacks; next to one with hooks, that one
  *     stays too, and the person is told to take the directory's off, which only claude.ai can do;
  *   - a KeepPlain MCP server added by hand is removed, or kept and the plugin brings none to that agent;
- *   - auto mode is one question for every agent found (--auto=off|on|team|push), off unless the person says otherwise.
+ *   - auto mode is one question for every agent found (--auto=off|on|team|push), off unless the person says otherwise;
+ *     without an answer each agent keeps the mode it has, which may differ from the others'.
  *     Codex's trust in the hooks stays Codex's: one line says where to give it;
  *   - in a git repository, one question about its git hooks (lib/githooks.mjs, --git-hooks, --no-git-hooks,
  *     --no-trailers), no unless they are there already. Every repository they went into is remembered, for disable.
@@ -162,12 +163,21 @@ export async function enable({ site, version, interactive, flags, json = false, 
             const answer = await ask('Remove the KeepPlain MCP server added by hand, so the plugin brings its own [r], or keep it and install the plugin without one [K]?', 'k');
             mcp = answer.startsWith('r') ? 'remove' : 'keep';
         }
-        const current = autoName(autoMode(site, agents[0].id));
+        // Auto mode is each agent's own (lib/auto.mjs). One mode for all of them only when the person names one (--auto, or
+        // an answer); otherwise each keeps what it has: the first agent's mode taken for the rest would start sending the
+        // sessions of an agent the person never turned it on for. auto: a name, or null when they differ and each keeps its own.
+        const hooked = agents.filter(runsHooks);
+        const before = Object.fromEntries(hooked.map((a) => [a.id, autoName(autoMode(site, a.id))]));
+        const kinds = [...new Set(Object.values(before))];
+        const current = kinds.length > 1 ? null : (kinds[0] ?? 'off');
+        const each = hooked.map((a) => `${a.name} ${before[a.id]}`).join(', ');
         let auto = flags.auto;
         if (auto === undefined) {
-            const answer = await ask(`Auto mode: send sessions to ${site} by themselves (on), only those in repositories of teams that ask (team), only those whose commits you push (push), or only when you run build (off)? [${current}]`, current);
+            const answer = await ask(`Auto mode: send sessions to ${site} by themselves (on), only those in repositories of teams that ask (team), only those whose commits you push (push), or only when you run build (off)? [${current ?? `as each has it: ${each}`}]`, current);
             auto = answer in AUTO ? answer : current;
         }
+        /** The mode each agent has once this is done: 'all', 'team', 'push' or null. */
+        const modeAfter = (id) => (auto !== null ? AUTO[auto] : (AUTO[before[id]] ?? null));
 
         // This repository's git hooks, if it is one.
         const repo = hooksOf(process.cwd());
@@ -201,7 +211,7 @@ export async function enable({ site, version, interactive, flags, json = false, 
         // Then one question per team whose repositories some of them ran in: yes by default only when the auto mode
         // chosen above already sends this computer's sessions to that team.
         if (past?.agreed && asking) {
-            for (const offer of teamOffers(past.sessions, me?.teams ?? [], () => AUTO[auto])) {
+            for (const offer of teamOffers(past.sessions, me?.teams ?? [], modeAfter)) {
                 const n = offer.sessions.length;
                 const answer = await ask(`${n === 1 ? 'One of these sessions' : `${n} of these sessions`} ran in ${offer.name}'s repositories. Share ${n === 1 ? 'it' : 'them'} with ${offer.name} too? [${offer.default ? 'Y/n' : 'y/N'}]`, offer.default ? 'y' : 'n');
                 if (answer.startsWith('y')) for (const s of offer.sessions) s.share = offer.slug;
@@ -222,7 +232,8 @@ export async function enable({ site, version, interactive, flags, json = false, 
                 plan.push(installLine(s, mcp));
             }
         }
-        plan.push(`Auto mode: ${auto}${auto === current ? ' (as it is)' : ''}`);
+        if (auto === null) plan.push(`Auto mode: as each agent has it (${each})`);
+        else plan.push(`Auto mode: ${auto}${auto === current ? ' (as it is)' : current === null ? ` for each of them (now ${each})` : ''}`);
         if (past?.agreed) plan.push(`Import ${past.sessions.length} past session${past.sessions.length === 1 ? '' : 's'} to your private drafts in the background, oldest first${signedIn ? '' : ', once you sign in'}`);
         if (pastGoing && flags.importPast === true) plan.push('The import of past sessions goes on as it is: it is not started again');
         const shares = new Map();
@@ -271,9 +282,9 @@ export async function enable({ site, version, interactive, flags, json = false, 
             if (ok) done.push(agent);
         }
 
-        const mode = AUTO[auto];
-        const changed = autoName(mode) !== current || agents.filter(runsHooks).some((a) => autoMode(site, a.id) !== mode);
-        if (changed) for (const agent of agents.filter(runsHooks)) setAutoMode(site, mode, agent.id);
+        // Only an agent whose mode the person changed is written: turned off, it also forgets the sessions it saw.
+        for (const agent of hooked) if (autoMode(site, agent.id) !== modeAfter(agent.id)) setAutoMode(site, modeAfter(agent.id), agent.id);
+        const after = Object.fromEntries(hooked.map((a) => [a.id, modeAfter(a.id)]));
 
         if (repo && !repo.shared && gitHooks) {
             installHooks(repo, selfProgram(), { trailers });
@@ -298,12 +309,13 @@ export async function enable({ site, version, interactive, flags, json = false, 
         }
         for (const note of notes) say(note);
         for (const s of state.filter((x) => !installable(x.agent))) say(manualSteps(s.agent));
+        const mode = auto === null ? null : AUTO[auto];
         if (mode) {
             const which = { team: 'only those in repositories of teams that ask for it', push: 'only those whose commits you push, from repositories with the git hooks', all: 'every session' }[mode];
             say(`Auto mode is ${auto}: sessions go to ${site} by themselves (${which}). Nothing is published by it; keepplain enable --auto=off stops it.`);
-            if (mode !== 'push' && done.some((a) => a.id === 'codex')) say('Codex runs the plugin\'s hooks only once you trust them: type /hooks in Codex and trust the three KeepPlain hooks.');
-            if (mode === 'push' && !(repo && gitHooks && !repo.shared)) say('Push mode sends from repositories with the KeepPlain git hooks: run keepplain enable --git-hooks in each of them.');
-        }
+        } else if (auto === null) say(`Auto mode stays as each agent has it: ${each}. keepplain enable --auto=on, team, push or off sets one for all of them.`);
+        if (['all', 'team'].includes(after.codex) && done.some((a) => a.id === 'codex')) say('Codex runs the plugin\'s hooks only once you trust them: type /hooks in Codex and trust the three KeepPlain hooks.');
+        if (Object.values(after).includes('push') && !(repo && gitHooks && !repo.shared)) say('Push mode sends from repositories with the KeepPlain git hooks: run keepplain enable --git-hooks in each of them.');
         if (repo && !repo.shared && gitHooks) say(`Git hooks are in ${repo.dir}. ${trailers ? `Commits made with a session get an ${TRAILER} trailer; a` : 'A'} push looks for the sessions behind it.`);
         if (repo && repo.shared && gitHooks) say(`Add these lines to the hooks in ${repo.dir}, right after the first line of each:\n\n${manualHookLines(selfProgram(), { trailers })}`);
         if (pastClosed && flags.importPast === true) say('Your past sessions were imported already: that import runs once per account.');
@@ -315,7 +327,7 @@ export async function enable({ site, version, interactive, flags, json = false, 
         }
         // The account is optional (the owner's decision, 3.12.2026): not a step left undone, so said as what it adds.
         if (!savedUsername(site)) say(`Not signed in to ${site}: what runs on this computer needs no account. keepplain login is for sending sessions to the site and getting your rules from it.`);
-        event({ event: 'done', installed: done.map((a) => ({ id: a.id, name: a.name, restart: restartOf(a) })), failed, notes: said, auto, signed_in: Boolean(savedUsername(site)), past_import: pastSummary(site) });
+        event({ event: 'done', installed: done.map((a) => ({ id: a.id, name: a.name, restart: restartOf(a) })), failed, notes: said, auto, auto_by_agent: Object.fromEntries(Object.entries(after).map(([id, m]) => [id, autoName(m)])), signed_in: Boolean(savedUsername(site)), past_import: pastSummary(site) });
     } finally {
         prompt?.close();
     }

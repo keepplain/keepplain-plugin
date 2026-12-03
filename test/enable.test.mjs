@@ -202,6 +202,47 @@ test('auto mode is one choice for both agents; push needs the git hooks', async 
     assert.equal(JSON.parse(readFileSync(join(dir, 'ct', 'auto.json'), 'utf8'))[SITE], undefined);
 });
 
+test('auto mode is each agent\'s own: enable without --auto changes no agent\'s, and --auto sets one for all of them', async () => {
+    await cli(['enable', '--yes']);
+    const autoFile = join(dir, 'ct', 'auto.json');
+    const modes = () => {
+        const entry = JSON.parse(readFileSync(autoFile, 'utf8'))[SITE] ?? {};
+        return { 'claude-code': entry.mode ?? 'off', codex: entry.codex?.mode ?? 'off' };
+    };
+    const since = '2026-12-01T00:00:00.000Z';
+    // Turned on in Claude Code only (/keepplain:auto there): Codex's sessions were never the person's to send.
+    writeFileSync(autoFile, JSON.stringify({ [SITE]: { mode: 'all', since } }));
+    for (const args of [[], ['--agent=claude-code,codex'], ['--agent=codex,claude-code']]) {
+        const r = await cli(['enable', '--yes', ...args]);
+        assert.equal(r.ok, true, r.out);
+        assert.deepEqual(modes(), { 'claude-code': 'all', codex: 'off' }, `enable --yes ${args.join(' ')}`);
+        assert.match(r.out, /- Auto mode: as each agent has it \(Claude Code on, Codex off\)/);
+        assert.match(r.out, /Auto mode stays as each agent has it: Claude Code on, Codex off\. keepplain enable --auto=on, team, push or off sets one for all of them\./);
+        assert.doesNotMatch(r.out, /Auto mode is on|trust the three KeepPlain hooks/);
+    }
+    const json = events((await cli(['enable', '--yes', '--json'])).out).at(-1);
+    assert.equal(json.auto, null);
+    assert.deepEqual(json.auto_by_agent, { 'claude-code': 'on', codex: 'off' });
+
+    // The other way round: Codex's stays on, and what it saw of its sessions is kept (turning it off would forget it).
+    writeFileSync(autoFile, JSON.stringify({ [SITE]: { codex: { mode: 'team', since } } }));
+    const seen = { [SITE]: { s1: { path: join(dir, 'rollout.jsonl'), agent: 'codex', seen: Date.now() } } };
+    writeFileSync(join(dir, 'ct', 'auto-sessions.json'), JSON.stringify(seen));
+    const kept = await cli(['enable', '--yes']);
+    assert.deepEqual(modes(), { 'claude-code': 'off', codex: 'team' });
+    assert.match(kept.out, /type \/hooks in Codex and trust the three KeepPlain hooks/, 'Codex sends while it runs');
+    assert.deepEqual(Object.keys(JSON.parse(readFileSync(join(dir, 'ct', 'auto-sessions.json'), 'utf8'))[SITE]), ['s1']);
+    assert.equal(JSON.parse(readFileSync(autoFile, 'utf8'))[SITE].codex.since, since, 'not written again');
+
+    // Named, one mode is the person's choice for every agent asked for.
+    const team = await cli(['enable', '--yes', '--auto=on']);
+    assert.match(team.out, /- Auto mode: on for each of them \(now Claude Code off, Codex team\)/);
+    assert.deepEqual(modes(), { 'claude-code': 'all', codex: 'all' });
+    const again = await cli(['enable', '--yes']);
+    assert.match(again.out, /- Auto mode: on \(as it is\)/);
+    assert.match(again.out, /Auto mode is on: sessions go to/);
+});
+
 test('only the agents asked for; one without its command gets the steps to do by hand', async () => {
     const r = await cli(['enable', '--yes', '--agent=codex']);
     assert.equal(r.ok, true, r.out);
