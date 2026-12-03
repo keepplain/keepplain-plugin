@@ -350,6 +350,50 @@ export function refresh({ site, version }) {
     }
 }
 
+/**
+ * refresh-plugin --agent=a,b or all, or --json (the app's "bring the plugin to this version"): the plugin laid out again
+ * in this version and put again into each agent named that KeepPlain is connected to (ours, keepplain@keepplain-local), as
+ * enable updates it, and nothing else: auto mode, the git hooks, the index, the account and the choices stay as they
+ * are. One agent failing does not stop the others. An agent named that is not on this computer, whose command is not
+ * here, or that KeepPlain is not connected to is told, and none is connected by it. all: every agent connected here.
+ *
+ * @return {{version: string, agents: {agent: string, name: string, ok: boolean, from?: string|null, to?: string, restart?: string, notes?: string[], code?: string, error?: string, details?: string|null}[]}}
+ */
+export function refreshAgents({ site, version, names }) {
+    const here = detectAgents();
+    const named = names[0] === 'all' ? here.filter((a) => a.present && installable(a)).map((a) => a.id) : names;
+    const targets = named.map((id) => {
+        const agent = here.find((a) => a.id === id && a.present);
+        const name = agent?.name ?? AGENTS[id].name;
+        const no = (code, error) => ({ agent: id, name, ok: false, code, error });
+        if (!agent) return no('not_found', `${name} is not on this computer.`);
+        if (!installable(agent)) return no('not_installable', agent.reads ? onlyRead(agent) : `${name}'s command is not in PATH, so its plugin cannot be brought up from here.`);
+        const plugins = installedPlugins(agent);
+        const ours = plugins.find((p) => p.marketplace === MARKETPLACE);
+        if (!ours) return no('not_connected', `KeepPlain is not connected to ${name} here${plugins.length ? ` (it has ${plugins.map((p) => p.id).join(', ')} from elsewhere)` : ''}: keepplain enable --agent=${id} connects it.`);
+
+        return { agent, ours };
+    });
+    // all lists only the agents connected here; named ones are each told.
+    const shown = names[0] === 'all' ? targets.filter((t) => t.ours) : targets;
+    const mcp = readChoices().mcp ?? {};
+    if (shown.some((t) => t.ours)) layOut({ site, version, mcp });
+
+    const agents = shown.map((t) => {
+        if (!t.ours) return t;
+        const { agent, ours } = t;
+        const about = { agent: agent.id, name: agent.name };
+        try {
+            const notes = installPlugin(agent, ours, { site, version, mcp });
+            return { ...about, ok: true, from: ours.version ?? null, to: version, restart: restartOf(agent), ...(notes.length ? { notes } : {}) };
+        } catch (e) {
+            return { ...about, ok: false, code: 'failed', error: e.short ?? e.message, details: e.details ?? null };
+        }
+    });
+
+    return { version, agents };
+}
+
 export async function disable({ interactive, flags, json = false }) {
     if (!interactive && !flags.yes) throw new Failure('keepplain disable asks before it changes anything: run it in a terminal, or add --yes.');
     const { log, say, event, said } = reporter(json);

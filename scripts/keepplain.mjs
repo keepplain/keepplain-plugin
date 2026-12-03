@@ -285,8 +285,8 @@ try {
         else status({ site, version: VERSION });
         pruneOwnSnapshots();
     }
-    // What `update` runs with the new file: the plugin laid out again, in the new version.
-    else if (command === 'refresh-plugin') (await import('./lib/enable.mjs')).refresh({ site, version: VERSION });
+    // What `update` runs with the new file: the plugin laid out again, in the new version; the app's for some agents.
+    else if (command === 'refresh-plugin') await refreshPlugin();
     else if (command === 'help' || command === '-h' || args.includes('--help')) console.log(help());
     else throw new Failure(`${command ? `Unknown command "${command}".\n` : ''}${help()}`);
     // Only to a person at a terminal: never into an agent's context, nor from hooks and background runs.
@@ -2094,6 +2094,28 @@ async function auto(mode) {
             : `Auto mode is on for team repositories, but none of your teams asks for it yet, so nothing will be sent until one does.${trust}`);
     }
     console.log(`Turn it off with ${run('auto')} off. What it sent is listed in ${logFile()}.`);
+}
+
+/**
+ * refresh-plugin. Without --agent and --json it is what `keepplain update` runs with the new file (lib/enable.mjs,
+ * refresh): quiet, every connected agent, and the git hooks with the program's path. With either, the agents named (all
+ * without --agent) brought to this version and nothing else, each told (refreshAgents); the exit code is not 0 when one
+ * could not be. --json: {version, agents: [{agent, ok: true, from, to, restart, notes?} | {agent, ok: false, code, error, details?}]}.
+ */
+async function refreshPlugin() {
+    const { refresh, refreshAgents } = await import('./lib/enable.mjs');
+    const names = agentNames();
+    if (!names && !JSON_OUT) return refresh({ site, version: VERSION });
+    const done = refreshAgents({ site, version: VERSION, names: names ?? ['all'] });
+    if (done.agents.some((a) => !a.ok)) process.exitCode = 1;
+    if (JSON_OUT) return emit({ version: done.version, agents: done.agents.map(({ name, ...a }) => a) });
+
+    if (!done.agents.length) return console.log('KeepPlain is connected to no agent here: keepplain enable connects them.');
+    const { PLUGIN_ID } = await import('./lib/plugin.mjs');
+    for (const a of done.agents) {
+        console.log(a.ok ? `${a.name}: ${PLUGIN_ID} ${a.from ?? '(no version)'} → ${a.to}. ${a.restart} to load it.` : `${a.name}: not brought up. ${a.error}`);
+        for (const note of a.notes ?? []) console.log(note);
+    }
 }
 
 /**
