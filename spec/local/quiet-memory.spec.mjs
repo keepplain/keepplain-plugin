@@ -39,7 +39,7 @@ async function call(home, name, args, cwd = repo) {
 
     return JSON.parse(answer.content[0].text);
 }
-const propose = (home, session, text, cwd = repo) => call(home, 'remember', { session_id: session, kind: 'fact', text, quote: 'нет, у нас это устроено иначе' }, cwd);
+const propose = (home, session, text, cwd = repo) => call(home, 'remember', { session_id: session, when: 'always', kind: 'fact', text, quote: 'нет, у нас это устроено иначе' }, cwd);
 /** The store of $home, open for $run. */
 async function inStore(home, run) {
     const db = await openMemory(memoryPath(home));

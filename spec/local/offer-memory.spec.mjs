@@ -27,7 +27,7 @@ async function call(home, name, args) {
 
     return JSON.parse(answer.content[0].text);
 }
-const propose = (home, session, text) => call(home, 'remember', { session_id: session, kind: 'fact', text, quote: 'нет, у нас это устроено иначе' });
+const propose = (home, session, text) => call(home, 'remember', { session_id: session, when: 'always', kind: 'fact', text, quote: 'нет, у нас это устроено иначе' });
 async function record(home, id) {
     const db = await openMemory(memoryPath(home));
     try {

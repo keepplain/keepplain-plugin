@@ -11,9 +11,10 @@ export const MAX_PER_PROMPT = 6;
 export const MIN_SCORE = 2;
 /**
  * The gate for an agent's own triggers (KeepPlain memory, stage M4): a record an agent gave is fed to a prompt only when
- * at least this many distinct triggers of it match — a keyword stem the prompt holds, or a whole trigger path named in
- * the prompt (or changed this session). The site's rules keep MIN_SCORE: a model wrote their keywords. An agent's are
- * rougher, so one common word (migrate, test, config) must not feed its record; two separate signals must line up.
+ * at least this many distinct triggers of it match — a keyword stem the prompt holds, or a trigger path changed this
+ * session — or when the prompt names one of its paths (one is enough: a path is no common word). The site's rules keep
+ * MIN_SCORE: a model wrote their keywords. An agent's are rougher, so one common word (migrate, test, config) must not
+ * feed its record; two separate signals must line up.
  */
 export const MIN_AGENT_TRIGGERS = 2;
 
@@ -74,27 +75,49 @@ export function matchRules(prompt, rules, given = new Set(), limit = MAX_PER_PRO
         .map(({ rule }) => rule);
 }
 
-/** Whether $path (a whole trigger path) is named in $prompt, or is one of the paths changed this session ($changed). */
-export function pathNamed(prompt, path, changed = new Set()) {
-    const p = String(path ?? '').toLowerCase().replace(/\\/g, '/').replace(/^(\.\/)+/, '').replace(/^\/+/, '');
-    if (!p) return false;
-    if (changed.has(p)) return true;
-    // Whole path, not split into words: "scripts/lib/hooks.mjs" matches only where the path itself is in the prompt,
-    // never because the prompt says "lib" or "hooks". Both sides are normalised to forward slashes and lower case.
-    const text = String(prompt ?? '').toLowerCase().replace(/\\/g, '/');
+/** A path as triggers and prompts compare it: forward slashes, lower case, no leading ./ or /, no trailing /. */
+const normal = (path) => String(path ?? '').toLowerCase().replace(/\\/g, '/').replace(/^(\.\/)+/, '').replace(/^\/+/, '').replace(/\/+$/, '');
 
-    return text.includes(p);
+/**
+ * Whether $text names $path, or a file or folder under it (a folder of a record's area matches by the start of the
+ * path): the whole path at a path's edges, never split into words, so "scripts/lib/hooks.mjs" is named only where the
+ * path itself is, never because the text says "lib" or "hooks". "src/app" is named by "src/app", "src/app/main.js" and
+ * "F:\repo\src\app\main.js", not by "src/apple.js" or "mysrc/app". Both sides lower case, forward slashes.
+ */
+export function namesPath(text, path) {
+    const p = normal(path);
+    if (!p) return false;
+    const t = String(text ?? '').toLowerCase().replace(/\\/g, '/');
+    for (let at = t.indexOf(p); at >= 0; at = t.indexOf(p, at + 1)) {
+        const before = t[at - 1] ?? '';
+        const after = t.slice(at + p.length, at + p.length + 2);
+        // A path goes on before it ("mysrc/app") or after it ("src/apple.js", "src/app.old"); a slash after is a path
+        // under it, a full stop with no letter after ends the sentence.
+        if (/[\p{L}\p{N}_.-]/u.test(before) || /^[\p{L}\p{N}_-]/u.test(after) || /^\.[\p{L}\p{N}_]/u.test(after)) continue;
+        return true;
+    }
+
+    return false;
+}
+
+/** Whether $path (a trigger path) is named in $prompt (namesPath), or is one of the paths changed this session ($changed). */
+export function pathNamed(prompt, path, changed = new Set()) {
+    const p = normal(path);
+    if (!p) return false;
+
+    return changed.has(p) || namesPath(prompt, p);
 }
 
 /**
- * The agent-authored triggered records this prompt is about (plan, stage M4): each counts how many distinct triggers of
- * it the prompt matches — a keyword stem the prompt holds, or a whole path named in the prompt or among $paths (files
- * changed this session) — and only those over MIN_AGENT_TRIGGERS are kept, best first, at most $limit. A rule carries
- * {id, keywords, paths}. So one common word never feeds an agent's record: two separate triggers must line up.
+ * The agent-authored triggered records this prompt is about (plan, stage M4; memory-scope part 2): each counts how many
+ * distinct triggers of it the prompt matches — a keyword stem the prompt holds, or a path named in the prompt or among
+ * $paths (files changed this session) — and those over MIN_AGENT_TRIGGERS are kept, or any whose path the prompt names
+ * (namesPath: a folder by the start of the path), best first, at most $limit. A rule carries {id, keywords, paths}. So
+ * one common word never feeds an agent's record: two separate triggers must line up, or the prompt names its place.
  */
 export function matchAgentTriggers(prompt, rules, { given = new Set(), paths = [], limit = MAX_PER_PROMPT, min = MIN_AGENT_TRIGGERS } = {}) {
     const asked = terms(prompt);
-    const changed = new Set((paths ?? []).map((p) => String(p).toLowerCase().replace(/\\/g, '/').replace(/^(\.\/)+/, '').replace(/^\/+/, '')));
+    const changed = new Set((paths ?? []).map(normal).filter(Boolean));
     if (!asked.size && !changed.size) return [];
 
     return (rules ?? [])
@@ -104,12 +127,18 @@ export function matchAgentTriggers(prompt, rules, { given = new Set(), paths = [
             // so a record does not pass on a single word written two ways.
             const stems = terms((rule.keywords ?? []).join(' '));
             let matched = 0;
+            let named = false;
             for (const s of stems) if (asked.has(s)) matched++;
-            for (const path of rule.paths ?? []) if (pathNamed(prompt, path, changed)) matched++;
+            for (const path of rule.paths ?? []) {
+                if (namesPath(prompt, path)) {
+                    matched++;
+                    named = true;
+                } else if (changed.has(normal(path))) matched++;
+            }
 
-            return { rule, matched };
+            return { rule, matched, named };
         })
-        .filter(({ matched }) => matched >= min)
+        .filter(({ matched, named }) => named || matched >= min)
         .sort((a, b) => b.matched - a.matched)
         .slice(0, limit)
         .map(({ rule }) => rule);

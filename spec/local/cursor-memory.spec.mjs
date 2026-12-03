@@ -71,7 +71,7 @@ test('a record a Cursor agent proposes is tied to the conversation the hook note
     // client; the server ties the candidate to the noted conversation instead.
     const answer = await callRecord(home, 'remember', {
         session_id: 'the-wrong-id-the-agent-guessed', client: 'cursor_plugin',
-        kind: 'procedure', text: 'Deploy only from the release branch.', quote: 'деплоим только из release',
+        kind: 'procedure', text: 'Deploy only from the release branch.', quote: 'деплоим только из release', when: 'always',
     }, { cwd: repo });
     const made = JSON.parse(answer.content[0].text);
     const id = made.id;

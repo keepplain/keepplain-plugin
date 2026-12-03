@@ -10,6 +10,9 @@
  *   keepplain memory archive <id> [--reason "..."] takes a record out of use
  *   keepplain memory show <id>                     a record with where it came from and its history
  *   keepplain memory pin <id> | unpin <id>         keep a record from ever being offered for the archive, or undo that
+ *   keepplain memory area <id> --always | --label "..." [--keywords "a, b"] [--paths "x/, y.js"]
+ *                                                  who it is given to: every session of the project, or a part of it,
+ *                                                  named at the start and given when the work reaches it
  *   keepplain memory check <id>                    clear a record's "check" mark, so it is given again (stage M3)
  *   keepplain memory forget                        archive expired candidates; offer the records activity has left behind
  *   keepplain memory export                        every record with its versions, evidence and quotes
@@ -18,8 +21,8 @@
  *                                                  agents propose silently, and the person decides at the start of a
  *                                                  session, where the waiting records are listed, or here, in review
  *
- * add, review, confirm, archive, pin, check and forget are a person's decision, so they run only in an interactive terminal
- * (and all but add and pin ask at the keyboard): there is no --yes, and no way to answer through a pipe. An agent has a shell and may get a terminal too, so
+ * add, review, confirm, archive, pin, area, check and forget are a person's decision, so they run only in an interactive terminal
+ * (and all but add, pin and area ask at the keyboard): there is no --yes, and no way to answer through a pipe. An agent has a shell and may get a terminal too, so
  * this is a bar and not a boundary: the history keeps that the record was decided here, and which agent's environment
  * the command ran in. list, show and export take --json.
  */
@@ -115,7 +118,7 @@ export async function main(args, { json = false, home = keepplainHome(), Failure
             `#${record.id} (${record.kind}, ${record.scope}${record.stack ? `: ${record.stack}` : ''}) — ${record.status}`,
             `  ${record.text}`,
             record.reason ? `  Why: ${record.reason}` : null,
-            record.triggers ? `  When: ${[...(record.triggers.keywords ?? []), ...(record.triggers.paths ?? [])].join(', ')}` : null,
+            record.triggers ? `  When: ${record.triggers.label ? `${record.triggers.label}: ` : ''}${[...(record.triggers.keywords ?? []), ...(record.triggers.paths ?? [])].join(', ')}` : '  When: always (every session of the project)',
             record.anchors.length ? `  Anchors: ${record.anchors.map((a) => `${a.value} (${a.role})`).join(', ')}` : null,
             `  History: ${record.history.map((e) => `${e.event} (${e.by}/${e.way})`).join(' → ')}`,
         ].filter(Boolean).join('\n'));
@@ -266,6 +269,38 @@ export async function main(args, { json = false, home = keepplainHome(), Failure
         }
     }
 
+    if (what === 'area') {
+        // Who a record is given to (memory-scope part 2): the whole project, or a part of it named and given by its words
+        // and paths. What a session is given is the person's to say, as pin: a terminal, the flags are the decision.
+        const usage = 'keepplain memory area <number> --always (every session of the project), or --label "Send screen" --keywords "send, отправка" --paths "resources/js/compose" (a part of it: given when a prompt has two of its words or names one of its paths)';
+        if (!/^\d{1,9}$/.test(id ?? '')) throw new Failure(`Which record: ${usage}.`);
+        const always = args.includes('--always');
+        const named = ['label', 'keywords', 'paths'].some((name) => args.includes(`--${name}`));
+        if (always === named) throw new Failure(`Use: ${usage}.`);
+        if (!interactive) throw new Failure(`Who a record is given to is your decision: run keepplain memory area in a terminal.`);
+        const { triggersOf } = await import('./memory-records.mjs');
+        const items = (name) => (flag(args, name) ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+        const area = always ? { ok: true, value: null } : triggersOf({ label: flag(args, 'label') ?? '', keywords: items('keywords'), paths: items('paths') }, 'the area');
+        if (!area.ok) throw new Failure(area.why.replace(/the area\.(label|keywords|paths)/g, '--$1'));
+        if (!existsSync(file)) throw new Failure(`There is no record #${id}.`);
+        const { setTriggers } = await import('./memory-records.mjs');
+        const db = await openMemory(file);
+        try {
+            const done = setTriggers(db, id, area.value, { way: 'cli', note: noteEnv() });
+            if (!done.ok) {
+                const why = { missing: `There is no record #${id}.`, unchanged: `#${id} is given that way already.`, site: `#${id} is a rule from the site: its area comes with it.` }[done.why];
+                throw new Failure(why ?? `#${id} is ${done.why}: only a record waiting or in force has an area to change.`);
+            }
+            const t = done.record.triggers ? JSON.parse(done.record.triggers) : null;
+
+            return out({ id: Number(id), triggers: t }, t
+                ? `#${id} is given for ${t.label}: named at the start of a session, in full when a prompt has two of its words${t.paths.length ? ' or names one of its paths' : ''}.`
+                : `#${id} is given to every session of its project, at the start.`);
+        } finally {
+            db.close();
+        }
+    }
+
     if (what === 'check') {
         // Clear a record's "check" mark: it starts being given again. A person's decision, so it asks at the keyboard.
         if (!/^\d{1,9}$/.test(id ?? '')) throw new Failure('Which record: keepplain memory check <number> (it clears the "check" mark).');
@@ -325,5 +360,5 @@ export async function main(args, { json = false, home = keepplainHome(), Failure
         }
     }
 
-    throw new Failure(`memory takes list, add, review, confirm <number>, archive <number>, show <number>, pin <number>, unpin <number>, check <number>, forget, export or chat [on|off]: not "${what}".`);
+    throw new Failure(`memory takes list, add, review, confirm <number>, archive <number>, show <number>, pin <number>, unpin <number>, area <number>, check <number>, forget, export or chat [on|off]: not "${what}".`);
 }

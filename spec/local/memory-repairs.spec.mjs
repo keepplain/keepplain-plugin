@@ -45,7 +45,7 @@ const projectAt = (at) => {
     return named.get(at);
 };
 const keys = () => projectKeys(db, projectAt(repo));
-const propose = (args, at = repo) => remember(db, { kind: 'fact', quote: 'так и есть', ...args }, { project: projectAt(at), keys: projectKeys(db, projectAt(at)), stacks: STACKS, newScan });
+const propose = (args, at = repo) => remember(db, { when: 'always', kind: 'fact', quote: 'так и есть', ...args }, { project: projectAt(at), keys: projectKeys(db, projectAt(at)), stacks: STACKS, newScan });
 /** A record in force, confirmed in a terminal. */
 function inForce(args, at = repo) {
     const made = propose(args, at);
@@ -165,7 +165,7 @@ test('two records of one area on one anchor are both given; only a narrower area
 });
 
 test('a record that matched a prompt but did not fit is given by a later prompt of the session', { timeout: 60_000 }, () => {
-    const when = { keywords: ['invoice', 'invoices', 'billing'] };
+    const when = { label: 'Invoices', keywords: ['invoice', 'invoices', 'billing'] };
     const a = inForce({ session_id: 's-fit-1', kind: 'procedure', text: 'Invoices are numbered per calendar year.', when });
     const b = inForce({ session_id: 's-fit-2', kind: 'procedure', text: 'Billing runs on the first working day of the month.', when });
     const ask = () => promptFeed(db, { keys: keys(), stacks: STACKS, prompt: 'change how invoices are numbered in billing', session: 's-fit-3', limit: 1 }).map((m) => m.id);

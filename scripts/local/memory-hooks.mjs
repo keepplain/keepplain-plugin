@@ -253,7 +253,7 @@ export const NOT_READ = {
 /**
  * The memory for a session's start (plan, stages M0 and M2): {context, line} or null. context is the records in force of
  * $cwd's project, its stacks and everywhere, without triggers (triggered ones come with the prompt), each noted as fed to
- * $session; with $tools (the agent's server has the memory tools), how to use them. line is the message for the person
+ * $session, and one line naming the records of parts of the project (pointerLine, memory-scope part 2); with $tools (the agent's server has the memory tools), how to use them. line is the message for the person
  * while anything waits for their decision, since none of it is given to a session until then. With $visible (the person
  * sees this hook's message in this session, lib/unsaid.mjs) it is the waiting records themselves with the replies that
  * decide on them (offerMessage), each noted as offered to $session; not when the start is a compaction ($source), which
@@ -269,11 +269,12 @@ export async function memoryAtStart({ agent, session, cwd, tools = false, visibl
     }
     const { detectStacks } = await import('../lib/stacks.mjs');
     let records = [];
+    let pointer = null;
     let pendingSite = 0;
     let pendingProposed = 0;
     let offered = null;
     {
-        const { feed, offer, pendingCount, pendingSiteCount } = await import('./memory-records.mjs');
+        const { feed, offer, pendingCount, pendingSiteCount, pointerLine } = await import('./memory-records.mjs');
         const { applyChecks, expireCandidates } = await import('./memory-lifecycle.mjs');
         const db = await openMemory(memoryPath(home));
         try {
@@ -291,6 +292,8 @@ export async function memoryAtStart({ agent, session, cwd, tools = false, visibl
             applyChecks(db, keys, stacks, root);
             records = feed(db, keys, { session, stacks, root });
             countFed(db, home, agent, records);
+            // The records of parts of the project are named, not given: they come in full with the prompt they match.
+            pointer = pointerLine(db, keys, { stacks, root });
             pendingSite = pendingSiteCount(db);
             // After the upkeep: a candidate that just expired waits for nobody.
             pendingProposed = pendingCount(db, keys, stacks);
@@ -308,6 +311,7 @@ export async function memoryAtStart({ agent, session, cwd, tools = false, visibl
             ...records.map((m) => `- ${line(m)}`),
         ].join('\n'));
     }
+    if (pointer) parts.push(pointer);
     if (tools && session) parts.push(proposing(session, chatFor(agent, home), agent));
 
     return { context: parts.length ? parts.join('\n\n') : null, line: offered?.records.length ? offerMessage(offered.records, offered.more, pendingSite) : waitingLine(pendingProposed, pendingSite) };

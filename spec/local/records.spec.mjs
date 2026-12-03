@@ -40,7 +40,7 @@ function repository(dir) {
 
 /** A proposal through the tool, as the agent's server runs it in $cwd. */
 async function propose(args, cwd = repo) {
-    const answer = await callRecord(home, 'remember', { kind: 'fact', quote: 'нет, почта у нас через Cloudflare', ...args }, { cwd });
+    const answer = await callRecord(home, 'remember', { when: 'always', kind: 'fact', quote: 'нет, почта у нас через Cloudflare', ...args }, { cwd });
 
     return answer.isError ? { error: answer.content[0].text } : JSON.parse(answer.content[0].text);
 }
@@ -326,7 +326,7 @@ test('a session starts with the records in force of its project, twenty at most,
     const project = projectOf(other);
     const keys = projectKeys(db, project);
     for (let i = 1; i <= 23; i++) {
-        const made = remember(db, { session_id: `sessionF${i}`, kind: 'fact', text: `Факт номер ${i} про блог.`, quote: 'так и есть' }, { project, keys, newScan, now: 1_000 + i });
+        const made = remember(db, { session_id: `sessionF${i}`, when: 'always', kind: 'fact', text: `Факт номер ${i} про блог.`, quote: 'так и есть' }, { project, keys, newScan, now: 1_000 + i });
         assert.equal(confirm(db, made.id, { way: 'cli', now: 2_000 + i }).ok, true);
     }
     db.close();
@@ -441,7 +441,7 @@ test('the server offers the memory\'s tools, and they need no index', async () =
         for (const message of [
             { jsonrpc: '2.0', id: 1, method: 'tools/list' },
             { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'get_memory', arguments: { id: 1 } } },
-            { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'remember', arguments: { session_id: 'sessionM1', kind: 'preference', text: 'Отвечать по-русски.', quote: 'отвечай по-русски' } } },
+            { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'remember', arguments: { session_id: 'sessionM1', when: 'always', kind: 'preference', text: 'Отвечать по-русски.', quote: 'отвечай по-русски' } } },
             { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'get_memory', arguments: { id: 1 } } },
             { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'search_my_work', arguments: { query: 'русски' } } },
         ]) input.write(`${JSON.stringify(message)}\n`);

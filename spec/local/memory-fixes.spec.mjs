@@ -136,8 +136,8 @@ after(() => {
 test('a git that hangs takes neither the records nor the time from a session\'s start, and writes no key', { timeout: 120_000 }, async () => {
     // Before: the memory knows ledger (an agent proposed there while git answered), with a record in force on a file of
     // the main branch.
-    const fact = await tool('remember', { session_id: 'fix-seed-1', kind: 'fact', text: 'Invoice totals are always rounded up to the cent.', quote: 'всегда вверх' }, ledger);
-    const anchored = await tool('remember', { session_id: 'fix-seed-1', kind: 'fact', text: 'Exchange rates are read in src/rates.php.', quote: 'курсы в rates.php', anchors: [{ type: 'file', value: 'src/rates.php', role: 'depends_on' }] }, ledger);
+    const fact = await tool('remember', { session_id: 'fix-seed-1', when: 'always', kind: 'fact', text: 'Invoice totals are always rounded up to the cent.', quote: 'всегда вверх' }, ledger);
+    const anchored = await tool('remember', { session_id: 'fix-seed-1', when: 'always', kind: 'fact', text: 'Exchange rates are read in src/rates.php.', quote: 'курсы в rates.php', anchors: [{ type: 'file', value: 'src/rates.php', role: 'depends_on' }] }, ledger);
     await inStore((db) => {
         for (const id of [fact.id, anchored.id]) confirm(db, id, { way: 'cli' });
         captureMainBranch(db, anchored.id, ledger);
@@ -160,7 +160,7 @@ test('a git that hangs takes neither the records nor the time from a session\'s 
     assert.equal((await inStore((db) => getMemory(db, anchored.id))).check, null, 'no false "check" mark');
 
     // An agent proposes from the subfolder while git hangs: written under ledger's key, the one the memory knows.
-    const made = mcpCall('remember', { session_id: 'fix-slow-2', kind: 'fact', text: 'Refunds are booked as negative invoices.', quote: 'отрицательным счётом' }, join(ledger, 'src', 'deep'), { slowly: true });
+    const made = mcpCall('remember', { session_id: 'fix-slow-2', when: 'always', kind: 'fact', text: 'Refunds are booked as negative invoices.', quote: 'отрицательным счётом' }, join(ledger, 'src', 'deep'), { slowly: true });
     assert.ok(made.id, JSON.stringify(made));
     const ledgerKey = projectOf(ledger).key;
     assert.equal(await inStore((db) => db.query('select project from memories where id = ?').get(made.id).project), ledgerKey);
@@ -172,15 +172,15 @@ test('a git that hangs takes neither the records nor the time from a session\'s 
     assert.match(blind.out?.hookSpecificOutput?.additionalContext ?? '', /could not be read at the start of this session/);
     assert.equal(blind.started, 1, `the hook started ${blind.started} git commands with git hanging`);
     assert.ok(blind.ms - answering.ms <= HOOK_GIT_MS + 1000, `git hanging added ${blind.ms - answering.ms} ms to a start of ${answering.ms} ms`);
-    const refused = mcpCall('remember', { session_id: 'fix-slow-4', kind: 'fact', text: 'The atlas has no build step.', quote: 'без сборки' }, atlas, { slowly: true });
+    const refused = mcpCall('remember', { session_id: 'fix-slow-4', when: 'always', kind: 'fact', text: 'The atlas has no build step.', quote: 'без сборки' }, atlas, { slowly: true });
     assert.match(refused.error ?? '', /git did not answer in time/);
     assert.deepEqual(await inStore((db) => db.query('select key, root from project_keys order by key, root').all()), keysBefore, 'still no key of atlas or a subfolder');
     // With git answering again, atlas is known as itself.
-    assert.ok(mcpCall('remember', { session_id: 'fix-slow-4', kind: 'fact', text: 'The atlas has no build step.', quote: 'без сборки' }, atlas).id);
+    assert.ok(mcpCall('remember', { session_id: 'fix-slow-4', when: 'always', kind: 'fact', text: 'The atlas has no build step.', quote: 'без сборки' }, atlas).id);
 });
 
 test('an agent changes and drops only its own candidate, and a new text comes with the person\'s words for it', { timeout: 60_000 }, async () => {
-    const theirs = await tool('remember', { session_id: 'owner-1', kind: 'decision', text: 'Refunds are booked as negative invoices.', reason: 'One ledger table; credit notes were turned down.', quote: 'возвраты проводим отрицательным счётом' }, ledger);
+    const theirs = await tool('remember', { session_id: 'owner-1', when: 'always', kind: 'decision', text: 'Refunds are booked as negative invoices.', reason: 'One ledger table; credit notes were turned down.', quote: 'возвраты проводим отрицательным счётом' }, ledger);
     // Another session, another project: neither a new text nor an archive.
     const rewrite = await tool('revise_memory', { session_id: 'stranger-9', id: theirs.id, text: 'Refunds are booked as credit notes.', quote: 'кредит-нотами', reason: 'I prefer it' }, atlas);
     assert.match(rewrite.error ?? '', /not yours to change: another session proposed it/);
@@ -211,7 +211,7 @@ test('an agent changes and drops only its own candidate, and a new text comes wi
 });
 
 test('a repeated record counts only where it was given, as the agent\'s word', { timeout: 60_000 }, async () => {
-    const made = await tool('remember', { session_id: 'mark-0', kind: 'fact', text: 'Totals are never shown with more than two decimals.', quote: 'две цифры' }, ledger);
+    const made = await tool('remember', { session_id: 'mark-0', when: 'always', kind: 'fact', text: 'Totals are never shown with more than two decimals.', quote: 'две цифры' }, ledger);
     await inStore((db) => confirm(db, made.id, { way: 'cli' }));
     const stranger = await tool('mark_turn', { session_id: 'mark-1', text: 'Showed three decimals.', memory: made.id }, ledger);
     assert.equal(stranger.counted, false);
@@ -224,7 +224,7 @@ test('a repeated record counts only where it was given, as the agent\'s word', {
 });
 
 test('a session id copied with the dot after it is not taken, and the start gives the id on a line of its own', { timeout: 60_000 }, async () => {
-    const dotted = await tool('remember', { session_id: 'dot-session-1.', kind: 'fact', text: 'Dots are not part of ids.', quote: 'точка' }, ledger);
+    const dotted = await tool('remember', { session_id: 'dot-session-1.', when: 'always', kind: 'fact', text: 'Dots are not part of ids.', quote: 'точка' }, ledger);
     assert.match(dotted.error ?? '', /ends with "\.": pass the id alone/);
     const start = hook('session-start', ledger, { session_id: 'dot-session-2', hook_event_name: 'SessionStart', source: 'startup' });
     assert.match(start.out.hookSpecificOutput.additionalContext, /\nsession_id=dot-session-2\n/);
@@ -295,9 +295,9 @@ function serve(agent = null) {
 }
 
 test('the person edits a record\'s text in the app, and undoes an accept back to the inbox', { timeout: 120_000 }, async () => {
-    const old = await tool('remember', { session_id: 'edit-1', kind: 'fact', text: 'The ledger closes the month on the last day.', quote: 'в последний день' }, ledger);
+    const old = await tool('remember', { session_id: 'edit-1', when: 'always', kind: 'fact', text: 'The ledger closes the month on the last day.', quote: 'в последний день' }, ledger);
     await inStore((db) => confirm(db, old.id, { way: 'cli' }));
-    const repl = await tool('remember', { session_id: 'edit-2', kind: 'fact', text: 'The ledger closes the month on the first working day.', quote: 'в первый рабочий день', replaces: old.id }, ledger);
+    const repl = await tool('remember', { session_id: 'edit-2', when: 'always', kind: 'fact', text: 'The ledger closes the month on the first working day.', quote: 'в первый рабочий день', replaces: old.id }, ledger);
     const app = serve();
     try {
         // Edit: at the version shown; the text gets the next version, the history says who and what it was, the

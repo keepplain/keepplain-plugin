@@ -58,7 +58,11 @@
  *    since the record was proposed), version (the text's version: what a decision names), source: agent|person|site, agent|null (the
  *    client that proposed it, as it named itself: claude_plugin, codex_plugin, ...), agent_name|null (that agent's name to
  *    show), session_id|null (the session it was proposed in), site_id|null,
- *    triggers: {keywords, paths}|null, replaces: id|null, superseded_by: id|null, check: {reason}|null (the "check"
+ *    triggers: {label, keywords, paths}|null (its area, memory-scope part 2: null, the whole project, given at every
+ *    session's start; else a part of it, given in full when a prompt has two of its keywords or names one of its paths (a
+ *    folder by the start of the path) and only named at the start: label its short name for the person ("Send screen"),
+ *    keywords and paths lists of strings; label may be missing on a record from before 03.12.2026 and on the site's
+ *    rules, whose keywords are the stack's topics), replaces: id|null, superseded_by: id|null, check: {reason}|null (the "check"
  *    mark: in force but not given until the person clears it), pinned, archive_reason|null, why it is in the archive:
  *    rejected (the person turned the candidate down), taken_back (the person undid their confirmation: memory.takeBack,
  *    or "drop N" in the chat), removed (the default of memory.archive) or the reason given there, expired and crowded_out
@@ -112,9 +116,18 @@
  *
  * Decisions (the person's; refused with -32001 in an agent's environment; each one written to the record's history with
  * way "app"):
- * memory.accept {id, version} → {record: Record, superseded: id|null}. Confirms a candidate as the app showed it: version
- *   is the Record's version the person read, and a text changed since is not confirmed (-32003). A replacement, once
- *   confirmed, switches the record it replaces to superseded (superseded names it).
+ * memory.accept {id, version, triggers?} → {record: Record, superseded: id|null}. Confirms a candidate as the app showed
+ *   it: version is the Record's version the person read, and a text changed since is not confirmed (-32003). A
+ *   replacement, once confirmed, switches the record it replaces to superseded (superseded names it). triggers: the area
+ *   to confirm it with, as memory.triggers takes it (narrow or widen and confirm in one step); left out, the area stays
+ *   as the agent proposed it. Refused with the accept (nothing changes) when the accept is.
+ * memory.triggers {id, triggers: null | {label, keywords, paths}} → {record}. Sets a record's area (Record.triggers): null
+ *   for the whole project, or a part of it — label (a short name, at most 60 characters) and at least one keyword or
+ *   path. A candidate or a record in force; only the person changes it (an agent proposes, revise_memory does not touch
+ *   it). History: event "area" (by person, way app), its note the area now and before ("Send screen (keywords: send,
+ *   отправка; paths: resources/js/compose); was: always"). -32602 for a malformed area, with the reason; -32004
+ *   unchanged for the same area, site for a rule from the site (its area comes with it), or the status for a superseded or
+ *   archived record.
  * memory.reject {id, version} → {record}. A candidate to the archive (rejected). -32003 as for accept.
  * memory.defer {id, version?} → {record}. Skip: nothing changes but its place in the inbox. A candidate or a record in
  *   force (flagged, or with an archive request).
@@ -1131,7 +1144,8 @@ import { detectStacks } from '../lib/stacks.mjs';
 import { privacyScan } from '../lib/privacy-settings.mjs';
 import { captureMainBranch, clearCheck, setPinned } from './memory-lifecycle.mjs';
 import {
-    archive, confirm, counts, declineArchive, defer, getMemory, inboxAll, KINDS, personAdd, projectOf, projects, reject, restore, shown, takeBack, unaccept, editRecord,
+    archive, confirm, counts, declineArchive, defer, getMemory, inboxAll, KINDS, personAdd, projectOf, projects, reject, restore, setTriggers, shown, takeBack,
+    triggersOf, unaccept, editRecord,
 } from './memory-records.mjs';
 import { chatConfirmOn, setChatConfirm } from './memory-settings.mjs';
 import { memoryPath, openMemory } from './memory-store.mjs';
@@ -1206,6 +1220,18 @@ function version(p, required = true) {
     if (!Number.isInteger(p.version) || p.version < 1) throw new RpcError(-32602, 'version is a whole number from 1 (Record.version).');
     return p.version;
 }
+/** params.triggers as a record's area (Record.triggers): undefined when left out, null for the whole project. */
+function area(p, required = false) {
+    if (p.triggers === undefined) {
+        if (required) throw new RpcError(-32602, 'triggers is the area of the record: null for the whole project, or {label, keywords, paths} for a part of it.');
+        return undefined;
+    }
+    if (p.triggers !== null && (typeof p.triggers !== 'object' || Array.isArray(p.triggers))) throw new RpcError(-32602, 'triggers is null (the whole project) or {label, keywords, paths} (a part of it).');
+    const t = triggersOf(p.triggers, 'triggers');
+    if (!t.ok) throw new RpcError(-32602, t.why);
+
+    return t.value;
+}
 function text(p, name, max) {
     const v = p[name];
     if (v === undefined || v === null) return null;
@@ -1230,6 +1256,7 @@ function turnedDown(n, done, known) {
         case 'not_site': return new RpcError(-32004, `#${n} is not a rule from the site.`, { why: done.why, record });
         case 'not_last': return new RpcError(-32004, `#${n} was changed after it was accepted, so the accept cannot be undone: take it back or archive it instead.`, { why: done.why, record });
         case 'unchanged': return new RpcError(-32004, `#${n} says that already.`, { why: done.why, record });
+        case 'site': return new RpcError(-32004, `#${n} is a rule from the site: its area comes with it.`, { why: done.why, record });
         default: return new RpcError(-32004, `#${n} could not be changed (${done.why}).`, { why: done.why, record });
     }
 }
@@ -1375,14 +1402,24 @@ export const METHODS = {
         run: async (s, p) => {
             const n = id(p);
             const v = version(p);
+            const triggers = area(p);
             const db = await s.memory({ write: true });
-            const done = confirm(db, n, { way: WAY, version: v });
+            const done = confirm(db, n, { way: WAY, version: v, triggers });
             if (!done.ok) throw turnedDown(n, done, () => projects(db));
             // The "check" mark's anchors are read in the record's own repository, when its folder is on this computer.
             const project = done.record.scope === 'project' ? projectOf(projects(db), done.record.project) : null;
             if (project?.root && existsSync(project.root)) captureMainBranch(db, n, project.root);
 
             return { record: s.record(db, n), superseded: done.superseded ?? null };
+        },
+    },
+
+    'memory.triggers': {
+        decision: true,
+        run: async (s, p) => {
+            const triggers = area(p, true);
+
+            return s.decide(p, (db, n) => setTriggers(db, n, triggers, { way: WAY }));
         },
     },
 

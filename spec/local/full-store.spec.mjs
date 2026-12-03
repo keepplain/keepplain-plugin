@@ -63,7 +63,7 @@ after(() => {
     }
 });
 
-const propose = (args) => remember(db, { kind: 'fact', quote: 'так и есть', ...args }, { project: project(), keys: keys(), stacks: STACKS, newScan });
+const propose = (args) => remember(db, { when: 'always', kind: 'fact', quote: 'так и есть', ...args }, { project: project(), keys: keys(), stacks: STACKS, newScan });
 
 test('a stack record is given to a repository on that stack, a project record only in its project', () => {
     const stackRec = propose({ session_id: 's-stack', scope: 'stack', stack: 'laravel', text: 'Laravel queue workers are restarted by the deploy hook.' });
@@ -80,7 +80,7 @@ test('a stack record is given to a repository on that stack, a project record on
 });
 
 test('a record with triggers is not at the start, but a matching prompt feeds it (matchRules)', () => {
-    const triggered = propose({ session_id: 's-trig', kind: 'procedure', text: 'Database migrations in this project run only through the deploy hook, never by hand.', when: { keywords: ['migration', 'migrations', 'database'] } });
+    const triggered = propose({ session_id: 's-trig', kind: 'procedure', text: 'Database migrations in this project run only through the deploy hook, never by hand.', when: { label: 'Migrations', keywords: ['migration', 'migrations', 'database'] } });
     assert.equal(confirm(db, triggered.id, { way: 'cli' }).ok, true);
     // Not at the start: triggered records wait for the prompt they match.
     assert.ok(!feed(db, keys(), { stacks: STACKS }).some((m) => m.id === triggered.id), 'triggered record not at start');
@@ -128,7 +128,7 @@ test('gate: the session limit falls to one when little is accepted lately, and t
     repository(t);
     const proj = projectOf(t);
     const k = projectKeys(db, proj);
-    const make = (session, text, extra = {}) => remember(db, { session_id: session, kind: 'fact', text, quote: 'q', ...extra }, { project: proj, keys: k, stacks: [], newScan });
+    const make = (session, text, extra = {}) => remember(db, { session_id: session, when: 'always', kind: 'fact', text, quote: 'q', ...extra }, { project: proj, keys: k, stacks: [], newScan });
 
     // Twenty decided candidates, all rejected: the acceptance share is zero, so the limit is one.
     for (let i = 0; i < 20; i++) {
@@ -174,8 +174,8 @@ test('a narrower area overrides a broader one over a shared anchor', () => {
     const proj = projectOf(t);
     const k = projectKeys(db, proj);
     const anchors = [{ type: 'file', value: 'config/queue.php', role: 'relates_to' }];
-    const broad = remember(db, { session_id: 'ov-stack', kind: 'fact', text: 'Laravel queues default to the sync driver.', quote: 'q', scope: 'stack', stack: 'laravel', anchors }, { project: proj, keys: k, stacks: ['laravel', 'php'], newScan });
-    const narrow = remember(db, { session_id: 'ov-proj', kind: 'fact', text: 'This project runs queues on Redis, set in config/queue.php.', quote: 'q', scope: 'project', anchors }, { project: proj, keys: k, stacks: ['laravel', 'php'], newScan });
+    const broad = remember(db, { session_id: 'ov-stack', when: 'always', kind: 'fact', text: 'Laravel queues default to the sync driver.', quote: 'q', scope: 'stack', stack: 'laravel', anchors }, { project: proj, keys: k, stacks: ['laravel', 'php'], newScan });
+    const narrow = remember(db, { session_id: 'ov-proj', when: 'always', kind: 'fact', text: 'This project runs queues on Redis, set in config/queue.php.', quote: 'q', scope: 'project', anchors }, { project: proj, keys: k, stacks: ['laravel', 'php'], newScan });
     confirm(db, broad.id, { way: 'cli' });
     confirm(db, narrow.id, { way: 'cli' });
     const fed = feed(db, k, { stacks: ['laravel', 'php'] }).map((m) => m.id);
@@ -238,7 +238,7 @@ test('the CLI: add, show, export; review and archive ask at a keyboard, with no 
     await assert.rejects(memoryMain(['archive', String(mine.id)], { ...opts, interactive: false }), /asked at the keyboard/);
 
     // review at a keyboard: a candidate is kept.
-    const cand = remember(db, { session_id: 'cli-cand', kind: 'fact', text: 'This project is deployed on Fridays.', quote: 'q' }, { project: projectOf(t), keys: projectKeys(db, projectOf(t)), stacks: [], newScan });
+    const cand = remember(db, { session_id: 'cli-cand', when: 'always', kind: 'fact', text: 'This project is deployed on Fridays.', quote: 'q' }, { project: projectOf(t), keys: projectKeys(db, projectOf(t)), stacks: [], newScan });
     const reviewed = await quiet(() => memoryMain(['review'], { ...opts, interactive: true, ask: async () => 'k', env: { CLAUDECODE: '1', PATH: '/bin' } }));
     assert.match(reviewed.join('\n'), /keep: 1, drop: 0/);
     const read = getMemory(db, cand.id);
@@ -252,8 +252,8 @@ test('knowledge returns only records in force of the area, and opened is noted',
     repository(t, { 'composer.json': JSON.stringify({ require: { 'laravel/framework': '^11' } }) });
     const proj = projectOf(t);
     const k = projectKeys(db, proj);
-    const live = remember(db, { session_id: 'kn-1', kind: 'fact', text: 'This project deploys from the release branch only.', quote: 'q' }, { project: proj, keys: k, stacks: ['laravel'], newScan });
-    const cand = remember(db, { session_id: 'kn-2', kind: 'fact', text: 'A candidate fact nobody confirmed about this project.', quote: 'q' }, { project: proj, keys: k, stacks: ['laravel'], newScan });
+    const live = remember(db, { session_id: 'kn-1', when: 'always', kind: 'fact', text: 'This project deploys from the release branch only.', quote: 'q' }, { project: proj, keys: k, stacks: ['laravel'], newScan });
+    const cand = remember(db, { session_id: 'kn-2', when: 'always', kind: 'fact', text: 'A candidate fact nobody confirmed about this project.', quote: 'q' }, { project: proj, keys: k, stacks: ['laravel'], newScan });
     confirm(db, live.id, { way: 'cli' });
     const know = knowledge(db, k, ['laravel']);
     assert.ok(know.some((m) => m.id === live.id), 'the confirmed record is knowledge');
@@ -285,10 +285,10 @@ test('the indexer verifies a record\'s source quote against its session, and del
     writeFile(join(dir, 'cite2.jsonl'), `${others.map((l) => JSON.stringify(l)).join('\n')}\n`);
     utimesSync(join(dir, 'cite2.jsonl'), new Date('2026-11-20T11:59:00Z'), new Date('2026-11-20T11:59:00Z'));
 
-    const found = remember(db, { session_id: 'cite1', kind: 'fact', text: 'Email in this project is sent through the queue, not directly.', quote }, { project: project(), keys: keys(), stacks: STACKS, newScan });
-    const missing = remember(db, { session_id: 'cite1', kind: 'fact', text: 'A second fact whose quote is nowhere in the session.', quote: 'эти слова человек в сессии не писал вовсе' }, { project: project(), keys: keys(), stacks: STACKS, newScan });
-    const fromSession = remember(db, { session_id: 'cite2', kind: 'procedure', text: 'The cache is cleared only through artisan, never by hand.', quote: told }, { project: project(), keys: keys(), stacks: STACKS, newScan });
-    const fromPaste = remember(db, { session_id: 'cite2', kind: 'fact', text: 'Orders deadlock under concurrent checkout.', quote: pasted }, { project: project(), keys: keys(), stacks: STACKS, newScan });
+    const found = remember(db, { session_id: 'cite1', when: 'always', kind: 'fact', text: 'Email in this project is sent through the queue, not directly.', quote }, { project: project(), keys: keys(), stacks: STACKS, newScan });
+    const missing = remember(db, { session_id: 'cite1', when: 'always', kind: 'fact', text: 'A second fact whose quote is nowhere in the session.', quote: 'эти слова человек в сессии не писал вовсе' }, { project: project(), keys: keys(), stacks: STACKS, newScan });
+    const fromSession = remember(db, { session_id: 'cite2', when: 'always', kind: 'procedure', text: 'The cache is cleared only through artisan, never by hand.', quote: told }, { project: project(), keys: keys(), stacks: STACKS, newScan });
+    const fromPaste = remember(db, { session_id: 'cite2', when: 'always', kind: 'fact', text: 'Orders deadlock under concurrent checkout.', quote: pasted }, { project: project(), keys: keys(), stacks: STACKS, newScan });
     assert.equal(getMemory(db, found.id).evidence[0].quote_state, 'agent_said');
 
     await quiet(() => indexMain([], { json: true, home }));
@@ -325,7 +325,7 @@ test('a quote\'s turn is the turn it is in after the session is read again with 
         utimesSync(join(dir, `${id}.jsonl`), new Date(at), new Date(at));
     };
     write('shc', [...copied, ...own], '2026-11-21T11:59:00Z');
-    const rec = remember(db, { session_id: 'shc', kind: 'procedure', text: 'The export step retries with a pause between attempts.', quote }, { project: project(), keys: keys(), stacks: STACKS, newScan });
+    const rec = remember(db, { session_id: 'shc', when: 'always', kind: 'procedure', text: 'The export step retries with a pause between attempts.', quote }, { project: project(), keys: keys(), stacks: STACKS, newScan });
     const { indexAll } = await import('../../scripts/local/index.mjs');
     const { dbPath, openStore, unpackTurns } = await import('../../scripts/local/store.mjs');
     const turnOf = async () => {

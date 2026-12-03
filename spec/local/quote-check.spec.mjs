@@ -46,7 +46,7 @@ const write = (id, lines) => writeFileSync(file(id), `${lines.join('\n')}\n`);
 const add = (id, lines) => appendFileSync(file(id), `${lines.join('\n')}\n`);
 const read = (id) => indexAll({ home, sessions: [{ agent: 'claude-code', id, path: file(id) }] });
 const propose = (session, quote, text) => {
-    const rec = remember(db, { session_id: session, kind: 'fact', text, quote }, { project: { key: 'spec/quotes' }, keys: ['spec/quotes'], stacks: [], newScan: () => new PrivacyScan() });
+    const rec = remember(db, { session_id: session, when: 'always', kind: 'fact', text, quote }, { project: { key: 'spec/quotes' }, keys: ['spec/quotes'], stacks: [], newScan: () => new PrivacyScan() });
     assert.equal(rec.error, undefined);
     return rec.id;
 };

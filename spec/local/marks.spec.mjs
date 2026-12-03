@@ -158,7 +158,7 @@ test('mark_turn writes agent_marked and, with a record, the corrected event; it 
     const db = await openMemory(memoryPath(home));
     try {
         const keys = projectKeys(db, project);
-        const made = remember(db, { session_id: 'markS1', kind: 'procedure', text: 'Do not add Redis; the queue is enough.', quote: 'не добавляй Redis' }, { project, keys, newScan });
+        const made = remember(db, { session_id: 'markS1', when: 'always', kind: 'procedure', text: 'Do not add Redis; the queue is enough.', quote: 'не добавляй Redis' }, { project, keys, newScan });
         confirm(db, made.id, { way: 'cli' });
         // The session was given the record (it opened it): what the person then repeats is what the memory gave.
         noteOpened(db, made.id, { session: 'markS1' });

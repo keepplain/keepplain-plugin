@@ -147,7 +147,7 @@ test('Clear takes KeepPlain\'s copies only: never the agents\' files nor the mem
     const first = claudeSession(w, 'first', { cwd: shop, steps: [{ prompt: 'Set up the mail queue', at: NOW - 2 * DAY }] });
     claudeSession(w, 'second', { cwd: shop, steps: [{ prompt: 'Write the landing page copy', at: NOW - DAY }] });
     const gone = claudeSession(w, 'gone', { cwd: shop, steps: [{ prompt: 'Try the old billing API', at: NOW - 3 * DAY }] });
-    const made = await tool(w.home, 'remember', { session_id: 'first', kind: 'fact', text: 'Mail goes through the queue, never sent directly.', quote: 'только через очередь', client: 'claude_plugin' }, shop);
+    const made = await tool(w.home, 'remember', { session_id: 'first', when: 'always', kind: 'fact', text: 'Mail goes through the queue, never sent directly.', quote: 'только через очередь', client: 'claude_plugin' }, shop);
     await memoryBeside(w.home, (db) => confirm(db, made.id, { way: 'cli' }));
     mkdirSync(join(w.home, 'snapshots'), { recursive: true });
     writeFileSync(join(w.home, 'snapshots', 'first.json'), '[]');
@@ -234,7 +234,7 @@ test('the keeping time: an older session goes from the index and is not read bac
     const quote = 'деплой только через тег';
     const old = claudeSession(w, 'old', { cwd: shop, steps: [{ prompt: `Мы решили: ${quote}`, at: NOW - 120 * DAY }], mtime: NOW - 120 * DAY });
     claudeSession(w, 'fresh', { cwd: shop, steps: [{ prompt: 'Add the health check', at: NOW - DAY }] });
-    const made = await tool(w.home, 'remember', { session_id: 'old', kind: 'decision', text: 'Deploys go out only from a tag.', reason: 'A branch deploy broke production once.', quote, client: 'claude_plugin' }, shop);
+    const made = await tool(w.home, 'remember', { session_id: 'old', when: 'always', kind: 'decision', text: 'Deploys go out only from a tag.', reason: 'A branch deploy broke production once.', quote, client: 'claude_plugin' }, shop);
     await memoryBeside(w.home, (db) => confirm(db, made.id, { way: 'cli' }));
     const oldFile = fileState(old);
 
@@ -325,7 +325,7 @@ test('statistics: tokens by kind, day, model and agent as the site counts them; 
 test('the Memory screen: a record back out of the archive, a taken-back confirmation told from a rejection, the agent named, a stack record, and a change made elsewhere told', { timeout: 120_000 }, async () => {
     const w = world('memory');
     const shop = repository(join(w.root, 'shop'), { 'composer.json': JSON.stringify({ require: { 'laravel/framework': '^11' } }) });
-    const remember = (session, text, client) => tool(w.home, 'remember', { session_id: session, kind: 'fact', text, quote: 'так и есть', client }, shop);
+    const remember = (session, text, client) => tool(w.home, 'remember', { session_id: session, when: 'always', kind: 'fact', text, quote: 'так и есть', client }, shop);
     const rejected = await remember('shop-1', 'Queues run on Redis.', 'codex_plugin');
     const taken = await remember('shop-2', 'The admin lives under /backstage.', 'claude_plugin');
     const asked = await remember('shop-3', 'Assets are built with Mix.', 'claude_plugin');

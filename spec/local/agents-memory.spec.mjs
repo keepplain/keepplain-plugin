@@ -70,7 +70,7 @@ after(() => {
 
 test('Pi: the agent proposes with its tool, the next session lists the record, and the person\'s keep N is taken at the input event', { timeout: 90_000 }, async () => {
     const home = freshHome('kp-pi');
-    const made = piTool(home, 'pi-work-1', 'remember', { kind: 'procedure', text: 'Deploys go out only from the release branch.', quote: 'нет, деплоим только из release' });
+    const made = piTool(home, 'pi-work-1', 'remember', { when: 'always', kind: 'procedure', text: 'Deploys go out only from the release branch.', quote: 'нет, деплоим только из release' });
     assert.equal(made.status, 'candidate');
     // Quiet by default: the answer tells the agent to go on, and names no reply.
     assert.match(made.next, /Go on with the work/);
@@ -102,7 +102,7 @@ test('Pi: the agent proposes with its tool, the next session lists the record, a
     assert.equal(piTool(home, 'pi-next-2', 'get_memory', { id: made.id }).status, 'active');
 
     // Without a screen (print mode) nothing is listed, so nothing can be decided by a reply: the count only.
-    const second = piTool(home, 'pi-work-2', 'remember', { kind: 'fact', text: 'Application logs are kept one file per day.', quote: 'логи у нас по файлу на день' });
+    const second = piTool(home, 'pi-work-2', 'remember', { when: 'always', kind: 'fact', text: 'Application logs are kept one file per day.', quote: 'логи у нас по файлу на день' });
     const headless = json(piHook(home, 'session-start', 'pi-headless-1', { shows_messages: false }));
     assert.equal(headless.systemMessage, undefined);
     assert.equal(piHook(home, 'reply', 'pi-headless-1', { prompt: `keep ${second.id}` }).stdout.trim(), '');
@@ -111,7 +111,7 @@ test('Pi: the agent proposes with its tool, the next session lists the record, a
 
 test('Pi: without the local index the memory\'s tools say what is missing', () => {
     const home = join(temp, 'kp-pi-off');
-    const run = keepplain(home, ['mcp-call', 'remember', '--stdin', '--agent=pi'], JSON.stringify({ session_id: 'pi-off-1', kind: 'fact', text: 'x', quote: 'x' }));
+    const run = keepplain(home, ['mcp-call', 'remember', '--stdin', '--agent=pi'], JSON.stringify({ session_id: 'pi-off-1', when: 'always', kind: 'fact', text: 'x', quote: 'x' }));
     assert.equal(run.status, 1);
     assert.match(run.stderr, /keepplain index on/);
 });
@@ -124,9 +124,9 @@ test('Antigravity: the records and the instruction are injected as its hooks tak
     const injected = (out) => out.injectSteps?.[0]?.systemMessage?.systemMessage ?? '';
 
     // A record in force, confirmed in a terminal, and a candidate another agent proposed.
-    const active = piTool(home, 'agy-seed-1', 'remember', { kind: 'fact', text: 'Mail of the shop goes out through Postmark.', quote: 'почта у нас через Postmark' });
+    const active = piTool(home, 'agy-seed-1', 'remember', { when: 'always', kind: 'fact', text: 'Mail of the shop goes out through Postmark.', quote: 'почта у нас через Postmark' });
     await inStore(home, (db) => assert.equal(confirm(db, active.id, { way: 'cli' }).ok, true));
-    const waiting = piTool(home, 'agy-seed-2', 'remember', { kind: 'fact', text: 'The staging database is refreshed nightly.', quote: 'стейджинг обновляется каждую ночь' });
+    const waiting = piTool(home, 'agy-seed-2', 'remember', { when: 'always', kind: 'fact', text: 'The staging database is refreshed nightly.', quote: 'стейджинг обновляется каждую ночь' });
 
     const out = start();
     // Antigravity fails a hook whose output has a field it does not know: the steps to inject and nothing else.

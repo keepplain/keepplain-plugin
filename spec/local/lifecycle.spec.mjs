@@ -44,7 +44,7 @@ function write(dir, files) {
 }
 
 let db;
-const propose = (proj, keys, args) => remember(db, { kind: 'fact', quote: 'так и есть', ...args }, { project: proj, keys, stacks: args.stack ? [args.stack] : [], newScan });
+const propose = (proj, keys, args) => remember(db, { when: 'always', kind: 'fact', quote: 'так и есть', ...args }, { project: proj, keys, stacks: args.stack ? [args.stack] : [], newScan });
 const keysOf = (proj) => projectKeys(db, proj);
 
 before(async () => {
@@ -216,7 +216,7 @@ test('gate: forgetting by activity offers a triggered record but never one witho
     // One record with triggers, one without, both confirmed long ago (confirmed_at set to T0).
     // Two distinct trigger concepts (migration, database): under the M4 gate an agent's record needs two matched
     // triggers, so the prompt below ("database migration") is a real match, not a one-word one.
-    const triggered = propose(proj, keys, { session_id: 'stale-trig', kind: 'procedure', text: 'Run database migrations only through the deploy hook.', when: { keywords: ['migration', 'database'] } });
+    const triggered = propose(proj, keys, { session_id: 'stale-trig', kind: 'procedure', text: 'Run database migrations only through the deploy hook.', when: { label: 'Migrations', keywords: ['migration', 'database'] } });
     const plain = propose(proj, keys, { session_id: 'stale-plain', text: 'This project deploys on Fridays.' });
     confirm(db, triggered.id, { way: 'cli' });
     confirm(db, plain.id, { way: 'cli' });
@@ -239,7 +239,7 @@ test('gate: forgetting by activity offers a triggered record but never one witho
         assert.ok(!staleActive(db, idx, { keys, stacks: [], now }).some((s) => s.id === triggered.id), 'a recent match keeps it');
 
         // A pinned stale record is not offered either.
-        const pinnedRec = propose(proj, keys, { session_id: 'stale-pin', kind: 'procedure', text: 'Restart the worker after a config change.', when: { keywords: ['worker'] } });
+        const pinnedRec = propose(proj, keys, { session_id: 'stale-pin', kind: 'procedure', text: 'Restart the worker after a config change.', when: { label: 'Worker', keywords: ['worker'] } });
         confirm(db, pinnedRec.id, { way: 'cli' });
         db.query('update memories set confirmed_at = ? where id = ?').run(T0, pinnedRec.id);
         assert.ok(staleActive(db, idx, { keys, stacks: [], now }).some((s) => s.id === pinnedRec.id), 'stale before pinning');

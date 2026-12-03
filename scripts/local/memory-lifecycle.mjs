@@ -14,8 +14,8 @@
  *   - forgetting by activity (RuleUse::stale on the site, app/Services/TeamRules/RuleUse.php — activity, not the
  *     calendar): a record WITH triggers that has not matched a prompt nor been opened for STALE_SESSIONS sessions of its
  *     area and STALE_DAYS days is offered for the archive; a record without triggers cannot match, so it is never
- *     forgotten by activity. A candidate undecided for CANDIDATE_DAYS with no new link goes to the archive. Pinned and
- *     flagged records are left alone. Nothing here decides: forgetting is offered, the person acts (staleActive,
+ *     forgotten by activity, and neither is a decision. A candidate undecided for CANDIDATE_DAYS with no new link goes to
+ *     the archive. Pinned and flagged records are left alone. Nothing here decides: forgetting is offered, the person acts (staleActive,
  *     expireCandidates).
  *
  * "Main branch" is the branch origin/HEAD points to; without a remote, the first of local main, master. When there is
@@ -219,14 +219,15 @@ function sessionsSince(index, record, keys, since) {
 /**
  * The active records with triggers that have earned a forget offer (plan, section 3, "Забывание"; RuleUse::stale):
  * STALE_DAYS have passed and STALE_SESSIONS sessions of the area went by since the record was confirmed, last matched or
- * last opened, with no match or open in between. Records without triggers, pinned or flagged are not here. The person
+ * last opened, with no match or open in between. Records without triggers, pinned or flagged are not here, nor decisions:
+ * a decision does not grow old because its part of the project went untouched for a month (memory-scope part 2). The person
  * decides; this only offers. Returns [{id, text, sessions, since}]. Needs the index for the session counts.
  */
 export function staleActive(memory, index, { keys, stacks = [], now = Date.now() }) {
     if (!index || !keys?.length) return [];
     const area = areaWhere(keys, stacks);
     const records = memory.query(`select id, scope, project, stack, text, confirmed_at from memories
-        where status = 'active' and triggers is not null and pinned = 0 and check_flag = 0 and ${area.sql}`).all(...area.binds);
+        where status = 'active' and triggers is not null and kind != 'decision' and pinned = 0 and check_flag = 0 and ${area.sql}`).all(...area.binds);
     if (!records.length) return [];
     const cutoff = now - STALE_DAYS * DAY;
     const out = [];

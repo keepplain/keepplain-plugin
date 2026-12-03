@@ -260,7 +260,8 @@ export function search(db, args = {}, { memory = null, cwd = null, show = readab
 
     // The knowledge section: the records in force of the caller's project, its stacks and everywhere, before the tasks
     // (plan, section 6). Only active records applicable in this working tree, without the check flag; never a candidate.
-    const know = knowledgeSection(memory, cwd);
+    // A record of a part of the project only when the query or the paths are about that part (memory-scope part 2).
+    const know = knowledgeSection(memory, cwd, { query: String(args.query ?? ''), paths: [...(args.paths ?? []), ...(resolved ?? []).flatMap((r) => r.paths)].map(String) });
 
     return {
         status: cards.length ? 'found' : inProject ? 'not_found_in_project' : 'not_found',
@@ -274,14 +275,14 @@ export function search(db, args = {}, { memory = null, cwd = null, show = readab
 }
 
 /** The records in force the caller's checkout would be given, for the knowledge section of search_my_work. */
-function knowledgeSection(memory, cwd) {
+function knowledgeSection(memory, cwd, about = {}) {
     if (!memory || !cwd) return [];
     const project = projectOf(cwd);
     if (!project?.key) return [];
     try {
         const keys = projectKeys(memory, project, { note: false });
         // Applicability is per working tree: the records this checkout's disk would be given (plan, section 3, M3).
-        const records = activeKnowledge(memory, keys, detectStacks(cwd), repositoryRoot(cwd));
+        const records = activeKnowledge(memory, keys, detectStacks(cwd), repositoryRoot(cwd), about);
 
         return records.map((m) => ({ id: m.id, kind: m.kind, scope: m.scope, ...(m.stack ? { stack: m.stack } : {}), text: readable(m.text), ...(m.reason ? { reason: readable(m.reason) } : {}) }));
     } catch {

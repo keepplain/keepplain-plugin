@@ -66,11 +66,11 @@ async function world(name) {
     const home = join(temp, name, 'kp');
     const shop = repository(join(temp, name, 'shop'), { 'src/retry.js': 'export const retries = 3;\n' });
     const blog = repository(join(temp, name, 'blog'));
-    const remember = (cwd, session, args) => tool(home, 'remember', { session_id: session, kind: 'fact', quote: 'нет, у нас так', ...args }, cwd);
+    const remember = (cwd, session, args) => tool(home, 'remember', { session_id: session, when: 'always', kind: 'fact', quote: 'нет, у нас так', ...args }, cwd);
     const docker = await remember(shop, 'shop-1', { text: 'Tests run only in Docker: the host has no PHP of the right version.' });
     const retry = await remember(shop, 'shop-2', { text: 'The retry budget lives in src/retry.js.', anchors: [{ type: 'file', value: 'src/retry.js', role: 'depends_on' }] });
     const drafts = await remember(shop, 'shop-3', { text: 'Release notes are written by hand.' });
-    const tabs = await remember(blog, 'blog-1', { kind: 'preference', text: 'The person wants tabs, not spaces.' });
+    const tabs = await remember(blog, 'blog-1', { when: 'always', kind: 'preference', text: 'The person wants tabs, not spaces.' });
     const theme = await remember(blog, 'blog-2', { text: 'The blog theme is built with esbuild.' });
     await beside(home, (db) => confirm(db, theme.id, { way: 'cli' }));
     const vite = await remember(blog, 'blog-3', { text: 'The blog theme is built with Vite now.', replaces: theme.id });
@@ -164,7 +164,7 @@ test('the inbox holds what waits in every project at once, and the process answe
         assert.deepEqual(box.counts, { waiting: 4, site_waiting: 2, active: 2, flagged: 0, archive_requests: 1, skipped: 0 });
 
         // An agent proposes while the process holds the memory open: the next question sees it.
-        const late = await tool(home, 'remember', { session_id: 'blog-4', kind: 'fact', text: 'Comments are moderated by hand.', quote: 'вручную' }, blog);
+        const late = await tool(home, 'remember', { session_id: 'blog-4', when: 'always', kind: 'fact', text: 'Comments are moderated by hand.', quote: 'вручную' }, blog);
         assert.ok((await ok(app, 'memory.inbox')).candidates.some((m) => m.id === late.id));
 
         const projects = (await ok(app, 'memory.projects')).projects;
