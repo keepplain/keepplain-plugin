@@ -134,20 +134,32 @@ export function sessionAutoMode(site, id, agent = 'claude-code', dir = home(), e
  * A session that chose for itself is kept: the person asked for that one.
  */
 export function setAutoMode(site, mode, agent = 'claude-code', dir = home()) {
+    setAutoModes(site, { [agent]: mode }, dir);
+}
+
+/**
+ * Several agents' modes at once, {agent: mode}: auto.json is written once, so a write that dies leaves either all of
+ * them or none (`auto on --agent=a,b`). The agents turned off forget their sessions, as setAutoMode says.
+ */
+export function setAutoModes(site, modes, dir = home()) {
     const all = read(configFile(dir));
-    const choice = mode ? { mode, since: new Date().toISOString() } : null;
-    const current = all[site] ?? {};
-    const others = Object.fromEntries(NESTED.filter((id) => current[id] && id !== agent).map((id) => [id, current[id]]));
-    const claude = Object.fromEntries(Object.entries(current).filter(([key]) => !NESTED.includes(key)));
-    const entry = NESTED.includes(agent) ? { ...claude, ...others, ...(choice ? { [agent]: choice } : {}) } : { ...(choice ?? {}), ...others };
+    const since = new Date().toISOString();
+    let entry = all[site] ?? {};
+    for (const [agent, mode] of Object.entries(modes)) {
+        const choice = mode ? { mode, since } : null;
+        const others = Object.fromEntries(NESTED.filter((id) => entry[id] && id !== agent).map((id) => [id, entry[id]]));
+        const claude = Object.fromEntries(Object.entries(entry).filter(([key]) => !NESTED.includes(key)));
+        entry = NESTED.includes(agent) ? { ...claude, ...others, ...(choice ? { [agent]: choice } : {}) } : { ...(choice ?? {}), ...others };
+    }
     if (Object.keys(entry).length) all[site] = entry;
     else delete all[site];
     writePrivate(configFile(dir), JSON.stringify(all, null, 2));
 
-    if (!mode) {
+    const off = new Set(Object.keys(modes).filter((agent) => !modes[agent]));
+    if (off.size) {
         const sessions = read(sessionsFile(dir));
         const seen = Object.entries(sessions[site] ?? {});
-        const kept = Object.fromEntries(seen.filter(([, s]) => (s.agent ?? 'claude-code') !== agent || s.own));
+        const kept = Object.fromEntries(seen.filter(([, s]) => !off.has(s.agent ?? 'claude-code') || s.own));
         if (seen.length !== Object.keys(kept).length) {
             if (Object.keys(kept).length) sessions[site] = kept;
             else delete sessions[site];

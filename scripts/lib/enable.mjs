@@ -31,7 +31,7 @@
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline/promises';
-import { AGENT_IDS, agentId } from './agent.mjs';
+import { AGENT_IDS, AGENTS, agentId } from './agent.mjs';
 import { hooksInstalled, hooksSupported, installHooks as installAgentHooks, removeHooks as removeAgentHooks } from './readers/hooks.mjs';
 import { READERS, readerAgents } from './readers/index.mjs';
 import { detectAgents as pluginAgents, findProgram, installedPlugins, manualMcpServers, piPackageDir, pluginState, readTimeoutMs, removeMcpServer, runCli } from './agents.mjs';
@@ -512,6 +512,24 @@ export function status({ site, version }) {
  * run for its plugins; resume: how a terminal goes on with one of its sessions, an argv with '{session}' in place of
  * the session id, false when no program here can, null when it is not known (lib/detect.mjs, LINES).
  */
+/**
+ * The agents `auto --agent=` sets (keepplain.mjs, autoForAgents), as {id, name, present, hooks}: hooks when KeepPlain's
+ * hooks run in it here, so that auto mode does something there. The ids as named, in their order; ['all'] is every agent
+ * here that runs them and that KeepPlain is connected to (a plugin of ours, or one from elsewhere, with hooks: not the
+ * directory's copy, which has none).
+ */
+export function autoAgents(names) {
+    const here = detectAgents();
+    const about = (agent) => ({ id: agent.id, name: agent.name, present: agent.present, hooks: runsHooks(agent) });
+    if (names[0] === 'all') return here.filter((a) => a.present && runsHooks(a) && installedPlugins(a).some((p) => p.marketplace !== SYNCED)).map(about);
+
+    return names.map((id) => {
+        const agent = here.find((a) => a.id === id);
+
+        return agent ? about(agent) : { id, name: AGENTS[id].name, present: false, hooks: false };
+    });
+}
+
 export function agentStatus({ site, version }) {
     return detectAgents().map((agent) => {
         const about = { id: agent.id, name: agent.name, present: agent.present, cli: agent.cli ?? null, resume: agent.resume ?? null, home: agent.home, restart: restartOf(agent), ...(agent.reads ? { reads: true } : {}) };

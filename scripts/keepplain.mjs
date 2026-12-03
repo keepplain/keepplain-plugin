@@ -118,7 +118,7 @@ import { createInterface } from 'node:readline';
 import { createInterface as createPrompt } from 'node:readline/promises';
 import { gzipSync } from 'node:zlib';
 import { collectBlame, renderBlame } from './lib/blame.mjs';
-import { AUTO_MODES, autoMode, autoSession, catchUp, currentSize, inBackground, logAuto, logFile, recentAuto, RUNNING_MODES, sessionAutoMode, setAutoMode, trackSession } from './lib/auto.mjs';
+import { AUTO_MODES, autoMode, autoSession, catchUp, currentSize, inBackground, logAuto, logFile, recentAuto, RUNNING_MODES, sessionAutoMode, setAutoMode, setAutoModes, trackSession } from './lib/auto.mjs';
 import { siteUrl } from './lib/config.mjs';
 import { clearPendingLogin, forgetToken, home as credentialsHome, pendingLogin, savedToken, savedUsername, savePendingLogin, saveToken, writePrivate } from './lib/credentials.mjs';
 import { Failure } from './lib/failure.mjs';
@@ -149,7 +149,7 @@ import { discardPrepared, PREPARED_TTL_MS, prepared, sweepPrepared, writePrepare
 import { agentTimes, gitChangeLines, pruneSnapshots, withGitLines } from './lib/snapshots.mjs';
 import { addedFolders, joinSubagents, largestSubagents, RUNNING_MS, SubagentLinks, slimLine } from './lib/slim.mjs';
 import { BINARY_VERSION, selfCommand, selfProgram, version } from './lib/runtime.mjs';
-import { readerCurrent, readerSessions, reads } from './lib/readers/index.mjs';
+import { READERS, readerCurrent, readerSessions, reads } from './lib/readers/index.mjs';
 import { agentOfSession, allSessions, describeSession, folderSessions, lastSent, markSent, sentAt, sentUrl, sessionCwd, sessionPath } from './lib/sessions.mjs';
 import { shellFolders } from './lib/shellfolders.mjs';
 import { changesSince, checkRules, saveRulesState } from './lib/team-rules.mjs';
@@ -182,7 +182,13 @@ const [command, argId] = positional;
 const SPACE = args.includes('--private') ? 'personal' : option('team')?.trim().toLowerCase() || null;
 
 // The same script serves every agent's plugin; their skills and hooks pass --agent=<id>, and Claude Code is the default.
+// A name that is no agent is refused before any command runs (agentNames): it used to mean Claude Code without a word,
+// so `auto on --agent=codex,cursor` turned on the one agent nobody named.
 const AGENT = AGENTS[agentId(option('agent')) ?? 'claude-code'];
+/** The commands whose --agent takes several agents, a list; those that take `all` too. */
+const AGENT_LISTS = new Set(['enable', 'disable', 'status', 'import-past', 'auto', 'refresh-plugin']);
+const AGENT_ALL = new Set(['auto', 'refresh-plugin']);
+const AGENT_OWN = new Set(['use', 'limits']);
 const CODEX = AGENT.id === 'codex';
 // Run by a person in a terminal rather than by an agent, which gives its commands no terminal.
 const TERMINAL = Boolean(process.stdout.isTTY && process.stdin.isTTY);
@@ -231,6 +237,8 @@ try {
         if (AGENT_IDS.includes(argId) && HOOK_EVENTS.includes(positional[2])) await runHook(argId, positional[2]);
         process.exit(0);
     }
+    // Before anything is read or written: --agent names agents, or the command does not run.
+    agentNames();
     if (!BINARY_VERSION && Number(process.versions.node.split('.')[0]) < 20) {
         throw new Failure(`The KeepPlain plugin needs Node.js 20 or newer (this is ${process.version}). Or upload the session at ${site}/new.`);
     }
@@ -1160,6 +1168,31 @@ function clientName() {
     return env.CLAUDECODE ? 'Claude Code' : 'KeepPlain CLI';
 }
 
+/**
+ * The agents --agent names, as ids: null without it (the command's own default, Claude Code for most), ['all'] where
+ * the command takes all. Anything else is refused with the names it takes, before the command runs: an empty value, a
+ * name that is no agent, a list for a command that serves one agent.
+ */
+function agentNames() {
+    const given = option('agent');
+    // use and limits take fewer agents and refuse every other name themselves, with the names they take.
+    if (given === undefined || AGENT_OWN.has(command)) return null;
+    const names = given.split(',').map((n) => n.trim()).filter(Boolean);
+    // As enable has always said it (lib/enable.mjs, chosenAgents).
+    const known = `claude-code, codex, cursor, pi, antigravity or an agent KeepPlain reads (${Object.keys(READERS).join(', ')})`;
+    const how = AGENT_ALL.has(command) ? ' Several are separated by commas; all is every one connected here.' : AGENT_LISTS.has(command) ? ' Several are separated by commas.' : ' One of them: this command serves one agent.';
+    if (!names.length) throw new Failure(`--agent takes ${known}, not nothing.${how} Nothing was changed.`);
+    if (AGENT_ALL.has(command) && names.includes('all')) {
+        if (names.length > 1) throw new Failure(`--agent=all is every agent already, not with others (${given}). Nothing was changed.`);
+        return ['all'];
+    }
+    const unknown = names.filter((n) => !agentId(n));
+    if (unknown.length) throw new Failure(`--agent takes ${known}, not ${unknown.join(', ')}.${how} Nothing was changed.`);
+    if (names.length > 1 && !AGENT_LISTS.has(command)) throw new Failure(`--agent takes ${known}, not ${given}.${how} Nothing was changed.`);
+
+    return [...new Set(names.map(agentId))];
+}
+
 /** Polls until Connect, a refusal, or $until: in an agent, less than its command timeout; in a terminal, the code's life. */
 async function waitForApproval(until = Date.now() + LOGIN_WAIT_MS) {
     const pending = pendingLogin(site);
@@ -2008,6 +2041,8 @@ function describeUsage(usage) {
  * Claude Code and codex/hooks.json in Codex. Codex runs them only once the person trusted them in /hooks.
  */
 async function auto(mode) {
+    const names = agentNames();
+    if (names && (names.length > 1 || names[0] === 'all')) return autoForAgents(mode, names);
     // Codex ends a session after 30 idle minutes too; its desktop app keeps sessions open otherwise. Cursor's window may
     // close without a word: what it never said it ended goes at the next start.
     const ends = CODEX ? 'when they end or sit idle for 30 minutes' : AGENT.id === 'cursor' ? 'when a turn ends, and once more at the next start if it never said it ended' : 'when they end';
@@ -2059,6 +2094,43 @@ async function auto(mode) {
             : `Auto mode is on for team repositories, but none of your teams asks for it yet, so nothing will be sent until one does.${trust}`);
     }
     console.log(`Turn it off with ${run('auto')} off. What it sent is listed in ${logFile()}.`);
+}
+
+/**
+ * auto for several agents at once (--agent=a,b, or all: the app's switch for them). With a mode, each agent named gets
+ * it, written at once (setAutoModes); one that is not on this computer, or that runs no hooks of KeepPlain here (it is
+ * only read: auto mode does nothing in it), keeps what it had and is told by agent, and the exit code is not 0. Without
+ * a mode, each one's mode. all: the agents here KeepPlain is connected to that run its hooks (lib/enable.mjs, autoAgents).
+ * --json: {auto, agents: [{agent, auto, ok, code?, error?}]}, auto what the agent has after it.
+ */
+async function autoForAgents(mode, names) {
+    if (mode === 'session') throw new Failure(`${run('auto')} session is for one session of one agent, not for a list of agents.`);
+    const chosen = mode === undefined ? undefined : { on: 'all', all: 'all', team: 'team', push: 'push', off: null }[mode];
+    if (mode !== undefined && chosen === undefined) throw new Failure(`Use ${run('auto')} on, team, push or off.`);
+    if (chosen && !token) throw notConnected();
+    const named = (m) => (m === 'all' ? 'on' : (m ?? 'off'));
+
+    const { autoAgents } = await import('./lib/enable.mjs');
+    const agents = autoAgents(names);
+    const refused = (a) =>
+        !a.present ? { code: 'not_found', error: `${a.name} is not on this computer.` }
+        : !a.hooks ? { code: 'no_hooks', error: `${a.name} runs no hooks of KeepPlain here (its sessions are read where it keeps them), so auto mode does nothing in it.` }
+        : null;
+    const setting = agents.filter((a) => !refused(a));
+    if (mode !== undefined && setting.length) setAutoModes(site, Object.fromEntries(setting.map((a) => [a.id, chosen])));
+    const results = agents.map((a) => {
+        const no = refused(a);
+
+        return { agent: a.id, auto: named(autoMode(site, a.id)), ok: !no, ...(no ?? {}) };
+    });
+    // A mode some agent did not get is a failure; reading one that has none is not.
+    if (mode !== undefined && results.some((r) => !r.ok)) process.exitCode = 1;
+    if (JSON_OUT) return emit({ ...(mode !== undefined ? { auto: named(chosen) } : {}), agents: results });
+
+    if (!agents.length) return console.log('No agent here runs KeepPlain\'s hooks yet: keepplain enable connects them.');
+    for (const [i, r] of results.entries()) console.log(`  ${agents[i].name.padEnd(12)} ${r.ok ? `auto mode ${r.auto}` : `not changed: ${r.error}`}`);
+    if (chosen && chosen !== 'push' && results.some((r) => r.ok && r.agent === 'codex')) console.log('Codex runs the plugin\'s hooks only once you trust them: type /hooks in Codex and trust the three KeepPlain hooks.');
+    if (chosen) console.log(`Nothing is published by it. Turn it off with keepplain auto off --agent=${option('agent')}. What it sent is listed in ${logFile()}.`);
 }
 
 /**
@@ -2384,7 +2456,8 @@ async function importPast(action) {
         return console.log(`Your past sessions were imported from ${new Date(open.started_at).toLocaleDateString()}: that import runs once per account. ${run('build')} sends a session, auto mode sends them as you work.`);
     }
 
-    const agents = option('agent') ? [AGENT.id] : AGENT_IDS;
+    // --agent=codex,pi: those agents' sessions only; a name that is no agent never gets this far (agentNames).
+    const agents = agentNames() ?? AGENT_IDS;
     const { sessions: found, unknown } = await findPast({ site, agents, days });
     if (JSON_OUT && !action) {
         const byAgent = Object.fromEntries(agents.map((a) => [a, found.filter((s) => s.agent === a).length]).filter(([, n]) => n));
