@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { appendFileSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
@@ -301,6 +301,14 @@ test('the folder a call starts in: a cd of the call before carries (or not: both
     // A redirection between two quoted texts: the text between them is not quoted (it was taken for a quoted text with
     // a blank, and the redirection with it).
     assert.equal(commandWrites("printf 'x' > twin.ts 'y'", { file: `${root}/twin.ts`, cwd: root }), 'writes');
+    // The session's text has the home folder as ~ (the privacy scan; on a Windows runner the temporary folder is in it):
+    // a cd there moves the folder, and the file's path from there names it. ~ann is somebody else's home: not this file.
+    const mine = `${homedir().replace(/\\/g, '/')}/kp-no-such-folder/shop/py.ts`;
+    const py = "python - <<'EOF'\np='py.ts'\nopen(p,'w').write('x')\nEOF";
+    assert.equal(commandWrites(`cd ~/kp-no-such-folder/shop; ${py}`, { file: mine, cwd: [root] }), 'writes');
+    assert.equal(commandWrites("sed -i 's/1/2/' ~/kp-no-such-folder/shop/py.ts", { file: mine, cwd: [root] }), 'writes');
+    assert.equal(commandWrites("sed -i 's/1/2/' ~ann/kp-no-such-folder/shop/py.ts", { file: mine, cwd: [root] }), null);
+    assert.equal(commandWrites(`cd ~ann/kp-no-such-folder/shop; ${py}`, { file: mine, cwd: [root] }), null);
 });
 
 test('a line the agent wrote by a command it ran: its session, its request, the command, from the snapshots', { timeout: 120_000 }, async () => {

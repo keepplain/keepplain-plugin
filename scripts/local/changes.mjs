@@ -8,6 +8,7 @@
  * that no turn shows (a commit made by hand after the session), and the folder's prefix in its repository.
  */
 
+import { homedir } from 'node:os';
 import { posix } from 'node:path';
 import { placeFrom, withinPlace } from '../lib/paths.mjs';
 import { personRequest } from '../lib/turns.mjs';
@@ -311,14 +312,25 @@ function scriptWrites(body, file, flags = '', any = true) {
 const slashed = (path) => String(path ?? '').replace(/\\/g, '/').replace(/\/+$/, '');
 
 /**
+ * ~ as the shell has it, and as the session's text has it: the privacy scan (lib/privacy.mjs) writes the home folder
+ * there as ~ (cd ~/AppData/Local/Temp/x for C:\Users\ann\AppData\Local\Temp\x). The home folder of this computer, as
+ * lib/shellfolders.mjs resolveShellPath reads it; ~ann and the like stay unknown.
+ */
+const HOME_WORD = /^~(?=[\\/]|$)/;
+const fromHome = (path) => slashed(homedir()) + path.slice(1);
+
+/**
  * The ways a command run in folder $dir spells the file $file (absolute): its whole path (F:/…, F:\…, Git Bash's
- * /f/…) and, the folder known, its path from there ("screens/blame.js", "./screens/blame.js", with / or \). A pattern
- * of alternatives, compared without case (Windows' paths). Never the name alone when the file is not in that folder.
+ * /f/…, ~/… inside the home folder) and, the folder known, its path from there ("screens/blame.js",
+ * "./screens/blame.js", with / or \). A pattern of alternatives, compared without case (Windows' paths). Never the
+ * name alone when the file is not in that folder.
  */
 function spellings(file, dirs) {
     const abs = slashed(file);
     const whole = (p) => [p, p.replace(/\//g, '\\'), p.replace(/^([A-Za-z]):/, (_, d) => `/${d.toLowerCase()}`)];
     const forms = new Set(whole(abs));
+    const inHome = placeFrom(homedir(), abs);
+    if (inHome) forms.add(`~/${inHome}`).add(`~\\${inHome.replace(/\//g, '\\')}`);
     for (const dir of [].concat(dirs ?? []).filter(Boolean)) {
         // The file inside the folder as a place (lib/paths.mjs), however the two are spelt (a junction: E:\dev\x for git's
         // F:/dev/x, a share, a link), and its whole path as the folder spells it; else from it by the text.
@@ -336,6 +348,7 @@ function movedTo(part, dir) {
     const m = /^(?:cd|pushd|chdir|Set-Location|sl)(?:\s+-\w+)*(?:\s+(.*))?$/i.exec(part.trim());
     if (!m) return undefined;
     let to = String(m[1] ?? '').trim().replace(/^(['"])(.*)\1$/, '$2');
+    if (HOME_WORD.test(to)) to = fromHome(to);
     if (!to || to === '-' || to.startsWith('~') || to.includes('$')) return null;
     to = slashed(to).replace(/^\/(?:cygdrive\/)?([A-Za-z])(?=\/|$)/, (_, d) => `${d.toUpperCase()}:`);
     if (/^[A-Za-z]:(\/|$)/.test(to) || to.startsWith('/')) return posix.normalize(to);
