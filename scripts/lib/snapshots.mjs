@@ -13,7 +13,7 @@
  * the temporary index. Best effort throughout: no git, no repository or a failing command means no snapshot.
  */
 import { execFileSync } from 'node:child_process';
-import { chmodSync, copyFileSync, existsSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { samePlace } from './paths.mjs';
@@ -110,9 +110,16 @@ export function takeSnapshot(event, kind, { dir = snapshotDir(), now = Date.now(
 
     privateDir(dir);
     const index = join(dir, `${id}.index`);
-    // Starting from the person's index, git add re-reads only the files that changed since.
+    // Starting from the person's index, git add re-reads only the files that changed since. The copy keeps the index's
+    // time: git reads again a file written in the same second as the index (racy git), by the index file's own time; a
+    // copy timed now (as copying does on some systems) has git trust that file's size and time, and a change that kept
+    // both (RETRIES = 3 to 5, written in that second) was not seen. Set to the millisecond: never later than the
+    // index's own time, so git reads again rather than less.
     try {
-        copyFileSync(join(gitDir, 'index'), index);
+        const person = join(gitDir, 'index');
+        const { atime, mtime } = statSync(person);
+        copyFileSync(person, index);
+        utimesSync(index, atime, mtime);
     } catch {
         rmSync(index, { force: true });
     }

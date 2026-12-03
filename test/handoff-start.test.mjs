@@ -136,7 +136,8 @@ test('the line handoff prints runs the agent by its path with the brief, from a 
     const shellEnv = { ...full, PATH: win ? system : '/usr/bin:/bin', Path: undefined };
     // The stand-in knows no such command and ends with 1: what counts is what it was given.
     const started = win ? run(join(system, 'WindowsPowerShell', 'v1.0', 'powershell.exe'), ['-NoProfile', '-NonInteractive', '-Command', command], { env: shellEnv, cwd: dir }) : run('sh', ['-c', command], { env: shellEnv, cwd: dir });
-    await started.catch((e) => assert.match(e.stderr, /fake codex: unknown command Continue the work/));
+    // What it was given, as each system's line gives it: on Windows the words naming the brief's file, elsewhere the brief.
+    await started.catch((e) => assert.match(e.stderr, win ? /fake codex: unknown command Continue the work/ : /fake codex: unknown command # Handoff from Claude Code\n/));
     const calls = readFileSync(join(dir, 'calls.log'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
     assert.equal(calls.length, 1);
     assert.equal(calls[0].agent, 'codex');

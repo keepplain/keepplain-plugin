@@ -88,7 +88,9 @@ const seconds = (iso) => {
     const ms = Date.parse(iso ?? '');
     return Number.isFinite(ms) ? Math.floor(ms / 1000) : null;
 };
-const slash = (path) => String(path ?? '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+// The letters' case kept: the path is looked up on the disk (lib/paths.mjs), and where its case counts (Linux) a path
+// in lower case is another one, or none.
+const slash = (path) => String(path ?? '').replace(/\\/g, '/').replace(/\/+$/, '');
 
 /**
  * What another session's shell command says of a file of this working tree ($path from its $root), as commandWrites:

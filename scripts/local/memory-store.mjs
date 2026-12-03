@@ -27,7 +27,7 @@
  *                    from the agents' files, so it lives here and outlives a rebuild of the index.
  */
 import { mkdirSync, realpathSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, resolve, win32 } from 'node:path';
 import { projectOf, repositoryOnDisk } from '../lib/git.mjs';
 
 /** Added to only. Each runs once, in order, in a transaction of its own. */
@@ -269,11 +269,16 @@ export function areaWhere(keys, stacks = []) {
     return { sql: `(${parts.join(' or ')})`, binds };
 }
 
-/** A folder as one spelling of it: Windows names a folder in either case and with either slash. */
+/**
+ * A folder as one spelling of it: Windows names a folder in either case and with either slash. A path with a drive
+ * letter is a Windows one on any system: read as Windows reads it (elsewhere resolve() would put it under the current
+ * folder as a relative name).
+ */
 export function rootKey(root) {
-    const path = resolve(String(root)).replace(/\\/g, '/').replace(/\/+$/, '');
+    const drive = /^[a-z]:[\\/]/i.test(String(root));
+    const path = (drive ? win32.resolve(String(root)) : resolve(String(root))).replace(/\\/g, '/').replace(/\/+$/, '');
 
-    return process.platform === 'win32' || /^[a-z]:\//i.test(path) ? path.toLowerCase() : path;
+    return process.platform === 'win32' || drive ? path.toLowerCase() : path;
 }
 
 /**
