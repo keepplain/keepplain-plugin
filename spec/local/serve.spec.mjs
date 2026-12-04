@@ -343,7 +343,7 @@ test('started from an agent\'s shell it answers reads and refuses every decision
     }
 });
 
-test('under Node the command refuses in a sentence and serves nothing', () => {
+test('under Node the command refuses in a sentence and serves nothing', { timeout: 90_000 }, () => {
     const run = spawnSync('node', [KEEPPLAIN, 'serve', '--stdio'], { cwd: temp, encoding: 'utf8', input: '{"jsonrpc":"2.0","id":1,"method":"serve.hello"}\n', env: { ...process.env, KEEPPLAIN_HOME: join(temp, 'node-kp'), KEEPPLAIN_NO_UPDATE_CHECK: '1' } });
     assert.equal(run.status, 1);
     assert.equal(run.stdout, '');
