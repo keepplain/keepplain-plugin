@@ -18,9 +18,9 @@ One file, no Node.js, no sudo. `enable` says what it found and asks before it ch
 
 ## What it does
 
-**Find what you already solved.** Your agent searches the sessions you sent to KeepPlain and opens the turn with the answer. `/keepplain:resume` picks a task up in another agent.
+**Find what you already solved.** Your agent searches the index of your sessions on this computer and opens the turn with the answer. `keepplain index on` turns the index on, and no account is needed. `/keepplain:resume` picks a task up in another agent.
 
-**Stop correcting it twice.** Once a day a model reads your sessions and suggests the mistakes that came back in two conversations or more. Add one in a click, accept it in KeepPlain's memory, and your agents get it at the start of a session or with the prompt it matters for. [Rules](#rules-in-every-session)
+**Stop correcting it twice.** When you correct your agent, it proposes a record for KeepPlain's memory on this computer; you keep it or drop it, and your agents get what you kept at the start of a session or with the prompt it matters for. Signed in, a model on the site also reads the sessions you sent, once a day, and suggests as rules the mistakes that came back in two conversations or more: add one on the site, accept it in the memory. [Rules](#rules-in-every-session)
 
 **Keep going at the limit.** Past 90% of Claude's 5-hour or weekly limit, you get a button to continue in Codex or Pi. The brief is built on your computer without a model, and it needs no sign-in. [Handoff](#continue-in-another-agent)
 
