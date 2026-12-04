@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { findAntigravityTranscript, readAntigravityNotes } from '../scripts/lib/antigravity.mjs';
 import { waitFor } from '../test/helpers.mjs';
-import { agentSide, assertRulesReached, enable, fakeSite, fetchRules, findBin, keepOutput, keepTranscript, parseLines, runAgent, sandbox, SECRET, slimmed, TOKEN, tail, task } from './harness.mjs';
+import { agentSide, assertRulesHeldBack, enable, fakeSite, fetchRules, findBin, keepOutput, keepTranscript, parseLines, runAgent, sandbox, SECRET, slimmed, TOKEN, tail, task } from './harness.mjs';
 
 const agy = findBin('agy');
 /**
@@ -157,10 +157,10 @@ test('Antigravity: the hooks ran, and none of them failed', { skip: why }, () =>
 /** A check that needs the model to have answered says so first, rather than failing for a reason of its own. */
 const answered = () => assert.ok(answer?.response, 'the model never answered: see "Antigravity ran to its end"');
 
-test('Antigravity: the rules reached the model', { skip: why }, () => {
+test('Antigravity: the site\'s rules are not given before the person accepts them', { skip: why }, () => {
     answered();
-    // The start's rules and the prompt's go in as steps injected before the model's call (antigravityOutput).
-    assertRulesReached(box, site);
+    // What a hook gives goes in as steps injected before the model's call (antigravityOutput): no rule among them.
+    assertRulesHeldBack(box, site);
 });
 
 test('Antigravity: the library tool reached the site with the sign-in', { skip: why }, () => {

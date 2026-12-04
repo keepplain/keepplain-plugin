@@ -1,11 +1,12 @@
 // The hooks of an agent read through a reader, end to end and where the agent really is (inside a sandbox): the agent
 // runs one session against the stand-in model (live/capture.sh), `keepplain enable` puts the plugin's hooks into it as
-// a person would, and a second session has to reach the stand-in for the site by itself, as that agent's. Where the
-// agent takes text from a hook, the code words of the stand-in's rules have to be in what the model was sent.
+// a person would, and a second session has to reach the stand-in for the site by itself, as that agent's. The code
+// words of the stand-in's rules must not be in what the model was sent: since stage M2 the site's rules are given to no
+// session until the person accepts them in the memory, and nobody accepts anything here.
 //
 //   node live/reader-hooks.mjs <agent>     as live/capture.sh takes it: copilot | droid | qwen | gemini | junie | vibe | cline | crush | goose
 //
-// Prints what it saw as JSON and exits 1 when the session did not arrive, or a rule the agent should have got did not.
+// Prints what it saw as JSON and exits 1 when the session did not arrive, or a rule nobody accepted reached the model.
 // Nothing here needs a model's key; the site is in this process and gone with it.
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
@@ -61,7 +62,8 @@ await waitFor(() => arrived().some((i) => spec.endless || i.fields.final !== '0'
 const requests = join(out, 'second', 'requests');
 const sent = existsSync(requests) ? readdirSync(requests).map((f) => readFileSync(join(requests, f), 'utf8')).join('\n') : '';
 const words = { start: sent.includes(site.codes.start), task: sent.includes(site.codes.task) };
-const takes = { start: Boolean(spec.context?.['session-start'] || spec.context?.prompt), task: Boolean(spec.context?.prompt) };
+// Nothing is expected, whatever the agent takes from a hook (spec.context): no rule here was accepted.
+const takes = { start: false, task: false };
 let refs = [];
 try {
     refs = execFileSync('git', ['for-each-ref', '--format=%(refname)', 'refs/keepplain/'], { cwd: work }).toString().trim().split('\n').filter(Boolean);

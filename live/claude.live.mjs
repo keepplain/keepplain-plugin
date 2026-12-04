@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { readSidecar } from '../scripts/lib/sidecar.mjs';
-import { agentSide, assertRulesReached, enable, fakeSite, fetchRules, findBin, importOf, keepOutput, keepTranscript, parseLines, runAgent, sandbox, SECRET, slimmed, tail, task, TOKEN } from './harness.mjs';
+import { agentSide, assertRulesHeldBack, enable, fakeSite, fetchRules, findBin, importOf, keepOutput, keepTranscript, parseLines, runAgent, sandbox, SECRET, slimmed, tail, task, TOKEN } from './harness.mjs';
 
 const claude = findBin('claude');
 const MODEL = process.env.LIVE_CLAUDE_MODEL || 'haiku';
@@ -64,12 +64,12 @@ test('Claude Code: the plugin\'s hooks ran', { skip: why }, () => {
     assert.ok(box.snapshotRefs().some((r) => r.includes(sessionId())), `no refs/keepplain for the session: ${box.snapshotRefs()}`);
 });
 
-test('Claude Code: the rules reached the model', { skip: why }, () => {
+test('Claude Code: the site\'s rules are not given before the person accepts them', { skip: why }, () => {
     // Claude Code keeps what it took from a hook's additionalContext in the transcript: the start's and the prompt's.
     const given = parseLines(readFileSync(transcript(), 'utf8')).filter((l) => l.attachment?.type === 'hook_additional_context').map((l) => JSON.stringify(l.attachment));
-    assert.ok(given.some((a) => a.includes(site.codes.start)), `no rule for every session in the transcript's hook context (${given.length} found)`);
-    assert.ok(given.some((a) => a.includes(site.codes.task)), `no stack rule with the prompt in the transcript's hook context (${given.length} found)`);
-    assertRulesReached(box, site);
+    assert.ok(!given.some((a) => a.includes(site.codes.start)), 'the rule for every session is in the transcript\'s hook context');
+    assert.ok(!given.some((a) => a.includes(site.codes.task)), 'the stack\'s rule is in the transcript\'s hook context');
+    assertRulesHeldBack(box, site);
 });
 
 test('Claude Code: the library tool reached the site with the sign-in', { skip: why }, () => {

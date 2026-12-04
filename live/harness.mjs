@@ -3,7 +3,9 @@
 // has auto mode on, so the end of the session sends it. What the stand-in got, the agent's own transcript and the
 // git snapshots say whether the hooks ran, the upload went, the secret stayed here and the library tools reached the site.
 // The plugin goes in with `keepplain enable`, as a person puts it in. The stand-in also has rules, each with a code word
-// made for this run: the agent writes the ones it was given into rules.txt, so they show the rules reached the model.
+// made for this run: the agent writes the ones it was given into rules.txt. Since stage M2 the site's rules are given to
+// no session until the person accepts them in the memory, and nobody accepts anything here: the fetch has to ask the
+// stand-in, and no code word may reach the model.
 // Not part of `npm test`: it costs a few model calls per agent and needs each agent signed in on this computer.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
@@ -185,12 +187,16 @@ export function codeWords(box) {
     return existsSync(path) ? (readFileSync(path, 'utf8').match(/KP-[A-Z]+-[0-9a-f]+/g) ?? []) : [];
 }
 
-/** Whether the rules reached the model: the stand-in was asked for them, and both code words came back from the agent. */
-export function assertRulesReached(box, site) {
+/**
+ * The site's rules stay out of a session nobody accepted them for (stage M2): the stand-in was asked for them, the agent
+ * wrote rules.txt as the task says, and neither code word is in it. Without the file the agent did not do the step, and
+ * its silence would say nothing.
+ */
+export function assertRulesHeldBack(box, site) {
     assert.ok(site.seen.rules.length, 'keepplain rules-fetch never asked the stand-in');
+    assert.ok(existsSync(join(box.repo, 'rules.txt')), 'the agent wrote no rules.txt: nothing says what it was given');
     const words = codeWords(box);
-    assert.ok(words.includes(site.codes.start), `the rule for every session did not reach the model: rules.txt has ${JSON.stringify(words)}`);
-    assert.ok(words.includes(site.codes.task), `the stack's rule did not come with the prompt: rules.txt has ${JSON.stringify(words)}`);
+    assert.deepEqual(words, [], `rules nobody accepted reached the model: rules.txt has ${JSON.stringify(words)}`);
 }
 
 /**

@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
-import { agentSide, assertRulesReached, enable, fakeSite, fetchRules, findBin, importOf, keepOutput, keepTranscript, parseLines, runAgent, sandbox, SECRET, slimmed, tail, task } from './harness.mjs';
+import { agentSide, assertRulesHeldBack, enable, fakeSite, fetchRules, findBin, importOf, keepOutput, keepTranscript, parseLines, runAgent, sandbox, SECRET, slimmed, tail, task } from './harness.mjs';
 
 const pi = findBin('pi');
 const MODEL = process.env.LIVE_PI_MODEL || 'anthropic/claude-haiku-4-5';
@@ -70,9 +70,9 @@ test('Pi: the extension\'s hooks ran', { skip: why }, () => {
     assert.ok(box.snapshotRefs().some((r) => r.includes(session.id)), `no refs/keepplain for the session: ${box.snapshotRefs()}`);
 });
 
-test('Pi: the rules reached the model', { skip: why }, () => {
-    // Pi keeps no system prompt in its session: the code words the model wrote are what tells.
-    assertRulesReached(box, site);
+test('Pi: the site\'s rules are not given before the person accepts them', { skip: why }, () => {
+    // Pi keeps no system prompt in its session: what the model wrote into rules.txt is what tells.
+    assertRulesHeldBack(box, site);
 });
 
 test('Pi: the library tool reached the site with the sign-in', { skip: why }, () => {
