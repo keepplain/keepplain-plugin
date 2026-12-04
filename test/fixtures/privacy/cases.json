@@ -716,5 +716,74 @@
             "SECRET_ASSIGNMENT",
             "SECRET_ASSIGNMENT"
         ]
+    },
+    {
+        "name": "an anthropic key of a kind not listed",
+        "text_base64": "eC1hcGkta2V5OiBzay1hbnQtPGZha2U+dXNyLTA3cS08ZmFrZT5SazN2VG44THhXMnBacTZIZFljOU1iSmY0R3NBZTFVb0tpNU50UHc3IHdvcmtz",
+        "redacted_base64": "eC1hcGkta2V5OiBbUkVEQUNURUQ6QU5USFJPUElDX0tFWV0gd29ya3M=",
+        "types": [
+            "ANTHROPIC_KEY"
+        ]
+    },
+    {
+        "name": "a token named in a sentence, in russian",
+        "text_base64": "0KLQvtC60LXQvSDQtNC70Y8g0LHQvtGC0LAgLSBrN1FtZDN4PGZha2U+THA5MnZSd2E4WnQ8ZmFrZT5IYy1ZYjRuR2ZlMVNqNlVvVGkwS3FXeDVNelBkCtC00LDQu9GM0YjQtSDRgtC10LrRgdGC",
+        "redacted_base64": "0KLQvtC60LXQvSDQtNC70Y8g0LHQvtGC0LAgLSBbUkVEQUNURUQ6U1BPS0VOX1NFQ1JFVF0K0LTQsNC70YzRiNC1INGC0LXQutGB0YI=",
+        "types": [
+            "SPOKEN_SECRET"
+        ]
+    },
+    {
+        "name": "a token and a password named in a sentence, in english",
+        "text_base64": "VGhlIGJvdCB0b2tlbiBpcyBrN1FtZDN4PGZha2U+THA5MnZSd2E4WnQ8ZmFrZT5IYy1ZYjRuR2ZlMVNqNlVvVGkwS3FXeDVNelBkLiBBbmQgdGhlIGFkbWluIHBhc3N3b3JkOiBacjhMazJRdzxmYWtlPlhuNVRiOVZjM0h5PGZha2U+N01kMUZnNkpzNFBhMFVlLCBrZWVwIGl0Lg==",
+        "redacted_base64": "VGhlIGJvdCB0b2tlbiBpcyBbUkVEQUNURUQ6U1BPS0VOX1NFQ1JFVF0uIEFuZCB0aGUgYWRtaW4gcGFzc3dvcmQ6IFtSRURBQ1RFRDpTRUNSRVRfQVNTSUdOTUVOVF0sIGtlZXAgaXQu",
+        "types": [
+            "SECRET_ASSIGNMENT",
+            "SPOKEN_SECRET"
+        ]
+    },
+    {
+        "name": "an api key named in a sentence",
+        "text_base64": "0LLQvtGCINCw0L/QuCDQutC70Y7RhyBacjhMazJRdzxmYWtlPlhuNVRiOVZjM0h5PGZha2U+N01kMUZnNkpzNFBhMFVlINC00LvRjyDRgdGC0LXQvdC00LA=",
+        "redacted_base64": "0LLQvtGCINCw0L/QuCDQutC70Y7RhyBbUkVEQUNURUQ6U1BPS0VOX1NFQ1JFVF0g0LTQu9GPINGB0YLQtdC90LTQsA==",
+        "types": [
+            "SPOKEN_SECRET"
+        ]
+    },
+    {
+        "name": "an id after a word for a secret is no secret",
+        "text_base64": "dGhlIHRva2VuIG9mIHNlc3Npb24gNTE2ZDViMzMtMTMyMS00MDM3LWI1MTQtZGU3Y2MwMmVlYjFlIHdhcyByZWZyZXNoZWQ=",
+        "redacted_base64": "dGhlIHRva2VuIG9mIHNlc3Npb24gNTE2ZDViMzMtMTMyMS00MDM3LWI1MTQtZGU3Y2MwMmVlYjFlIHdhcyByZWZyZXNoZWQ=",
+        "types": []
+    },
+    {
+        "name": "a migration or a file after a word for a secret is no secret",
+        "text_base64": "dG9rZW5zOiBzZWUgMjAyNl8xMl8wMV8wMDAxMDBfY3JlYXRlX3BlcnNvbmFsX2FjY2Vzc190b2tlbnNfdGFibGUK0L/QsNGA0L7Qu9GMINC70LXQttC40YIg0LIgc3RvcmFnZS9hcHAva2V5cy9wcm9kX2JhY2t1cF8yMDI2XzExXzMwX2FyY2hpdmUudHh0",
+        "redacted_base64": "dG9rZW5zOiBzZWUgMjAyNl8xMl8wMV8wMDAxMDBfY3JlYXRlX3BlcnNvbmFsX2FjY2Vzc190b2tlbnNfdGFibGUK0L/QsNGA0L7Qu9GMINC70LXQttC40YIg0LIgc3RvcmFnZS9hcHAva2V5cy9wcm9kX2JhY2t1cF8yMDI2XzExXzMwX2FyY2hpdmUudHh0",
+        "types": []
+    },
+    {
+        "name": "a name with one number in it after a word for a secret is no secret",
+        "text_base64": "dGhlIHRva2VuIGlzIHJlZnJlc2hlZCBieSBoYW5kbGVPQXV0aDJDYWxsYmFja0ZvckRlc2t0b3BDbGllbnQ=",
+        "redacted_base64": "dGhlIHRva2VuIGlzIHJlZnJlc2hlZCBieSBoYW5kbGVPQXV0aDJDYWxsYmFja0ZvckRlc2t0b3BDbGllbnQ=",
+        "types": []
+    },
+    {
+        "name": "a session link or a url parameter after a word for a secret is no secret",
+        "text_base64": "dGhlIHRva2VuIGNoZWNrOiBbc2VlIHRoZSBzZXNzaW9uXSgjbG9jYWxfNTE2ZDViMzMtMTMyMS00MDM3LWI1MTQtZGU3Y2MwMmVlYjFlKSBhbmQgc2Vzc2lvbiBsb2NhbF81MTZkNWIzMy0xMzIxLTQwMzctYjUxNC1kZTdjYzAyZWViMWUKaHR0cHM6Ly9vYXV0aC5leGFtcGxlLmNvbS9hdXRob3JpemU/cmVzcG9uc2VfdHlwZT10b2tlbiZjbGllbnRfaWQ9NGYxYzJhN2Q5ZTNiNWE2YzhkMGUxZjJhM2I0YzVkNmU=",
+        "redacted_base64": "dGhlIHRva2VuIGNoZWNrOiBbc2VlIHRoZSBzZXNzaW9uXSgjbG9jYWxfNTE2ZDViMzMtMTMyMS00MDM3LWI1MTQtZGU3Y2MwMmVlYjFlKSBhbmQgc2Vzc2lvbiBsb2NhbF81MTZkNWIzMy0xMzIxLTQwMzctYjUxNC1kZTdjYzAyZWViMWUKaHR0cHM6Ly9vYXV0aC5leGFtcGxlLmNvbS9hdXRob3JpemU/cmVzcG9uc2VfdHlwZT10b2tlbiZjbGllbnRfaWQ9NGYxYzJhN2Q5ZTNiNWE2YzhkMGUxZjJhM2I0YzVkNmU=",
+        "types": []
+    },
+    {
+        "name": "a link after a word for a secret is no secret",
+        "text_base64": "0YLQvtC60LXQvSDQsdC10YDRkdC8INC90LAgaHR0cHM6Ly9leGFtcGxlLmNvbS9zZXR0aW5ncy9hMWIyYzNkNGU1ZjZhN2I4YzlkMGUxZjJhM2I0L3Rva2Vucw==",
+        "redacted_base64": "0YLQvtC60LXQvSDQsdC10YDRkdC8INC90LAgaHR0cHM6Ly9leGFtcGxlLmNvbS9zZXR0aW5ncy9hMWIyYzNkNGU1ZjZhN2I4YzlkMGUxZjJhM2I0L3Rva2Vucw==",
+        "types": []
+    },
+    {
+        "name": "a random value far from a word for a secret, or on the next line, stays",
+        "text_base64": "VGhlIHRva2VuIHdhcyByb3RhdGVkIHllc3RlcmRheSBieSB0aGUgb24tY2FsbCBlbmdpbmVlciBhZnRlciB0aGUgaW5jaWRlbnQsIGJ1aWxkIGs3UW1kM3g8ZmFrZT5McDkydlJ3YThadDxmYWtlPkhjLVliNG5HZmUxU2o2VW9UaTBLcVd4NU16UGQKcGFzc3dvcmQKWnI4TGsyUXc8ZmFrZT5YbjVUYjlWYzNIeTxmYWtlPjdNZDFGZzZKczRQYTBVZQ==",
+        "redacted_base64": "VGhlIHRva2VuIHdhcyByb3RhdGVkIHllc3RlcmRheSBieSB0aGUgb24tY2FsbCBlbmdpbmVlciBhZnRlciB0aGUgaW5jaWRlbnQsIGJ1aWxkIGs3UW1kM3g8ZmFrZT5McDkydlJ3YThadDxmYWtlPkhjLVliNG5HZmUxU2o2VW9UaTBLcVd4NU16UGQKcGFzc3dvcmQKWnI4TGsyUXc8ZmFrZT5YbjVUYjlWYzNIeTxmYWtlPjdNZDFGZzZKczRQYTBVZQ==",
+        "types": []
     }
 ]

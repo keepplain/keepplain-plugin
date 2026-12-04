@@ -1,6 +1,6 @@
 // Generated from the site's resources/js/lib/privacyScan.ts by `npm run plugin:sync`. Do not edit here: change the site's
 // file and sync again. test/generated.test.mjs checks this hash of everything below, so an edit here fails the tests.
-// sha256:e8db119b05480a63a68f40e4a6a5d231cfaee7e1ca1745d29b52c729a7e85bf7
+// sha256:54b0b9a5a31dc37b476d89373ed186ab3581fbf5e49ebd420a18ed2d81e72784
 
 /**
  * The privacy check that runs where the session lives (plan: local-first privacy, stage 2): in the browser before an
@@ -47,6 +47,12 @@ const ACCOUNT_PLACE = [
     String.raw `\b(?:anthropic\.com|claude\.ai)\/[^\s"'<>]*[?&]org(?:anization)?=`,
     String.raw `(?<![0-9A-Fa-f-])(?=${UUID}[\\/]{1,4}${UUID}[\\/]{1,4}local_)`,
 ].join('|');
+/** The words that name a secret in a sentence, English and Russian (SecretScanner::SPOKEN_WORDS). */
+const SPOKEN_WORDS = String.raw `tokens?|токен\p{L}{0,3}|passwords?|passwd|парол\p{L}{1,3}|secrets?|секрет\p{L}{0,4}|api[ _\-]?keys?|(?:api|апи)[ \-]?ключ\p{L}{0,3}|ключ\p{L}{0,3} (?:api|апи)`;
+/** Words and numbers joined by _ or -: a migration's or a file's name, not a random value. */
+const SPOKEN_WORDLIKE = /^(?:[A-Za-z]+|[0-9]+)(?:[_-](?:[A-Za-z]+|[0-9]+))*$/;
+/** Digits in two places at least: a name with one number in it (handleOAuth2Callback…) is not a random value. */
+const SPOKEN_RANDOM = /[0-9][^0-9]+[0-9]/;
 /**
  * In SecretScanner::RULES order: specific token formats first, generic KEY=value assignments last. A token may start at
  * a word's start or right after a JSON string's \n, \r or \t (SecretScanner::B): that n is a letter, so \b alone sees no
@@ -60,7 +66,8 @@ const RULES = [
     // A key cut before its END (a tool's output keeps its first lines only) is one too: the lines of base64 after BEGIN go,
     // with what a diff or a numbered listing puts before each (a sign, cat -n's or grep -n's line number).
     { type: 'PRIVATE_KEY', pattern: /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----(?:(?:[^-]|-(?!----(?:BEGIN|END) ))*-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----|(?:(?:\s|\\+[nr])+(?:[-+>]|\d+(?:→|[:|])|[^\s:\\]{1,60}:\d+[:-])?[ \t]*)?[A-Za-z0-9/+=]{40,}(?:(?:\s|\\+[nr])+(?:[-+>]|\d+(?:→|[:|])|[^\s:\\]{1,60}:\d+[:-])?[ \t]*[A-Za-z0-9/+=]{16,})*)/g },
-    { type: 'ANTHROPIC_KEY', pattern: /(?:\b|(?<=\\[nrt]))sk-ant-(?:api|admin|oat)\d{0,2}-?[A-Za-z0-9_-]{20,}/g },
+    // Whatever kind is named after sk-ant- (api, admin, oat, usr…): a kind not listed here went as it was (5.12.2026).
+    { type: 'ANTHROPIC_KEY', pattern: /(?:\b|(?<=\\[nrt]))sk-ant-[A-Za-z0-9_-]{20,}/g },
     { type: 'OPENAI_KEY', pattern: /(?:\b|(?<=\\[nrt]))sk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,200}T3BlbkFJ[A-Za-z0-9_-]{20,}|(?:\b|(?<=\\[nrt]))sk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{40,}|(?:\b|(?<=\\[nrt]))sk-[A-Za-z0-9]{48}\b/g },
     { type: 'STRIPE_KEY', pattern: /(?:\b|(?<=\\[nrt]))(?:sk|rk|pk)_(?:live|test)_[0-9A-Za-z]{16,}\b|(?:\b|(?<=\\[nrt]))whsec_[0-9A-Za-z]{24,}\b/g },
     // Paddle Billing: API keys (live and sandbox) and notification (webhook) secrets. Its client-side tokens, live_ or
@@ -102,6 +109,17 @@ const RULES = [
         pattern: new RegExp(String.raw `(?:\b|(?<=\\[nrt]))(?=[A-Za-z0-9_]*[a-z])[A-Za-z0-9_]{0,64}?(?:${FIELD_WORDS})(?:\\*["'])?\s*(?::(?!:)|=(?![=>]))\s*(?:\\*"([^"\\\s]*(?:(?:[ \t]|\\\\|\\(?=[^\s"\\nrt]))[^"\\\s]*){0,16384})\\?"|\\*'([^'\\\s]*(?:(?:[ \t]|\\\\|\\(?=[^\s'\\nrt]))[^'\\\s]*){0,16384})\\?'|(?:\\*["'])?((?:[^\s"'#,;&\\]+|[#,;](?=[^\s"'\\])|\\\\|\\(?=[^\s"'\\nrt])){0,16384}))`, 'g'),
         group: [1, 2, 3],
         strict: true,
+    },
+    // A secret said in a sentence, with no NAME= before it: "the bot's token is …", «Токен для бота — …» (5.12.2026: such
+    // a token went as it was). A word that names a secret, then on the same line, at most 40 characters on, a run of 24
+    // or more letters, digits, _ and - that reads as random (isNotASecret: digits in two places, not words joined by _ or
+    // -). Not a part of a path, a file's name, a URL or its parameter's value (token&client_id=…), not an anchor (#…), and
+    // not an id, which a session has too (a UUID, alone or as local_<uuid>). A name with : or =
+    // right after it is the assignment rules' above, which judge a name in code harder (Paddle's public token: "live_…").
+    {
+        type: 'SPOKEN_SECRET',
+        pattern: new RegExp(String.raw `(?<![\p{L}\p{N}_])(?:${SPOKEN_WORDS})(?![\p{L}\p{N}_]|(?:\\*["'])?\s*[:=])[^\r\n\\]{0,40}?(?<![A-Za-z0-9_\-./\\=#])(?!(?:[a-z]{1,16}_)?${UUID})((?=[A-Za-z0-9_\-]{0,199}[0-9])(?=[A-Za-z0-9_\-]{0,199}[A-Za-z])[A-Za-z0-9_\-]{24,200})(?![A-Za-z0-9_\-/\\]|\.[A-Za-z0-9])`, 'giu'),
+        group: 1,
     },
     // The user part of scheme://user@host is not an address: the first branch takes it whole and it is left as it is.
     // The address starts where PHP's (*UCP)\b[\p{L}\p{N}._%+-]+[@＠] starts it, at the first letter, digit or _ of its
@@ -233,6 +251,8 @@ function isNotASecret(type, value) {
         return !isPublicIp(value);
     if (type === 'EMAIL')
         return IGNORED_EMAIL.test(value);
+    if (type === 'SPOKEN_SECRET')
+        return SPOKEN_WORDLIKE.test(value) || !SPOKEN_RANDOM.test(value);
     // KEY=value shorter than MIN_VALUE is a flag or a word; so is a reference, or a short plain word like ct_wrong.
     if (type === 'SECRET_ASSIGNMENT' && ([...value].length < MIN_VALUE || SENTENCE.test(value)))
         return true;
@@ -476,6 +496,7 @@ export const PRIVACY_LABELS = {
     STRIPE_KEY: 'Stripe key',
     PADDLE_KEY: 'Paddle API key or webhook secret',
     LIVE_KEY: 'live API key',
+    SPOKEN_SECRET: 'token or password named in a sentence',
     GITHUB_TOKEN: 'GitHub token',
     AWS_ACCESS_KEY: 'AWS access key ID',
     AWS_SECRET_KEY: 'AWS secret key',

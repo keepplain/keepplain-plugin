@@ -1,6 +1,6 @@
 // Generated from the site's resources/js/lib/transcriptTurns.ts by `npm run plugin:sync`. Do not edit here: change the site's
 // file and sync again. test/generated.test.mjs checks this hash of everything below, so an edit here fails the tests.
-// sha256:8249eb62b941bd9933e1c6387b81a1f952ffc71c5c4202e0e7c8b15274800310
+// sha256:6d35ead934c9e9adfd09ceea2e9788f59cea8a6288ff09cb058059dbd05364c4
 
 /**
  * The turns of a session, read in the browser for /transcript (docs/transcript-tool-brief.md): the page shows a session
@@ -589,7 +589,7 @@ function lineTurns(object) {
         calls.push({ role: 'tool', text: `${name} ${stringify(fn.arguments ?? '')}`, at, flags: [], call: name, ...(id ? { id } : {}) });
     }
     if (typeof content === 'string')
-        return [...spoken(who, content, object).map((said) => ({ role: who, text: said.text, at, ...said })), ...calls];
+        return [...spoken(who, content, object).map(({ text: words, ...rest }) => ({ role: who, text: words, at, ...rest })), ...calls];
     if (!Array.isArray(content))
         return calls;
     // Content blocks: text goes to the speaker, tool use and results become tool turns.
@@ -635,7 +635,7 @@ function lineTurns(object) {
     }
     // Claude Code sends tool results as "user" messages; those are tool turns, not the person typing.
     if (text.trim() !== '')
-        turns.unshift(...spoken(who, text, object).map((said) => ({ role: who, text: said.text, at, ...said })));
+        turns.unshift(...spoken(who, text, object).map(({ text: words, ...rest }) => ({ role: who, text: words, at, ...rest })));
     return [...turns, ...calls];
 }
 /**
