@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { after, before, beforeEach, test } from 'node:test';
+import { after, afterEach, before, beforeEach, test } from 'node:test';
 import { promisify } from 'node:util';
 import { matchRules, terms } from '../scripts/lib/rule-match.mjs';
 import { summary } from '../scripts/lib/rules.mjs';
@@ -83,6 +83,9 @@ beforeEach(() => {
 const signedIn = { KEEPPLAIN_TOKEN: TOKEN };
 const state = () => (existsSync(join(home, 'ct', 'rules.json')) ? JSON.parse(readFileSync(join(home, 'ct', 'rules.json'), 'utf8')) : { repos: {} });
 const entry = () => Object.values(state().repos)[0];
+// A fetch a hook started in the background is answered before the next test begins: its request is not the next
+// test's (5.12.2026: a prompt starts one too, and on a slow machine it came in after the next test had begun).
+afterEach(() => waitFor(() => Object.keys(state().pending ?? {}).length === 0));
 const startHook = (extra = {}, [program, args] = hookCommand('session-start'), cwd = join(repo, 'app')) => new Promise((resolve, reject) => {
     const child = execFile(program, args, { env: { ...env, ...extra } }, (error, stdout) => (error ? reject(error) : resolve(stdout)));
     child.stdin.end(JSON.stringify({ session_id: '0b5e2c1a-7d4f-4e2b-9a3c-6f1d8e2b4a70', conversation_id: '0b5e2c1a-7d4f-4e2b-9a3c-6f1d8e2b4a70', cwd, workspace_roots: [cwd], hook_event_name: 'SessionStart', source: 'startup' }));
