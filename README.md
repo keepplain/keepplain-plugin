@@ -1,20 +1,22 @@
 # KeepPlain
 
-[![mcptry](https://mcptry.com/badge/com.keepplain/keepplain)](https://mcptry.com/servers/com.keepplain/keepplain)
-[![KeepPlain MCP connector – tool definition quality and endpoint health on Glama](https://glama.ai/mcp/connectors/com.keepplain/keepplain/badges/score.svg)](https://glama.ai/mcp/connectors/com.keepplain/keepplain)
+All your coding agents' sessions in one searchable place, on your computer. No account.
 
-Your coding agent forgets everything when a session ends. [KeepPlain](https://keepplain.com) keeps that history, so you stop explaining the same thing twice.
+[![KeepPlain: one search over the sessions of every coding agent on this computer](docs/demo.gif)](https://keepplain.com/app?ref=github)
 
-Works with Claude Code, Codex, Cursor, Pi and Antigravity, and reads the sessions of GitHub Copilot CLI, Gemini CLI, OpenCode, Kilo Code, Cline, Junie, Qwen Code, Mistral Vibe, Factory Droid, Goose, Crush and Grok [where they keep them](#the-other-agents). Free for personal use, teams pay per seat.
+Claude Code, Codex, Cursor, Pi and Antigravity each keep their sessions in a folder of their own, and none of them can read the others'. [KeepPlain](https://keepplain.com) indexes those sessions where they lie, so you and your agents can search all of them, see what they cost and how much of your plan's limit is left, carry a task over to another agent, and find the session behind a line of code. It also reads the sessions of GitHub Copilot CLI, Gemini CLI, OpenCode, Kilo Code, Cline, Junie, Qwen Code, Mistral Vibe, Factory Droid, Goose, Crush and Grok [where they keep them](#the-other-agents).
 
 ```
 curl -fsSL https://keepplain.com/install.sh | sh    # macOS and Linux
 irm https://keepplain.com/install.ps1 | iex         # Windows, in PowerShell
 keepplain enable
-keepplain login                                     # optional: to send sessions and get your rules from the site
+keepplain index on
 ```
 
-One file, no Node.js, no sudo. `enable` says what it found and asks before it changes anything. The memory, the local index, blame and handoff work without an account; signing in is for sending sessions to KeepPlain and getting your rules from it. [More ways to install](#install)
+One file, no Node.js, no sudo, free and open source (MIT). `enable` says what it found and asks before it changes anything. The index, the memory, blame and handoff work without an account, and nothing leaves the computer until you send it yourself. There is a [desktop app](https://github.com/keepplain/keepplain-desktop) for macOS and Windows over the same commands. `keepplain login` is only for the site: sending a session you pick and getting your rules from there. [More ways to install](#install)
+
+[![mcptry](https://mcptry.com/badge/com.keepplain/keepplain)](https://mcptry.com/servers/com.keepplain/keepplain)
+[![KeepPlain MCP connector – tool definition quality and endpoint health on Glama](https://glama.ai/mcp/connectors/com.keepplain/keepplain/badges/score.svg)](https://glama.ai/mcp/connectors/com.keepplain/keepplain)
 
 ## What it does
 
