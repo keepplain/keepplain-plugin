@@ -214,6 +214,35 @@ test('Codex: a subagent thread is under the thread it reviewed for; one whose th
     }
 });
 
+test('Claude Code: a session another one ran as a program is under it, as its own file says; a resumed one is not', { timeout: 60_000 }, async () => {
+    const w = world('ran');
+    const [lead, ran, resumed] = [uuid(41), uuid(42), uuid(43)];
+    const cwd = '/home/you/kestrel';
+    const made = [
+        [lead, claude(w, lead, cwd, [['user', 0, 'Check the ferretlog module in a run of its own'], ['say', 5, 'Ran it.']]), null],
+        // claude -p from the lead's shell: its file names the session that ran it. No scratchpad, no sdk entrypoint.
+        [ran, claude(w, ran, cwd, [['user', 1, 'Read ferretlog.py and list its entry points'], ['say', 2, 'Three.']]), { id: lead, via: 'subprocess', started: ran }],
+        // A line of the same type that names a continuation says nothing of who ran it.
+        [resumed, claude(w, resumed, cwd, [['user', 3, 'Go on with the rename'], ['say', 4, 'Done.']]), { id: lead, via: 'resume' }],
+    ];
+    for (const [id, session, from] of made) {
+        if (from) writeFileSync(session.file, [{ type: 'derived-from', v: 1, sessionId: id, sessions: [{ type: 'claude_code_session', ...from }] }, ...session.lines].map((l) => JSON.stringify(l)).join('\n') + '\n');
+    }
+    await using(w, async () => {
+        // The one that was run first: the link does not depend on the order.
+        for (const [id, session] of [made[1], made[2], made[0]]) await indexAll({ home: w.home, sessions: [{ agent: 'claude-code', id, path: session.file }] });
+    });
+    const { db } = await openStore(dbPath(w.home));
+    try {
+        const row = (id) => db.query('select parent, parent_kind, root, launcher_kind from sessions where id = ?').get(id);
+        assert.deepEqual(row(ran), { parent: lead, parent_kind: 'program', root: lead, launcher_kind: 'program' });
+        assert.deepEqual(row(resumed), { parent: null, parent_kind: null, root: resumed, launcher_kind: null });
+        assert.deepEqual(row(lead), { parent: null, parent_kind: null, root: lead, launcher_kind: null });
+    } finally {
+        db.close();
+    }
+});
+
 test('records that would make a session its own ancestor: one link of the cycle is cut, the tree has a top', async () => {
     const file = join(temp, 'cycle.db');
     const { db } = await openStore(file);

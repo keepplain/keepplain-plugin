@@ -63,8 +63,8 @@
  *     changed within a day is read again when they grew, its subagents still at work;
 
  *   - which session started which (children.mjs). What a session's own file says, kept on it as read: launcher (the
- *     session its file names as the one that ran it: a Codex subagent's parent thread, the Claude Code session in whose
- *     scratchpad a program ran it) and launcher_kind; spawned (1: its first message says another session started it,
+ *     session its file names as the one that ran it: a Codex subagent's parent thread, the Claude Code session that ran
+ *     it as a program, by its derived-from line or the scratchpad it ran in) and launcher_kind; spawned (1: its first message says another session started it,
  *     without saying which); subagents (how many subagent transcripts Claude Code keeps beside it: their work is in its
  *     turns, they are no sessions of the index); session_starts (the Claude app's ids, local_… and task_…, the results
  *     of its start_session and hand_off_to_session calls name, with the turn of each). app_sessions: the Claude app's
@@ -172,8 +172,14 @@ import { dirname, join } from 'node:path';
  * titles.mjs); its tokens by the quarter hour, not the hour (usage.hour holds the quarter's start: the days of every
  * time zone, +5:30 and +5:45 too, are whole quarters). To come with the site's sync, in the same rebuild: the ids of
  * calls and results in the turns, and the tokens of fast mode apart.
+ * 25: lib/turns.mjs of 5.12.2026: what the apps write in the person's name is no longer their words: a button of the
+ * Claude app ("Try again", "Commit…", a preview server that did not start) is a turn of the app's (origin app, name
+ * button: no prompt, no request), the answer a message replies to is among its pasted lines, and Codex Desktop's frame
+ * is out of the text (the request alone); a session's prompts, its titles, the passages and the person's words the
+ * memory reads follow. A Claude Code session another one ran as a program is under it (launcher from its derived-from
+ * line, children.mjs ranBy).
  */
-export const SCHEMA = 24;
+export const SCHEMA = 25;
 
 /** contentless_delete, which the passages' index needs, came in SQLite 3.43 (macOS 14's own). */
 const OLDEST_SQLITE = [3, 43, 0];

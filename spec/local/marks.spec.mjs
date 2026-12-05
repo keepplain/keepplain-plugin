@@ -175,11 +175,18 @@ test('mark_turn writes agent_marked and, with a record, the corrected event; it 
         assert.match(markTurn(db, { session_id: 'markS1', text: '' }).error, /what was wrong/);
         assert.match(markTurn(db, { session_id: 'markS1', text: 'x', memory: 99999 }).error, /no record #99999/);
 
-        // agentMarks binds the mark to the response it was made just after.
-        const turns = [user('build it'), say('v1'), edit('a.js'), user('wrong'), say('v2'), edit('a.js')];
-        const responses = responsesOf(turns.map((t, i) => ({ ...t, at: 1000 + i })));
-        const marks = agentMarks(db, 'markS1', responses.map((r, i) => ({ ...r, at: i === 0 ? 1 : 5_000_000_000_000 })));
-        assert.equal(marks.length, 1);
+        // agentMarks binds the mark to the response before the one it was made in: the mark is made while the correction
+        // is handled (after that answer's first turn, before its last), also when a subagent's report cut the answer in
+        // two, and the turn the person rejected is the one before their words.
+        const marked = db.query("select at from turn_marks where session = 'markS1'").get().at;
+        const turns = [user('build it'), say('v0'), user('go on'), say('v1'), edit('a.js'), user('wrong'), say('v2'), { ...user('the report'), origin: { kind: 'subagent', id: 'a1' } }, say('v2, after the report'), edit('a.js'), user('thanks'), say('v3')];
+        const times = [-900, -800, -700, -600, -500, -400, -300, -200, -100, 300_000, 400_000, 500_000];
+        const responses = responsesOf(turns.map((t, i) => ({ ...t, at: marked + times[i] })));
+        assert.deepEqual(responses.map((r) => [r.start, r.end, r.asked]), [[1, 1, true], [3, 4, true], [6, 6, true], [8, 9, false], [11, 11, true]]);
+        assert.deepEqual(agentMarks(db, 'markS1', responses).map((m) => [m.start, m.end]), [[3, 4]], 'the rejected turn, not the one before it nor a piece of the answer');
+        // A mark in the first response is on that response; in a session without times the mark is taken as made in its last one.
+        assert.deepEqual(agentMarks(db, 'markS1', responses.slice(0, 1)).map((m) => [m.start, m.end]), [[1, 1]]);
+        assert.deepEqual(agentMarks(db, 'markS1', responses.slice(0, 2).map((r) => ({ ...r, from: null, at: null }))).map((m) => [m.start, m.end]), [[1, 1]]);
     } finally {
         db.close();
     }

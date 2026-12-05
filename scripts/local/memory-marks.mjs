@@ -52,13 +52,17 @@ function commandOf(turn) {
 }
 
 /**
- * The session's turns cut into agent responses, newest last: {start, end, at, changed, files, shas, undoCmd,
+ * The session's turns cut into agent responses, newest last: {start, end, from, at, asked, changed, files, shas, undoCmd,
  * interrupted, nextUserText}. start and end are turn cursors (inclusive). files are the paths it changed; shas, the
- * commits it made; undoCmd, whether it ran a git command that throws work away; at, when its last turn was.
+ * commits it made; undoCmd, whether it ran a git command that throws work away; from and at, when its first and its
+ * last turn were; asked, whether it answers the person's own words (viewer.mjs, personWords) and not only a message
+ * of another session, a subagent's report or the app's, which cut a response in two as well.
  */
 export function responsesOf(turns) {
     const responses = [];
     let cur = null;
+    // Whether the person spoke since the response before: the first response answers them too.
+    let asked = true;
     const close = () => {
         if (cur) responses.push(cur);
         cur = null;
@@ -71,6 +75,7 @@ export function responsesOf(turns) {
             // What the person said next, in their own words (viewer.mjs, personWords): a message another session sent, a
             // subagent's report or the app's event is no correction of theirs, nor are the lines they pasted.
             const said = personWords(turn);
+            if (said !== null) asked = true;
             const last = responses[responses.length - 1];
             if (last && said !== null) {
                 if ((turn.flags ?? []).includes('interrupted')) last.interrupted = true;
@@ -78,9 +83,15 @@ export function responsesOf(turns) {
             }
             return;
         }
-        if (!cur) cur = { start: i, end: i, at: null, changed: false, files: new Set(), shas: [], undoCmd: false, interrupted: false, nextUserText: null };
+        if (!cur) {
+            cur = { start: i, end: i, from: null, at: null, asked, changed: false, files: new Set(), shas: [], undoCmd: false, interrupted: false, nextUserText: null };
+            asked = false;
+        }
         cur.end = i;
-        if (typeof turn.at === 'number') cur.at = turn.at;
+        if (typeof turn.at === 'number') {
+            cur.from ??= turn.at;
+            cur.at = turn.at;
+        }
         const path = typeof turn.change?.path === 'string' ? turn.change.path : null;
         if (path && !turn.change.outside && !turn.change.root) {
             cur.changed = true;
@@ -111,19 +122,23 @@ export function behaviouralMarks(responses) {
 
 /**
  * The agent's own marks on this session (memory.db turn_marks), each bound to the turn the person rejected. The agent
- * marks while handling the correction, so the mark lands in the response that answered it; the rejected turn is the
- * agent's response just before that one. When the mark is in the first response (nothing before it, as a test that
- * marks straight after the turn), that response is the target.
+ * marks while handling the correction, so the mark lands in the response that answered it: the last one that had begun
+ * by the time of the mark (by its first turn: its last one is written after the mark, and going by it bound every mark
+ * one response too early). That response may be a later piece of the answer, cut off by a subagent's report or a
+ * message that is not the person's: the answer starts at the piece that follows the person's words, and the rejected
+ * turn is the response just before that. When the mark is in the first response (nothing before it, as a test that
+ * marks straight after the turn), that response is the target. In a session without times the mark is taken as made in its last response.
  */
 export function agentMarks(db, session, responses) {
     const rows = db.query('select at, text, memory from turn_marks where session = ? order by at').all(session);
     if (!rows.length || !responses.length) return [];
 
     return rows.map((row) => {
-        // The response during which the mark was made: the last one that had begun by the time of the mark.
-        let at = responses.length - 1;
-        for (let i = 0; i < responses.length; i++) if (responses[i].at !== null && responses[i].at <= row.at + 2000) at = i;
-        // The rejected turn is the response before it; if there is none, the response itself.
+        let at = -1;
+        for (let i = 0; i < responses.length; i++) if (responses[i].from != null && responses[i].from <= row.at + 2000) at = i;
+        if (at < 0) at = responses.length - 1;
+        while (at > 0 && !responses[at].asked) at--;
+        // The rejected turn is the response before the answer; if there is none, the answer itself.
         const target = responses[at > 0 ? at - 1 : at];
 
         return { start: target.start, end: target.end, note: row.text, memory: row.memory ?? null };

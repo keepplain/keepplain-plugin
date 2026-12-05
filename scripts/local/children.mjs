@@ -13,6 +13,8 @@
  *     proposal later), with that turn; the rest by time: the latest of them that began before it;
  *   - Codex: a subagent's thread (its "guardian" that reviews an action) names its parent thread in its session_meta
  *     (parent_thread_id): 105 of the index's 227 Codex sessions;
+ *   - a Claude Code session another one ran as a program of its own: its file says which (a derived-from line, via
+ *     "subprocess": ranBy; 18 of the 54 sessions a script ran on the owner's machine, 5.12.2026, 60 days);
  *   - a Claude Code session a program ran (entrypoint sdk-…) in another session's scratchpad (…/<that session's id>/
  *     scratchpad): that session ran it (8 of 15);
  *   - a session whose first message says another session started it ("Background (from the session that started this
@@ -73,6 +75,19 @@ export function scratchpadOwner(cwd, id) {
     const m = String(cwd ?? '').match(SCRATCHPAD);
 
     return m && m[1].toLowerCase() !== String(id).toLowerCase() ? m[1].toLowerCase() : null;
+}
+
+/**
+ * The Claude Code session that ran this one ($id) as a program of its own (claude -p from its shell), as a line of this
+ * one's file says: {type: "derived-from", sessionId: this one, sessions: [{id: that one, via: "subprocess"}]}. The other
+ * ways such a line names (resume, fork, compact, clear, launch) are continuations and the app's starts, read elsewhere.
+ * Null for any other line.
+ */
+export function ranBy(d, id) {
+    if (d?.type !== 'derived-from' || d.sessionId !== id || !Array.isArray(d.sessions)) return null;
+    const by = d.sessions.find((s) => s?.via === 'subprocess' && typeof s.id === 'string' && UUID.test(s.id) && s.id.toLowerCase() !== String(id).toLowerCase());
+
+    return by ? by.id.toLowerCase() : null;
 }
 
 /** A Codex subagent's parent thread, from its session_meta payload ($p, of thread $id); null for any other thread. */

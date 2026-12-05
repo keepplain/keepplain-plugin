@@ -1,0 +1,517 @@
+[
+  {
+    "name": "a button of the app is the app's, not the person's",
+    "lines": [
+      {
+        "type": "user",
+        "timestamp": "2026-12-01T10:00:01.000Z",
+        "promptSource": "sdk",
+        "turnOrigin": "human",
+        "message": {
+          "role": "user",
+          "content": "Try again"
+        }
+      },
+      {
+        "type": "assistant",
+        "timestamp": "2026-12-01T10:00:19.000Z",
+        "message": {
+          "role": "assistant",
+          "content": "Done."
+        }
+      },
+      {
+        "type": "user",
+        "timestamp": "2026-12-01T10:00:02.000Z",
+        "promptSource": "sdk",
+        "turnOrigin": "human",
+        "message": {
+          "role": "user",
+          "content": "Commit the working tree changes with a sensible message."
+        }
+      },
+      {
+        "type": "assistant",
+        "timestamp": "2026-12-01T10:00:20.000Z",
+        "message": {
+          "role": "assistant",
+          "content": "Done."
+        }
+      },
+      {
+        "type": "user",
+        "timestamp": "2026-12-01T10:00:03.000Z",
+        "promptSource": "sdk",
+        "message": {
+          "role": "user",
+          "content": "The dev server failed to start with the following error:\n\n```\nError: Port 5173 is already in use\n    at Server.onError (vite.js:45596:18)\n```\n\nFix, then call preview_start to start the server."
+        }
+      },
+      {
+        "type": "assistant",
+        "timestamp": "2026-12-01T10:00:21.000Z",
+        "message": {
+          "role": "assistant",
+          "content": "Done."
+        }
+      }
+    ],
+    "turns": [
+      {
+        "text": "Try again",
+        "origin": {
+          "kind": "app",
+          "name": "button"
+        }
+      },
+      {
+        "text": "Commit the working tree changes with a sensible message.",
+        "origin": {
+          "kind": "app",
+          "name": "button"
+        }
+      },
+      {
+        "text": "The dev server failed to start with the following error:\n\n```\nError: Port 5173 is already in use\n    at Server.onError (vite.js:45596:18)\n```\n\nFix, then call preview_start to start the server.",
+        "origin": {
+          "kind": "app",
+          "name": "button"
+        }
+      }
+    ]
+  },
+  {
+    "name": "the same words typed in the terminal, or with a word more, are the person's",
+    "lines": [
+      {
+        "type": "user",
+        "timestamp": "2026-12-01T10:00:04.000Z",
+        "promptSource": "typed",
+        "turnOrigin": "human",
+        "message": {
+          "role": "user",
+          "content": "Try again"
+        }
+      },
+      {
+        "type": "assistant",
+        "timestamp": "2026-12-01T10:00:22.000Z",
+        "message": {
+          "role": "assistant",
+          "content": "Done."
+        }
+      },
+      {
+        "type": "user",
+        "timestamp": "2026-12-01T10:00:05.000Z",
+        "promptSource": "sdk",
+        "turnOrigin": "human",
+        "message": {
+          "role": "user",
+          "content": "Try again, slower"
+        }
+      },
+      {
+        "type": "assistant",
+        "timestamp": "2026-12-01T10:00:23.000Z",
+        "message": {
+          "role": "assistant",
+          "content": "Done."
+        }
+      },
+      {
+        "type": "user",
+        "timestamp": "2026-12-01T10:00:06.000Z",
+        "promptSource": "sdk",
+        "turnOrigin": "human",
+        "message": {
+          "role": "user",
+          "content": "try again"
+        }
+      },
+      {
+        "type": "assistant",
+        "timestamp": "2026-12-01T10:00:24.000Z",
+        "message": {
+          "role": "assistant",
+          "content": "Done."
+        }
+      }
+    ],
+    "turns": [
+      {
+        "text": "Try again"
+      },
+      {
+        "text": "Try again, slower"
+      },
+      {
+        "text": "try again"
+      }
+    ]
+  },
+  {
+    "name": "the answer a message replies to is not the person's words",
+    "lines": [
+      {
+        "type": "user",
+        "timestamp": "2026-12-01T10:00:07.000Z",
+        "promptSource": "sdk",
+        "turnOrigin": "human",
+        "message": {
+          "role": "user",
+          "content": "<!-- reply -->\n> The tests pass.\n> Shall I commit?\n\nNo, wait for the review."
+        }
+      },
+      {
+        "type": "assistant",
+        "timestamp": "2026-12-01T10:00:25.000Z",
+        "message": {
+          "role": "assistant",
+          "content": "Done."
+        }
+      },
+      {
+        "type": "user",
+        "timestamp": "2026-12-01T10:00:08.000Z",
+        "promptSource": "sdk",
+        "turnOrigin": "human",
+        "message": {
+          "role": "user",
+          "content": "<!-- reply 1 -->\n> The first.\n\nYes.\n\n<!-- reply 2 -->\n> The second.\n\nNo."
+        }
+      },
+      {
+        "type": "assistant",
+        "timestamp": "2026-12-01T10:00:26.000Z",
+        "message": {
+          "role": "assistant",
+          "content": "Done."
+        }
+      },
+      {
+        "type": "user",
+        "timestamp": "2026-12-01T10:00:09.000Z",
+        "promptSource": "sdk",
+        "turnOrigin": "human",
+        "message": {
+          "role": "user",
+          "content": "<!-- reply -->\n> The log is below.\n\nHere:\n<pasted_content id=\"a1\">\n> quoted in the log\nline two\n</pasted_content id=\"a1\">"
+        }
+      },
+      {
+        "type": "assistant",
+        "timestamp": "2026-12-01T10:00:27.000Z",
+        "message": {
+          "role": "assistant",
+          "content": "Done."
+        }
+      }
+    ],
+    "turns": [
+      {
+        "text": "<!-- reply -->\n> The tests pass.\n> Shall I commit?\n\nNo, wait for the review.",
+        "pasted": [
+          [
+            0,
+            3
+          ]
+        ]
+      },
+      {
+        "text": "<!-- reply 1 -->\n> The first.\n\nYes.\n\n<!-- reply 2 -->\n> The second.\n\nNo.",
+        "pasted": [
+          [
+            0,
+            2
+          ],
+          [
+            5,
+            7
+          ]
+        ]
+      },
+      {
+        "text": "<!-- reply -->\n> The log is below.\n\nHere:\n> quoted in the log\nline two",
+        "pasted": [
+          [
+            0,
+            2
+          ],
+          [
+            4,
+            6
+          ]
+        ]
+      }
+    ]
+  },
+  {
+    "name": "a reply's mark typed in the terminal, or with no quote after it, marks nothing",
+    "lines": [
+      {
+        "type": "user",
+        "timestamp": "2026-12-01T10:00:10.000Z",
+        "promptSource": "typed",
+        "turnOrigin": "human",
+        "message": {
+          "role": "user",
+          "content": "<!-- reply -->\n> typed by hand\n\nSo?"
+        }
+      },
+      {
+        "type": "assistant",
+        "timestamp": "2026-12-01T10:00:28.000Z",
+        "message": {
+          "role": "assistant",
+          "content": "Done."
+        }
+      },
+      {
+        "type": "user",
+        "timestamp": "2026-12-01T10:00:11.000Z",
+        "promptSource": "sdk",
+        "turnOrigin": "human",
+        "message": {
+          "role": "user",
+          "content": "<!-- reply -->\nNo quote here."
+        }
+      },
+      {
+        "type": "assistant",
+        "timestamp": "2026-12-01T10:00:29.000Z",
+        "message": {
+          "role": "assistant",
+          "content": "Done."
+        }
+      },
+      {
+        "type": "user",
+        "timestamp": "2026-12-01T10:00:12.000Z",
+        "promptSource": "sdk",
+        "turnOrigin": "human",
+        "message": {
+          "role": "user",
+          "content": "> a quote of my own\n\nSee above."
+        }
+      },
+      {
+        "type": "assistant",
+        "timestamp": "2026-12-01T10:00:30.000Z",
+        "message": {
+          "role": "assistant",
+          "content": "Done."
+        }
+      }
+    ],
+    "turns": [
+      {
+        "text": "<!-- reply -->\n> typed by hand\n\nSo?"
+      },
+      {
+        "text": "<!-- reply -->\nNo quote here."
+      },
+      {
+        "text": "> a quote of my own\n\nSee above."
+      }
+    ]
+  },
+  {
+    "name": "the frame Codex Desktop puts around the person's words is not their text",
+    "lines": [
+      {
+        "type": "response_item",
+        "timestamp": "2026-12-01T10:00:13.000Z",
+        "payload": {
+          "type": "message",
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "# Files mentioned by the user:\n\n## receipt.blade.php: /home/you/shop/resources/views/mail/receipt.blade.php\n\n## My request for Codex:\nAdd the order number to the subject.\n"
+            }
+          ]
+        }
+      },
+      {
+        "type": "response_item",
+        "timestamp": "2026-12-01T10:00:31.000Z",
+        "payload": {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "Done."
+            }
+          ]
+        }
+      },
+      {
+        "type": "response_item",
+        "timestamp": "2026-12-01T10:00:14.000Z",
+        "payload": {
+          "type": "message",
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "\n<in-app-browser-context source=\"ambient-ui-state\">\nThis block is automatically supplied ambient UI state.\n# In app browser:\n- Current URL: http://127.0.0.1:8765/\n</in-app-browser-context>\n\n## My request:\nMake the header sticky.\n"
+            }
+          ]
+        }
+      },
+      {
+        "type": "response_item",
+        "timestamp": "2026-12-01T10:00:32.000Z",
+        "payload": {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "Done."
+            }
+          ]
+        }
+      },
+      {
+        "type": "response_item",
+        "timestamp": "2026-12-01T10:00:15.000Z",
+        "payload": {
+          "type": "message",
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "# Files mentioned by the user:\n\n## a.txt: /home/you/a.txt\n"
+            },
+            {
+              "type": "input_text",
+              "text": "# In app browser:\n- one tab\n"
+            },
+            {
+              "type": "input_text",
+              "text": "## My request:\nRead it.\n\n## My request:\nAnd this heading is mine."
+            }
+          ]
+        }
+      },
+      {
+        "type": "response_item",
+        "timestamp": "2026-12-01T10:00:33.000Z",
+        "payload": {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "Done."
+            }
+          ]
+        }
+      }
+    ],
+    "turns": [
+      {
+        "text": "Add the order number to the subject."
+      },
+      {
+        "text": "Make the header sticky."
+      },
+      {
+        "text": "And this heading is mine."
+      }
+    ]
+  },
+  {
+    "name": "a frame with no request in it, and such a heading in a message the person wrote, stay",
+    "lines": [
+      {
+        "type": "response_item",
+        "timestamp": "2026-12-01T10:00:16.000Z",
+        "payload": {
+          "type": "message",
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "# Files mentioned by the user:\n\n## a.txt: /home/you/a.txt"
+            }
+          ]
+        }
+      },
+      {
+        "type": "response_item",
+        "timestamp": "2026-12-01T10:00:34.000Z",
+        "payload": {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "Done."
+            }
+          ]
+        }
+      },
+      {
+        "type": "user",
+        "timestamp": "2026-12-01T10:00:17.000Z",
+        "promptSource": "sdk",
+        "turnOrigin": "human",
+        "message": {
+          "role": "user",
+          "content": "## My request:\nA heading I wrote."
+        }
+      },
+      {
+        "type": "assistant",
+        "timestamp": "2026-12-01T10:00:35.000Z",
+        "message": {
+          "role": "assistant",
+          "content": "Done."
+        }
+      },
+      {
+        "type": "response_item",
+        "timestamp": "2026-12-01T10:00:18.000Z",
+        "payload": {
+          "type": "message",
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "Why does the page say \"## My request:\" here?"
+            }
+          ]
+        }
+      },
+      {
+        "type": "response_item",
+        "timestamp": "2026-12-01T10:00:36.000Z",
+        "payload": {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "Done."
+            }
+          ]
+        }
+      }
+    ],
+    "turns": [
+      {
+        "text": "# Files mentioned by the user:\n\n## a.txt: /home/you/a.txt"
+      },
+      {
+        "text": "## My request:\nA heading I wrote."
+      },
+      {
+        "text": "Why does the page say \"## My request:\" here?"
+      }
+    ]
+  }
+]

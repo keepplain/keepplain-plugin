@@ -1,6 +1,6 @@
 // Generated from the site's resources/js/lib/transcriptTurns.ts by `npm run plugin:sync`. Do not edit here: change the site's
 // file and sync again. test/generated.test.mjs checks this hash of everything below, so an edit here fails the tests.
-// sha256:6d35ead934c9e9adfd09ceea2e9788f59cea8a6288ff09cb058059dbd05364c4
+// sha256:1b28f9341eac1d7644067e9fd71aa819a5d8deb27060439d95e1d9ba7386a4f4
 
 /**
  * The turns of a session, read in the browser for /transcript (docs/transcript-tool-brief.md): the page shows a session
@@ -21,14 +21,22 @@
  *    started this one):", origin {kind: 'session'} with no name or id, that label gone from the text);
  *  - <agent-message>, a subagent's report: {kind: 'subagent', id}, without the hand-back frame and the indent;
  *  - <side-sessions-event>, <ci-monitor-event> of the app: {kind: 'app', name: the tag};
- *  - <scheduled-task>: {kind: 'scheduled', name: the task's}.
+ *  - <scheduled-task>: {kind: 'scheduled', name: the task's};
+ *  - a button of the Claude app the person pressed (BUTTONS: the app sends its own words in their name, on a line with
+ *    no field to tell it by, so it is told by its text alone, whole): {kind: 'app', name: 'button'}. Not on a line Claude
+ *    Code says was typed (promptSource "typed": the terminal, where there are no buttons).
  * One line may carry several messages: a turn for each. Such a turn is never glued to another (mergeAdjacent). A line
  * marked isMeta is dropped as before unless it holds another session's message or a subagent's report. A line Claude
  * Code says the person typed (turnOrigin "human", promptSource "typed"; slimSession.ts keeps both) is the person's,
  * whatever it opens with. Absent origin: the person wrote it, as in every session before this rule.
  * What the person pasted (<pasted_content id>…</pasted_content id>) stays in their text, on lines of its own, without
- * the tags; pasted lists those lines. Only the person's prompts are prompts: isPrompt and transcriptStats in
- * transcriptHtml.ts leave out every turn with an origin; isMessage is another session's message. Words of the person,
+ * the tags; pasted lists those lines. So it lists the answer of the agent a message replies to, as the Claude app writes
+ * it before the person's words: the line "<!-- reply -->" ("<!-- reply 2 -->") and the lines opening with ">" right
+ * after it (REPLY; not on a line said to be typed). The frame Codex Desktop puts around the person's words is not in
+ * the text at all: a message that opens with "## My request:" ("## My request for Codex:"), or with one of its
+ * headings ("# Files mentioned by the user", …) and has that line further on, is what follows the last such line
+ * (unframed; not on a line Claude Code says the person wrote).
+ * Only the person's prompts are prompts: isPrompt and transcriptStats in transcriptHtml.ts leave out every turn with an origin; isMessage is another session's message. Words of the person,
  * for whatever reads them as such (a memory of their corrections), are the text of user turns without origin, less the
  * pasted lines. App\Services\Import\TurnParser reads the same (tests/Fixtures/slim/claude-code-origins.*).
  *
@@ -65,6 +73,17 @@ const ORIGIN_LEAD = /^Another Claude session sent a message:[ \t\r\n]*/;
 const ORIGIN_NOTES = ['This came from another Claude session', 'That "other Claude session"'];
 /** What a subagent's report opens with before the report itself, whose every line the app indents by two spaces. */
 const HAND_BACK = '[Subagent hand-back]';
+/**
+ * TurnParser::BUTTONS: what the Claude app sends in the person's name when they press a button of it ("Try again" under
+ * a failed answer, "Commit" in the changes pane, a preview server that did not start). The whole message, to the letter.
+ */
+const BUTTONS = [
+    /^Try again$/,
+    /^Commit the working tree changes with a sensible message\.$/,
+    /^The dev server failed to start with the following error:\n[\s\S]*\nFix, then call preview_start to start the server\.$/,
+];
+/** TurnParser::REPLY: the line the Claude app puts before the answer a message replies to, quoted on the lines after it. */
+const REPLY = /^<!-- reply(?: \d+)? -->$/;
 /** TurnParser::PASTE: text the person pasted into their message (the Claude app marks it so). */
 const PASTE = /<pasted_content id="([\w-]{1,64})">/g;
 /** Where a paste stands while the rest of the message is read: characters of the private use area, with its number. */
@@ -649,9 +668,14 @@ function spoken(who, input, line) {
     const pastes = [];
     let text = replaceBlocks(holdPastes(input, pastes), new RegExp(`<(${WRAPPERS})(?:\\s[^>]{0,2000})?>`, 'g'), () => '');
     // A line Claude Code says the person typed is theirs, whatever it opens with: they may have written such a block.
-    const others = line.turnOrigin === 'human' || line.promptSource === 'typed' ? null : origins(text);
+    const human = line.turnOrigin === 'human' || line.promptSource === 'typed';
+    const others = human ? null : origins(text);
     if (others)
         return others.map(({ origin, body }) => ({ text: body.replace(HELD, (_, n) => pastes[Number(n)]?.raw ?? ''), flags: [], origin }));
+    // A button of the app, pressed: the app's words, not the person's.
+    const button = line.promptSource === 'typed' ? '' : text.trim();
+    if (button !== '' && BUTTONS.some((b) => b.test(button)))
+        return [{ text: button, flags: [], origin: { kind: 'app', name: 'button' } }];
     // A slash command reads as it was typed: "/review the order scope".
     const name = /<command-name>([\s\S]*?)<\/command-name>/.exec(text);
     if (name) {
@@ -661,10 +685,53 @@ function spoken(who, input, line) {
         text = `${name[1]} ${args?.[1] ?? ''}`;
     }
     text = replaceBlocks(text, /<(bash-input)>/g, (body) => `! ${body}`).trim();
+    if (!human)
+        text = unframed(text);
     const pasted = [];
     if (pastes.length)
         text = putPastesBack(text, pastes, pasted);
+    if (line.promptSource !== 'typed')
+        quoted(text, pasted);
     return [{ text, flags: /^\[Request interrupted by user[^\]]*\]$/.test(text) ? ['interrupted'] : [], ...(pasted.length ? { pasted } : {}) }];
+}
+/**
+ * TurnParser::unframed: the person's words out of the frame Codex Desktop puts around them: after "## My request:" when
+ * the message opens with it (the browser's state before it is a block, gone by now), or after the last such line when it
+ * opens with a heading of the frame. A frame with no such line stays as it is.
+ */
+function unframed(text) {
+    const opens = CODEX_REQUEST.find((h) => text.startsWith(h));
+    if (opens)
+        return text.slice(opens.length).trim();
+    if (!CODEX_FRAMES.some((frame) => text.startsWith(frame)))
+        return text;
+    const [at, heading] = CODEX_REQUEST.map((h) => [text.lastIndexOf(h), h]).reduce((a, b) => (b[0] > a[0] ? b : a));
+    return at < 0 ? text : text.slice(at + heading.length).trim();
+}
+/**
+ * TurnParser::quoted: the answer a message replies to (REPLY and the lines opening with ">" right after it), added to
+ * pasted, kept in the order of the text. Not looked for inside a paste.
+ */
+function quoted(text, pasted) {
+    if (!text.includes('<!-- reply'))
+        return;
+    const lines = text.split('\n');
+    const inPaste = (i) => pasted.some(([from, to]) => i >= from && i < to);
+    let found = false;
+    for (let i = 0; i < lines.length; i++) {
+        if (inPaste(i) || !REPLY.test(lines[i].trim()))
+            continue;
+        let end = i + 1;
+        while (end < lines.length && !inPaste(end) && lines[end].startsWith('>'))
+            end++;
+        if (end === i + 1)
+            continue;
+        pasted.push([i, end]);
+        found = true;
+        i = end - 1;
+    }
+    if (found)
+        pasted.sort((a, b) => a[0] - b[0]);
 }
 /**
  * TurnParser::holdPastes: each <pasted_content id="…">…</pasted_content id="…"> (the closing tag names the same id) as

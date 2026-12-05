@@ -47,7 +47,7 @@ import { changesOf, commandFolders, commandWrites, gitPath, isShellCall, outside
 import { promptTitleOf } from './titles.mjs';
 import { snapshotDir, snapshotIntervals } from '../lib/snapshots.mjs';
 import { forgetTree, openTree, recordTree, treeFacts } from './tree-store.mjs';
-import { codexParent, linkSessions, readAppSessions, scratchpadOwner, StartCalls, startCursors, startedByUnnamed } from './children.mjs';
+import { codexParent, linkSessions, ranBy, readAppSessions, scratchpadOwner, StartCalls, startCursors, startedByUnnamed } from './children.mjs';
 import { agentOf, chainSubagents, countSubagents, readSubagentLines, slimmedSubagents, subagentFiles, subagentIds, subagentMessages } from '../lib/subagents.mjs';
 import { clearIndex, dbPath, failureKind, kindsOf, openStore, packJson, packTurns, schemaOf, SCHEMA, stillOurs, readThrough, runEnded, runStarted, unpackJson, unpackTurns, upgraded, upgradeOf } from './store.mjs';
 import { groupTasks, taskChoices } from './tasks.mjs';
@@ -698,7 +698,8 @@ export async function indexSession(db, s, { stat = statSync(s.path), titles = ne
     // Who started it, as its own file says (children.mjs; the link is made after the run, over the whole index): the
     // session it names as the one that ran it, a first message from a session it does not name, the start calls it made
     // with their turns, the subagents Claude Code kept beside it.
-    const launcher = read.launcher ?? (s.agent === 'claude-code' && read.program ? scratchpadOwner(cwd, s.id) : null);
+    const ran = s.agent === 'claude-code' ? (read.ranBy ?? (read.program ? scratchpadOwner(cwd, s.id) : null)) : null;
+    const launcher = read.launcher ?? ran;
     const launcherKind = read.launcher ? 'subagent' : launcher ? 'program' : null;
     const spawned = startedByUnnamed(read.turns) ? 1 : 0;
     const starts = startCursors(read.starts, read.turns);
@@ -940,6 +941,8 @@ export async function readSession({ agent, id, path }, { earlier = () => [], pri
     const runAnswers = [];
     let launcher = null;
     let program = null;
+    // The Claude Code session that ran this one as a program, when its file says so (children.mjs, ranBy).
+    let ranFrom = null;
     // A Claude Code session's subagents (lib/slim.mjs, SUBAGENTS): read as the plugin sends them, kept beside its turns
     // for the viewer and the search (store.mjs, subagents). Each Agent call keeps whose it is (.meta.json, read first).
     const links = agent === 'claude-code' ? new SubagentLinks() : null;
@@ -975,6 +978,7 @@ export async function readSession({ agent, id, path }, { earlier = () => [], pri
                 // Its own meta only: an earlier rollout of the thread (rolloutFiles) has its own thread's.
                 if (agent === 'codex' && d.payload?.id === id) launcher ??= codexParent(d.payload, id);
             }
+            if (agent === 'claude-code' && d.type === 'derived-from') ranFrom ??= ranBy(d, id);
             if (agent === 'claude-code' && typeof d.uuid === 'string') {
                 uuids.push(d.uuid);
                 stamps.push(typeof d.timestamp === 'string' ? d.timestamp : null);
@@ -1076,7 +1080,7 @@ export async function readSession({ agent, id, path }, { earlier = () => [], pri
         turns, title: shownTitle, cwd, branch, headStart, forkOf: forkOf === continues ? null : forkOf, continues, uuids, stamps,
         redacted: Object.values(found).reduce((n, c) => n + c, 0), homePaths: paths, usage, subUsage, subFiles, subagents,
         // A start a continuation copied was the earlier session's.
-        starts: startCalls.found.filter((x) => !x.uuid || !inherited.has(x.uuid)).map((x) => x.ref), launcher, program: Boolean(program),
+        starts: startCalls.found.filter((x) => !x.uuid || !inherited.has(x.uuid)).map((x) => x.ref), launcher, ranBy: ranFrom, program: Boolean(program),
         // The folders its changes' paths are from, by their root's name ('' the session's own): lib/places.mjs, foldersOf.
         folders: foldersOf({ ...ctx, cwd: ctx.cwd ?? cwd }),
     };
