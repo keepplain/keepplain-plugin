@@ -31,7 +31,8 @@
  *           (acceptSite on a record that is not a site rule), not_last (memory.unaccept after the person changed the
  *           record), unchanged (memory.edit with the same text), not_asked (tasks.decide: data {why, session}),
  *           not_answered (tasks.withdraw: data {why, session}), indexing
- *           (storage.clear of the index while an index run holds it: data {why, run}; clear once it is over)
+ *           (storage.clear of the index while an index run holds it: data {why, run}; clear once it is over), team
+ *           (rules.edit or rules.remove of a team's rule), not_rule (of a record that is no rule)
  *   -32006  the file cannot be blamed (blame.file); data: {why, file, lines?}
  *   -32007  the file changed on the disk since blame.file read it (blame.history: new 30.11.2026); data: {why: "changed",
  *           file}: ask blame.file again
@@ -1075,6 +1076,49 @@
  *   one went on): the block works as written, the person is not told when the team changes it. A repository
  *   not seen for 30 days is dropped from rules.json, and its entry with it. Of this site (the server's) only.
  *
+ * ── Rules: the person's rules, written by hand and in step with the site (new 5.12.2026; serve-rules.mjs) ───────────
+ * A rule is a record of the memory (kind procedure) and reaches sessions as records do: one for every session at each
+ * session's start, a stack's with the prompt it matters for, in a repository on that stack. Nothing here changes that.
+ * The person writes rules by hand whether or not they have an account. With sync on, the rules are also kept in step
+ * with the site's Your rules (rules-sync.mjs: one pass sends what was written, edited and removed here and brings what
+ * the site has). Sync on is no setting of its own: the person is signed in and "Get my rules from the site" is on
+ * (rules.status's on). A rule written first and sync turned on later goes to the site at the next pass, once.
+ * RuleView: {id (the record's: memory.get, memory.accept, memory.restore take it), version (the record's: what a
+ *   decision names), stack: "*" (every session) | slug | null (a team's rule of a stack this computer no longer knows),
+ *   label ("Everywhere", "Laravel"; null with stack null), symptom (what goes wrong), avoid (what to do instead), line
+ *   (the text a session gets: "<symptom without its last dot> — <avoid>"), from: "you" (written here, or the person's
+ *   own rule from the site) | "team", team: the team's name|null, origin: "hand" (written on this computer) | "site",
+ *   status: "active" | "waiting" (a rule from the site not accepted on this computer yet: memory.accept {id, version}
+ *   accepts it), editable (false for a team's rule: it changes by a proposal on the site), replaces: id|null (a waiting
+ *   rule that is the site's new text of a rule in force here: accepted, it takes that one's place; removed, the text
+ *   in force stays and is sent to the site over the new one), site: null (not on the site) | {id (the site's; null
+ *   when the site refused a rule it never had), state: "synced" | "pending" (a change made here is not sent yet) |
+ *   "refused" (the site did not take the text, or the stack is full there: the rule stays in force on this computer and
+ *   is not sent again until it is edited), reason: the site's words for a refusal|null}}.
+ * rules.list {} → {sync: {on, why: null | "not_signed_in" | "off", site: host, synced_at: ms|null (a number, not an ISO
+ *   string: when the last pass went through), error: null | {kind: "offline" | "unauthorized" | "rate_limited" |
+ *   "server", message}: how the last pass failed (null once one goes through, and while sync is off)}, rules:
+ *   [RuleView], stacks: [{value, label}], limit}. Reads the memory, never the network. rules: every rule waiting or in
+ *   force, the teams' too; removed ones are not listed; each stack's together, Everywhere first, in the order they were
+ *   made. stacks: what a rule may be for, the first {"*", "Everywhere"}: the last list the site gave, else the
+ *   program's own. limit: how many rules a stack may hold on the site (12 until it says).
+ * rules.sync {} → as rules.list, after one pass with the site; with sync off it asks nothing and answers as rules.list.
+ *   Never an error for the network or the site: sync.error says it. It waits for the site (each request up to 10 s; a
+ *   failed one ends the pass), and the requests after it wait with it: call it without holding the screen.
+ *
+ * Decisions (the person's; -32001 in an agent's environment; written to the record's history with way "app"). With
+ * sync on each one makes a pass at once, and answers when it is over; what could not be sent stays pending.
+ * rules.add {stack: "*" | one of stacks, symptom, avoid} → {rule: RuleView}. In force at once. -32602 with data
+ *   {fields: {stack | symptom | avoid: what is wrong}} (message: the first of them): symptom 3..200 characters, avoid
+ *   3..240, each brought to one line, no link, no secret, nothing that talks to the agent; a stack not in the list; a
+ *   rule with the same symptom on that stack (fields.symptom).
+ * rules.edit {id, version, symptom, avoid} → {rule: RuleView}. The text gets the record's next version; a rule in force
+ *   stays in force, a waiting one waits. -32003 when the record changed since; -32602 as rules.add; -32004 unchanged,
+ *   team, not_rule, or the status of a record archived or replaced.
+ * rules.remove {id, version} → {removed: true, id}. The record goes to the archive: memory.restore {id} is the undo.
+ *   With sync on the rule is deleted on the site; restored after that, it is sent again as a new rule at the next pass
+ *   (rules.sync). A waiting rule with replaces is only turned down (above). -32003, -32004 as rules.edit.
+ *
  * ── Notifications ────────────────────────────────────────────────────────────────────────────────────────────────────
  * index.progress {run: Run}: a run going on did more, at most twice a second; listing, then running with done of total.
  * index.finished {run: Run, index: IndexState|null}: the run is over: done, failed, stopped, or busy. Its sessions, tasks
@@ -1135,6 +1179,9 @@
  * The daily usage report goes to the site only with the person's consent, and giving it and taking it back
  * (usage.consent, usage.forget) are the person's decisions: an agent that switched them on would send what the person did
  * not agree to send. Counting (usage.count) and reading are not: they do nothing without the consent.
+ * Writing, rewriting and removing a rule (rules.add, rules.edit, rules.remove) are the person's as the memory's
+ * decisions are: a rule is a record in force. A pass with the site (rules.sync) is not: it sends what the person wrote
+ * and brings the site's rules to wait for them, which the agents' hooks do every hour.
  */
 import { existsSync, statSync } from 'node:fs';
 import { createInterface } from 'node:readline';
@@ -1154,6 +1201,7 @@ import { agentName, closeIndex, heldIndex, INDEX_METHODS, stopWatching } from '.
 import { askPricesWhileServing, pruneAtStart, STORAGE_METHODS, stopAskingPrices } from './serve-storage.mjs';
 import { BUILD_METHODS, buildsWhileServing, stopBuilds } from './serve-builds.mjs';
 import { BLAME_METHODS } from './serve-blame.mjs';
+import { rulesMethods } from './serve-rules.mjs';
 import { SETTINGS_METHODS } from './serve-settings.mjs';
 import { countMethod, noteApp, stopUsage, USAGE_METHODS, usageWhileServing } from './serve-usage.mjs';
 
@@ -1257,6 +1305,8 @@ function turnedDown(n, done, known) {
         case 'not_last': return new RpcError(-32004, `#${n} was changed after it was accepted, so the accept cannot be undone: take it back or archive it instead.`, { why: done.why, record });
         case 'unchanged': return new RpcError(-32004, `#${n} says that already.`, { why: done.why, record });
         case 'site': return new RpcError(-32004, `#${n} is a rule from the site: its area comes with it.`, { why: done.why, record });
+        case 'team': return new RpcError(-32004, `#${n} is a team's rule: it changes by a proposal on the site.`, { why: done.why, record });
+        case 'not_rule': return new RpcError(-32004, `#${n} is a record of the memory, not a rule: change it in Memory.`, { why: done.why, record });
         default: return new RpcError(-32004, `#${n} could not be changed (${done.why}).`, { why: done.why, record });
     }
 }
@@ -1572,6 +1622,9 @@ export const METHODS = {
 
     // Settings: the privacy check tried on a text, and the rules the site gave: serve-settings.mjs.
     ...SETTINGS_METHODS,
+
+    // The Rules section: the person's rules, by hand and in step with the site: serve-rules.mjs.
+    ...rulesMethods({ id, version, turnedDown, projects }),
 };
 
 /**

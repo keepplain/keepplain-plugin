@@ -1644,11 +1644,36 @@ async function teamRulesCheck() {
 /** What the SessionStart hook runs in the background when this repository's rules were not fetched for a while. */
 async function rulesFetch() {
     if (!token || !rulesOn(site)) return;
+    await ownRulesPass();
     try {
         const root = projectRoot(option('cwd') || process.cwd());
         await keepSiteRules(root, await fetchRules(site, root, (path, headers) => signedGet(path, headers, 5000)));
     } catch {
         // The next start tries again.
+    }
+}
+
+/**
+ * The rules the person wrote in the app, in step with the site (local/rules-sync.mjs: what was written, edited or
+ * removed here is sent, the site's own rules come to wait), before the fetch for the repository, which then finds the
+ * site as the pass left it. Only where there is a memory already (without one nothing was written here, and the fetch
+ * brings the site's rules itself), when something waits to be sent or an hour has passed, and never in the way of the
+ * fetch: what fails is kept for the app to show and tried at the next one.
+ */
+async function ownRulesPass() {
+    if (!globalThis.Bun) return;
+    try {
+        const { memoryPath, openMemory } = await import('./local/memory-store.mjs');
+        if (!existsSync(memoryPath(credentialsHome()))) return;
+        const { passDue, syncRules } = await import('./local/rules-sync.mjs');
+        const db = await openMemory(memoryPath(credentialsHome()));
+        try {
+            if (passDue(db, site)) await syncRules(db, { site, token, account: savedUsername(site), version: VERSION, timeout: 5000 });
+        } finally {
+            db.close();
+        }
+    } catch {
+        // The next fetch tries again.
     }
 }
 

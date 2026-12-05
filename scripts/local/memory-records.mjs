@@ -65,7 +65,7 @@ export function sessionProblem(session) {
     return null;
 }
 const SLUG = /^[a-z0-9][a-z0-9-]{0,39}$/;
-const textKey = (text) => createHash('sha256').update(String(text).toLowerCase().replace(/\s+/gu, ' ').trim(), 'utf8').digest('hex');
+export const textKey = (text) => createHash('sha256').update(String(text).toLowerCase().replace(/\s+/gu, ' ').trim(), 'utf8').digest('hex');
 const iso = (ms) => (ms ? new Date(ms).toISOString() : null);
 
 /** A record in one line, as a person and an agent read it. */

@@ -62,8 +62,12 @@ const NAMES = { text: 'The text', reason: 'The reason', quote: 'The quote' };
 /**
  * One field of a record as it may be kept: {ok: true, value} or {ok: false, why}. $newScan makes a PrivacyScan
  * (lib/privacy-settings.mjs, privacyScan), one per field: a scan counts what it found; $field is text, reason or quote.
+ * $named true (a rule of the Rules section, rules-sync.mjs): a program named after "run" is let through. A rule says
+ * what to do instead, often by the command's name ("Run composer audit before a release" is one the site has), and the
+ * site takes such a rule; what only a command line holds (a pipe into a shell, rm -rf), the links, the text that talks
+ * to the agent and the secrets are refused as in any record.
  */
-export function checkField(field, input, newScan) {
+export function checkField(field, input, newScan, { named = false } = {}) {
     const name = NAMES[field];
     const value = String(input ?? '').replace(HIDDEN, '').replace(/\r\n?/g, '\n').replace(/[ \t]+/g, ' ').replace(/\n{2,}/g, '\n').trim();
     if (!value) return { ok: false, why: `${name} is empty.` };
@@ -75,7 +79,7 @@ export function checkField(field, input, newScan) {
     if (field === 'quote') return { ok: true, value: scan.text(value) };
 
     if (LINKS.some((p) => p.test(value))) return { ok: false, why: `${name} holds a link. A record of the memory holds none: say what it is about in words.` };
-    if (toldToRun(value) || COMMANDS.some((p) => p.test(value))) return { ok: false, why: `${name} tells its reader to run a command. A record says what is so and why, not what to execute.` };
+    if ((!named && toldToRun(value)) || COMMANDS.some((p) => p.test(value))) return { ok: false, why: `${name} tells its reader to run a command. A record says what is so and why, not what to execute.` };
     if (flags(value).length || ADDRESSES.some((p) => p.test(value))) return { ok: false, why: `${name} reads as an instruction to the agent rather than a record about the project.` };
 
     const kept = scan.text(value);

@@ -25,6 +25,9 @@
  *   task_choices     the person's answer where the grouping into tasks was unsure (tasks.mjs): this session is, or is not,
  *                    part of that task. Not a record of the memory, but a person's decision the index cannot read back
  *                    from the agents' files, so it lives here and outlives a rebuild of the index.
+ *   rules            what a rule of the app's Rules section has beside its record (rules-sync.mjs): its two halves, the
+ *                    site's revision, what is still to be sent to the site
+ *   rules_sites      the last pass with a site: when, how it failed, the stacks and the limit the site gave
  */
 import { mkdirSync, realpathSync } from 'node:fs';
 import { dirname, join, resolve, win32 } from 'node:path';
@@ -179,6 +182,35 @@ alter table memory_events add column agent text;
     // Null: counted in none known, bound again at the next index run.
     `
 alter table memory_evidence add column turn_indexed_at integer;
+`,
+    // The app's Rules section (rules-sync.mjs): a rule is a record of the memory, and what the record itself has no
+    // place for is kept beside it. rules: the two halves of its text (the record's text is their one line), the text
+    // of the record this row describes (another text there: someone changed the record past this row), where it was
+    // made (hand: on this computer; site), the site's revision of its text, what is still to be sent to the site (add,
+    // edit, remove) and why the site refused it, and the site and account its site id belongs to. rules_sites: when
+    // the rules were last brought in step with a site, how the last try failed, and the stacks and the limit it gave.
+    `
+create table rules (
+    memory integer primary key references memories(id) on delete cascade,
+    origin text not null default 'hand',
+    symptom text not null,
+    avoid text not null,
+    text text not null,
+    revision integer,
+    pending text,
+    refused text,
+    account text,
+    updated_at integer not null
+);
+create table rules_sites (
+    site text primary key,
+    synced_at integer,
+    asked_at integer,
+    retry_at integer,
+    error text,
+    stacks text,
+    stack_limit integer
+);
 `,
 ];
 
