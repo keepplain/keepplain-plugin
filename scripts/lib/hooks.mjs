@@ -35,6 +35,8 @@
  *                  Bun: the accepted records this prompt is about, the site's rules among them, as additionalContext
  *                  (memoryAtPrompt), matched here so the prompt never leaves the computer; and when the prompt asks
  *                  where code came from, one line sending the agent to search_my_work after git (lib/provenance.mjs).
+ *                  When the folder's stacks or GitHub owner changed since the last ask, the site's rules are fetched
+ *                  in the background, as at the start (rulesAtPrompt).
  *
  * Git snapshots (lib/snapshots.mjs) are every agent's but Codex's: at the start, at each prompt and after each answer.
  */
@@ -62,7 +64,7 @@ import { capGitTime, deferStopping } from './programs.mjs';
 /** The longest one git command may take in a hook (runHook). */
 export const HOOK_GIT_MS = 1000;
 import { sweepPrepared } from './prepared.mjs';
-import { repositoryFacts, rulesFetchDue, rulesOn, siteRuleCount } from './rules.mjs';
+import { noteFetchStarted, repositoryFacts, rulesFetchDue, rulesOn, siteRuleCount } from './rules.mjs';
 import { rulesCheckDue, rulesNotice, teamRuleUses } from './team-rules.mjs';
 import { shareCheckDue, takeNotices } from './share.mjs';
 import { keepUnsaid, pruneUnsaid, showsMessages, takeUnsaid, unsaidContext } from './unsaid.mjs';
@@ -385,12 +387,24 @@ function teamRulesAtStart({ event, agent, site, agentArgs }) {
  * home folder or a scratch one, would only bring the rules for every session, which any repository's fetch brings too
  * and the memory keeps for every session.
  */
-function rulesAtStart({ event, site, agentArgs }) {
+function rulesAtStart({ event, site, agentArgs }, { changed = false } = {}) {
     if (!event.cwd || !signedIn(site) || !rulesOn(site)) return;
     const root = projectRoot(event.cwd);
     const facts = repositoryFacts(root);
     if (!repositoryOnDisk(root) && !facts.stacks.length) return;
-    if (rulesFetchDue(site, root, facts)) inBackground(['rules-fetch', `--cwd=${root}`, ...agentArgs]);
+    if (!rulesFetchDue(site, root, facts, undefined, undefined, { changed })) return;
+    noteFetchStarted(site, root, facts);
+    inBackground(['rules-fetch', `--cwd=${root}`, ...agentArgs]);
+}
+
+/**
+ * The same fetch at a prompt, only when the folder's stacks or owner changed since the last one (changed 5.12.2026): a
+ * session started in an empty folder that then got its composer.json or package.json, or its GitHub remote, has the
+ * site asked about them now, not at the next session's start. The rules still come as candidates the person accepts;
+ * the hourly ask stays the start's.
+ */
+function rulesAtPrompt(context) {
+    rulesAtStart(context, { changed: true });
 }
 
 /**
@@ -468,6 +482,11 @@ async function memoryAtPrompt({ event, agent, id }) {
  * what the start would, for the versions whose sessionStart does not run.
  */
 async function prompt({ event, agent, site, id, agentArgs }) {
+    try {
+        rulesAtPrompt({ event, site, agentArgs });
+    } catch {
+        // A rules file or folder that cannot be read: the prompt goes on, the next one tries again.
+    }
     if (agent !== 'cursor') {
         // Since M2 a prompt's rules come only from the memory store (triggered records, matched here), for a memory agent
         // where the store serves. The other agents, and Node where there is no store, get none (the owner's decision).

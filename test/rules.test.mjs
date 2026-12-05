@@ -336,6 +336,37 @@ test('asked only where rules apply: a git repository or a folder with a stack, n
     await waitFor(() => requests.length === 2);
 });
 
+test('a stack added during a session is asked about at its next prompt, once; a prompt with nothing changed asks nothing (5.12.2026)', async () => {
+    // A session in a git repository with no stack yet: the start asks for the rules for every session.
+    rmSync(join(repo, 'composer.json'));
+    await startHook(signedIn);
+    await waitFor(() => entry()?.checked_at > 0);
+    assert.equal(new URL(requests[0].url, 'http://x').searchParams.get('stacks'), '');
+    // Prompts with nothing changed: no ask, the hourly one is the start's, even when an hour has passed.
+    const old = state();
+    for (const e of Object.values(old.repos)) e.checked_at = 1;
+    writeFileSync(join(home, 'ct', 'rules.json'), JSON.stringify(old));
+    await promptHook('fix the login form', signedIn);
+    await new Promise((r) => setTimeout(r, 400));
+    assert.equal(requests.length, 1, 'nothing changed: the prompt asks nothing');
+
+    // The session writes a composer.json: the next prompt asks about Laravel now, and the one right after does not again.
+    writeFileSync(join(repo, 'composer.json'), JSON.stringify({ require: { 'laravel/framework': '^12.0' } }));
+    await promptHook('add a migration', signedIn);
+    await promptHook('and run it', signedIn);
+    await waitFor(() => entry()?.facts?.stacks?.includes('laravel'));
+    await new Promise((r) => setTimeout(r, 400));
+    assert.equal(requests.length, 2, 'one ask for the new stack');
+    assert.equal(new URL(requests[1].url, 'http://x').searchParams.get('stacks'), 'laravel,php');
+    assert.equal(Object.keys(state().pending ?? {}).length, 0, 'the answer clears the started mark');
+
+    // Off on this computer: a prompt asks nothing, whatever changed.
+    writeFileSync(join(repo, 'package.json'), JSON.stringify({ dependencies: { vue: '^3' } }));
+    await promptHook('style it', { ...signedIn, KEEPPLAIN_RULES: '0' });
+    await new Promise((r) => setTimeout(r, 400));
+    assert.equal(requests.length, 2);
+});
+
 test('the line for the person names each stack and whose rules', () => {
     assert.equal(summary({ rules: 1, team: null, sections: [{ scope: 'personal', label: 'Go', rules: 1 }] }), 'KeepPlain added 1 rule to this session: Go (1 yours)');
 });

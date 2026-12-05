@@ -13,7 +13,9 @@
  *
  * The SessionStart hook never goes to the network: it reads what the last fetch kept (~/.keepplain/rules.json) and,
  * when that is over FETCH_EVERY_MS old or the repository's stacks changed, starts `keepplain rules-fetch` in the
- * background. A change on the site reaches the next session after that. `keepplain rules off` (or
+ * background. A change on the site reaches the next session after that. The prompt hook starts it too, only when the
+ * stacks or the owner changed since the last fetch (changed 5.12.2026: a stack the session itself added, a composer.json
+ * written in an empty folder, waited for the next session's start to be asked about). `keepplain rules off` (or
  * KEEPPLAIN_RULES=0) stops it on this computer.
  *
  * First the task, then the rules for it (stage 41). The start of a session gets only the rules for every session
@@ -39,6 +41,12 @@ export const RETRY_MS = 60 * 60 * 1000;
 /** Repositories not seen for this long are dropped from the file. */
 const FORGET_MS = 30 * 24 * 60 * 60 * 1000;
 
+/**
+ * A fetch a hook started and that has not answered yet: within this long the same facts are not asked again, so the
+ * start and the prompt right after it, or two quick prompts, start one fetch, not two.
+ */
+export const PENDING_MS = 2 * 60 * 1000;
+
 const stateFile = (dir) => join(dir, 'rules.json');
 const givenFile = (dir) => join(dir, 'rules-given.json');
 
@@ -54,9 +62,9 @@ const repoKey = (site, root) => `${siteKey(site)}|${pathKey(root)}`;
 export function readRulesFile(dir = home()) {
     try {
         const state = JSON.parse(readFileSync(stateFile(dir), 'utf8'));
-        return state && typeof state === 'object' ? { off: state.off ?? {}, repos: state.repos ?? {}, failed: state.failed ?? {} } : { off: {}, repos: {}, failed: {} };
+        return state && typeof state === 'object' ? { off: state.off ?? {}, repos: state.repos ?? {}, failed: state.failed ?? {}, pending: state.pending ?? {} } : { off: {}, repos: {}, failed: {}, pending: {} };
     } catch {
-        return { off: {}, repos: {}, failed: {} };
+        return { off: {}, repos: {}, failed: {}, pending: {} };
     }
 }
 
@@ -66,6 +74,9 @@ function writeRulesFile(state, dir, now = Date.now()) {
     }
     for (const [key, at] of Object.entries(state.failed ?? {})) {
         if (!(now - at < RETRY_MS)) delete state.failed[key];
+    }
+    for (const [key, p] of Object.entries(state.pending ?? {})) {
+        if (!(now - (p?.at ?? 0) < PENDING_MS)) delete state.pending[key];
     }
     writePrivate(stateFile(dir), JSON.stringify(state, null, 2) + '\n');
 }
@@ -128,20 +139,33 @@ export function siteRuleCount(site, root, dir = home()) {
 /**
  * Whether to fetch again: never fetched, over FETCH_EVERY_MS ago, or the repository's stacks or owner changed. A
  * repository without a stack the plugin knows is asked too: rules for every session (Everywhere) need none.
+ * $changed (the prompt hook): only when never fetched or the facts changed, the hourly ask is the start's. Not while a
+ * fetch of the same facts that a hook started is under way (noteFetchStarted).
  */
-export function rulesFetchDue(site, root, facts = repositoryFacts(root), dir = home(), now = Date.now()) {
+export function rulesFetchDue(site, root, facts = repositoryFacts(root), dir = home(), now = Date.now(), { changed = false } = {}) {
     const state = readRulesFile(dir);
-    const failed = state.failed[repoKey(site, root)];
+    const key = repoKey(site, root);
+    const failed = state.failed[key];
     if (failed && now - failed < RETRY_MS) return false;
-    const entry = state.repos[repoKey(site, root)] ?? null;
+    const pending = state.pending[key];
+    if (pending && now - (pending.at ?? 0) < PENDING_MS && sameFacts(pending.facts, facts)) return false;
+    const entry = state.repos[key] ?? null;
 
-    return !entry || now - (entry.checked_at ?? 0) >= FETCH_EVERY_MS || !sameFacts(entry.facts, facts);
+    return !entry || (!changed && now - (entry.checked_at ?? 0) >= FETCH_EVERY_MS) || !sameFacts(entry.facts, facts);
+}
+
+/** Notes that a hook started a fetch of $facts for $root: rulesFetchDue does not start another for PENDING_MS. */
+export function noteFetchStarted(site, root, facts, dir = home(), now = Date.now()) {
+    const state = readRulesFile(dir);
+    state.pending[repoKey(site, root)] = { at: now, facts };
+    writeRulesFile(state, dir, now);
 }
 
 /** Notes a fetch for $root that failed: rulesFetchDue waits RETRY_MS before the next. */
 function noteFailed(site, root, dir, now) {
     const state = readRulesFile(dir);
     state.failed[repoKey(site, root)] = now;
+    delete state.pending[repoKey(site, root)];
     writeRulesFile(state, dir, now);
 }
 
@@ -293,6 +317,7 @@ export async function fetchRules(site, root, get, dir = home(), now = Date.now()
     }
     const state = readRulesFile(dir);
     delete state.failed[key];
+    delete state.pending[key];
     state.repos[key] = { ...entry, seen_at: now };
     writeRulesFile(state, dir, now);
 
