@@ -972,6 +972,12 @@ test('help lists the commands one a line, each with what it does', async () => {
     // The account is optional (3.12.2026): the sign-in is said to be for what goes to the site, not a first step.
     assert.ok(lines.some((l) => /^  login +sign in through the browser: for sending sessions to the site and your rules from it \(the rest works without\)$/.test(l)), r.out);
     assert.ok(lines.some((l) => /^  auto \[on\|team\|push\|off\] +\S/.test(l)), r.out);
+    // What works without an account comes first, in the order a newcomer runs it, and the sign-in after all of it.
+    const at = (name) => lines.findIndex((l) => l.startsWith(`  ${name} `));
+    const firsts = ['enable', 'index on', 'search <words>', 'sessions', 'blame <file>', 'limits'].map(at);
+    assert.ok(firsts.every((i, k) => i > 0 && (k === 0 || i > firsts[k - 1])), r.out);
+    assert.ok(at('login') > Math.max(...firsts) && at('login') > at('memory review'), r.out);
+    assert.doesNotMatch(r.out, /connect Claude Code and Codex/);
     const unknown = await cli(['frobnicate']);
     assert.equal(unknown.ok, false);
     assert.match(unknown.out, /Unknown command "frobnicate"\.\nUsage: keepplain <command>/);

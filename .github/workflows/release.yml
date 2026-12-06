@@ -85,7 +85,16 @@ jobs:
             echo 'irm https://keepplain.com/install.ps1 | iex          # Windows, in PowerShell'
             echo '```'
             echo
-            echo 'Then `keepplain login` and `keepplain enable`. Already installed: `keepplain update`. From inside the agent: https://keepplain.com/plugins#from-the-agent'
+            echo 'Then, no account needed:'
+            echo
+            echo '```'
+            echo 'keepplain enable           # connect your agents'
+            echo 'keepplain index on         # keep an index of your sessions on this computer'
+            echo 'keepplain index            # read the sessions that are here already'
+            echo 'keepplain search <words>   # find a session by its words, every agent at once'
+            echo '```'
+            echo
+            echo '`keepplain login` is optional: for sending sessions to keepplain.com. Already installed: `keepplain update`. From inside the agent: https://keepplain.com/plugins#from-the-agent'
           } > notes.md
           cat notes.md
           # A tag moved to a fixed commit finds its release already there: that release gets the new files and notes. A

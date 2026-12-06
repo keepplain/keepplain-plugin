@@ -193,6 +193,18 @@ const powershellWord = (word) => (PLAIN.test(word) ? word : `'${word.replace(/'/
 const shellWord = (word) => (PLAIN.test(word) && !word.includes('\\') ? word : `'${word.replace(/'/g, `'\\''`)}'`);
 
 /**
+ * A command line ($argv, its words as they are) as a person types it in the terminal of $platform: on Windows a
+ * PowerShell line (a program with spaces in its path after &), elsewhere a POSIX shell's. `keepplain search` prints
+ * the line that resumes a session this way.
+ */
+export function commandText(argv, platform = process.platform) {
+    const [program, ...words] = argv;
+    if (platform === 'win32') return [PLAIN.test(program) ? program : `& ${powershellWord(program)}`, ...words.map(powershellWord)].join(' ');
+
+    return [program, ...words].map(shellWord).join(' ');
+}
+
+/**
  * The shell line that starts the target with the brief as its first message, from its start line (handoffTargets):
  * the program by its full path, so one that is not in PATH (the copy the Claude or the Codex desktop app keeps, the
  * Cursor CLI where its installer put it) starts as well. Null for a target with no start line: no command is printed

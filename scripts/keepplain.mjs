@@ -49,6 +49,9 @@
  *   keepplain update [version]                the single file only: replaces itself with the latest release (lib/update.mjs)
  *   keepplain sessions [--limit=N]            the Claude Code, Codex, Cursor and Pi sessions of this folder, newest first (lib/sessions.mjs)
  *     --all [--days=N]                            every folder's, changed in the last 30 days, each with its project
+ *   keepplain search <words> [--here]         the person's sessions found by their words in the local index, the app's
+ *     --limit=N --cursor=N                        search (serve's search.query: local/search-cli.mjs): where the words are
+ *                                                 and how to open each session; --json the answer as the app gets it
  *   keepplain blame <file> [-L <from>,<to>]   git blame of a file with the agent session behind each line (lib/blame.mjs):
  *     --rev=<commit> -w --color=auto|always|never  the commits go to the site, the code never; --json for the desktop app;
  *                                                 with the local index on, the agent's edit behind each line and the
@@ -77,8 +80,10 @@
  *   keepplain share auto [on|off]             attach published Builds to their pull requests by itself: the site's
  *                                                 setting (Settings → GitHub), run by the SessionStart hook
  *   keepplain share-auto --cwd=<repository>   what the SessionStart hook runs in the background for that
- *   keepplain enable | disable | status       connects Claude Code and Codex to this keepplain through their plugin
- *                                                 systems, takes that off again, says how things are (lib/enable.mjs)
+ *   keepplain enable | disable | status       sets this keepplain up in the agents on this computer (Claude Code, Codex
+ *                                                 and Pi through their plugin systems, Cursor, Antigravity and the readers'
+ *                                                 agents as files of their own), takes that off again, says how things are
+ *                                                 (lib/enable.mjs)
  *     --yes  --agent=claude-code,codex  --auto=off|on|team|push  --mcp=remove|keep
  *     --import-past | --no-import-past  --import-days=N   the one-time import of past sessions (asked in a terminal)
  *     --git-hooks | --no-git-hooks | --no-trailers   this repository's git hooks (lib/githooks.mjs)
@@ -261,6 +266,7 @@ try {
     else if (command === 'version' || args.includes('--version')) console.log(`keepplain ${VERSION}`);
     else if (command === 'update') await (await import('./lib/update.mjs')).update(argId, { check: args.includes('--check') });
     else if (command === 'sessions') await sessions();
+    else if (command === 'search') await (await import('./local/search-cli.mjs')).main(args.slice(args.indexOf('search') + 1), { home: credentialsHome(), json: JSON_OUT, Failure, emit });
     else if (command === 'blame') await blame();
     else if (command === 'index') await (await import('./local/cli.mjs')).main(args.slice(args.indexOf('index') + 1), { json: JSON_OUT, Failure, site, version: VERSION });
     else if (command === 'memory') await (await import('./local/memory-cli.mjs')).main(args.slice(args.indexOf('memory') + 1), { json: JSON_OUT, Failure, interactive: TERMINAL });
@@ -301,17 +307,37 @@ try {
 
 /** `keepplain help`: the commands a person runs, one a line; the ones hooks run are left out. */
 function help() {
-    const commands = [
-        ['login', 'sign in through the browser: for sending sessions to the site and your rules from it (the rest works without)'],
-        ['enable', 'connect Claude Code and Codex to KeepPlain'],
-        ['import-past', 'import your sessions of the last 30 days to your private drafts, once'],
-        ['disable', 'take that off again'],
-        ['status', 'how things are: sign-in, agents, auto mode'],
+    // What works on this computer without an account first (the account is optional since 2.12.2026); what goes to
+    // the site, and needs the sign-in, below it.
+    const local = [
+        ['enable', 'set KeepPlain up in the agents on this computer (Claude Code, Codex, Cursor, Pi and others): with the index on they keep it up to date, and they can search your past work'],
+        ['index on', 'let the agents keep the index of your sessions up to date'],
+        ['index [status|pending|off] [--rebuild]', "build the local index of this computer's sessions now, see it, or stop keeping it"],
+        ['search <words> [--here]', 'find your sessions by their words, every agent at once: where the words are and how to open each; --here: this project only'],
         ['sessions [--limit=N] [--all]', "this folder's sessions, newest first; --all: every folder's"],
-        ['build [number|session-id]', 'preview a session, ask, then send it as a draft'],
         ['blame <file> [-L <from>,<to>]', 'git blame with the agent session behind each line'],
         ['blame --open <file>[:line[-line]] [--print]', 'open the KeepPlain app on that file and lines (for an editor); --print: say what would open'],
         ['limits install|status|fit|share|uninstall', "what your Claude plan's usage limits are made of, measured here"],
+        ['memory [list|confirm <number>]', 'what the agents remember of this project: the records waiting for your decision and in force; confirm asks at the keyboard'],
+        ['memory review', 'the records the agents proposed, one at a time: keep, drop or skip, asked at the keyboard'],
+        ['memory chat [on|off]', 'have an agent name each record as it proposes it, for your "keep N" in its chat (off by default: agents propose silently, and what waits is listed at the start of a session and in memory review)'],
+        ['handoff [agent] [--open]', "a brief of this session for another agent here: in the clipboard and a file, with the command to start it"],
+        ['handoff on|off|<percent>', 'the offer to continue elsewhere when a limit passes the percent (90 by default)'],
+        ['privacy [check --stdin]', 'the words hidden in every session; check shows what the check hides in a text'],
+        ['status', 'how things are: agents, index, sign-in, auto mode'],
+        ['disable', 'take what enable set up off again'],
+        ['mcp', 'the MCP server of this computer: work memory from the local index, the library from the site (stdio)'],
+        ['serve --stdio', 'what the KeepPlain app reads your memory, sessions and tasks through (JSON-RPC on stdin and stdout); the app starts it'],
+        ['update [version]', 'update to the latest release (the installed keepplain only)'],
+        ['version', 'the version of keepplain'],
+        ['help', 'this list'],
+    ];
+    const account = [
+        ['login', 'sign in through the browser: for sending sessions to the site and your rules from it (the rest works without)'],
+        ['whoami', 'the account this computer is signed in to'],
+        ['logout', 'forget the sign-in on this computer'],
+        ['import-past', 'import your sessions of the last 30 days to your private drafts, once'],
+        ['build [number|session-id]', 'preview a session, ask, then send it as a draft'],
         ['use <build> [--as=skill|rule|prompt]', "a published Build's playbook for this repository"],
         ['use --team=<team> --stack=<stack>', "a team's rules for a stack"],
         ['rules [on|off] [--refresh]', 'the rules the site has for this repository, which wait in the memory for you to accept them; off stops asking the site on this computer'],
@@ -322,26 +348,19 @@ function help() {
         ['discard [session-id]', 'delete what preview prepared'],
         ['auto [on|team|push|off]', 'send sessions by themselves, or stop'],
         ['auto session [on|off] <session-id>', 'the same for one session'],
-        ['whoami', 'the account this computer is signed in to'],
-        ['logout', 'forget the sign-in on this computer'],
         ['nudge [on|off]', 'the suggestion to share a session that used the library'],
-        ['mcp', 'the MCP server of this computer: work memory from the local index, the library from the site (stdio)'],
-        ['serve --stdio', 'what the KeepPlain app reads your memory, sessions and tasks through (JSON-RPC on stdin and stdout); the app starts it'],
-        ['memory [list|confirm <number>]', 'what the agents remember of this project: the records waiting for your decision and in force; confirm asks at the keyboard'],
-        ['memory review', 'the records the agents proposed, one at a time: keep, drop or skip, asked at the keyboard'],
-        ['memory chat [on|off]', 'have an agent name each record as it proposes it, for your "keep N" in its chat (off by default: agents propose silently, and what waits is listed at the start of a session and in memory review)'],
-        ['index [status|pending|on|off] [--rebuild]', "the local index of this computer's sessions: build it, see it, or let the agents keep it up to date"],
         ['usage [show|on|off|forget]', 'a short daily report of how KeepPlain is used, only if you turn it on, signed in (asked at the keyboard): show says exactly what goes, forget also asks the site to delete what was sent'],
-        ['handoff [agent] [--open]', "a brief of this session for another agent here: in the clipboard and a file, with the command to start it"],
-        ['handoff on|off|<percent>', 'the offer to continue elsewhere when a limit passes the percent (90 by default)'],
-        ['privacy [check --stdin]', 'the words hidden in every session; check shows what the check hides in a text'],
-        ['update [version]', 'update to the latest release (the installed keepplain only)'],
-        ['version', 'the version of keepplain'],
-        ['help', 'this list'],
     ];
-    const width = Math.max(...commands.map(([c]) => c.length));
+    const width = Math.max(...[...local, ...account].map(([c]) => c.length));
+    const lines = (list) => list.map(([c, what]) => `  ${c.padEnd(width)}  ${what}`);
 
-    return ['Usage: keepplain <command> [--site=URL] [--agent=codex] [--json]', ...commands.map(([c, what]) => `  ${c.padEnd(width)}  ${what}`)].join('\n');
+    return [
+        'Usage: keepplain <command> [--site=URL] [--agent=codex] [--json]',
+        'On this computer, no account needed (start with enable, index on, index, then search):',
+        ...lines(local),
+        `With a KeepPlain account (${site.replace(/^https?:\/\//, '')}): sending sessions, teams, rules from the site:`,
+        ...lines(account),
+    ].join('\n');
 }
 
 /** The options of enable and disable. */
