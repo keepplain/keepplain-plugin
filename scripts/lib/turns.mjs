@@ -1,6 +1,6 @@
 // Generated from the site's resources/js/lib/transcriptTurns.ts by `npm run plugin:sync`. Do not edit here: change the site's
 // file and sync again. test/generated.test.mjs checks this hash of everything below, so an edit here fails the tests.
-// sha256:1b28f9341eac1d7644067e9fd71aa819a5d8deb27060439d95e1d9ba7386a4f4
+// sha256:a7dffce8db7eb1ab290c688acc6851eaba0fca09ea1b4c0272ec246d84d82738
 
 /**
  * The turns of a session, read in the browser for /transcript (docs/transcript-tool-brief.md): the page shows a session
@@ -578,10 +578,11 @@ function lineTurns(object) {
         ];
     }
     if (type === 'function_call_output' || type === 'custom_tool_call_output') {
-        // Slimmed files carry exit_code next to the cut output.
-        const code = payload.exit_code;
+        // Slimmed files carry exit_code next to the cut output; a shell call's answer kept as JSON has it inside.
+        const shell = shellAnswer(payload.output);
+        const code = payload.exit_code ?? shell?.code;
         const of = callIdOf(payload.call_id);
-        return [{ role: 'tool', text: stringify(payload.output ?? ''), at, flags: typeof code === 'number' && code !== 0 ? ['tool_error'] : [], reply: true, ...(of ? { of } : {}) }];
+        return [{ role: 'tool', text: shell ? shell.output : stringify(payload.output ?? ''), at, flags: typeof code === 'number' && code !== 0 ? ['tool_error'] : [], reply: true, ...(of ? { of } : {}) }];
     }
     // OpenAI chat messages that did not go through slimming: the calls ride on the assistant's message, each answered
     // by a role "tool" message.
@@ -885,6 +886,27 @@ function replaceBlocks(input, open, replace) {
         from = open.lastIndex = end + close.length;
     }
     return out + input.slice(from);
+}
+/**
+ * TurnParser::shellAnswer: a Codex shell call's answer as its older rollouts keep it, a JSON text
+ * {"output": "<what the command printed>", "metadata": {"exit_code": n, "duration_seconds": s}}: what the command printed,
+ * and its exit code. Null for anything else (newer rollouts' "Exit code: …\nOutput:\n…" text, another tool's JSON, a
+ * wrapper the slimming cut short), which is read as it is.
+ */
+function shellAnswer(output) {
+    if (typeof output !== 'string' || !output.trimStart().startsWith('{'))
+        return null;
+    let parsed;
+    try {
+        parsed = JSON.parse(output);
+    }
+    catch {
+        return null;
+    }
+    if (!isObject(parsed) || typeof parsed.output !== 'string' || !isObject(parsed.metadata) || Object.keys(parsed).some((k) => k !== 'output' && k !== 'metadata'))
+        return null;
+    const code = parsed.metadata.exit_code;
+    return { output: parsed.output, code: typeof code === 'number' ? code : null };
 }
 function stringify(value) {
     if (typeof value === 'string')

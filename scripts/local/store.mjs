@@ -178,8 +178,11 @@ import { dirname, join } from 'node:path';
  * is out of the text (the request alone); a session's prompts, its titles, the passages and the person's words the
  * memory reads follow. A Claude Code session another one ran as a program is under it (launcher from its derived-from
  * line, children.mjs ranBy).
+ * 26: lib/turns.mjs of 6.12.2026: a Codex shell call's answer that older rollouts keep as JSON ({"output", "metadata"})
+ * is what the command printed, not that JSON (shellAnswer): the passages and search's excerpts no longer show the
+ * wrapper, and a command that failed there is a tool_error.
  */
-export const SCHEMA = 25;
+export const SCHEMA = 26;
 
 /** contentless_delete, which the passages' index needs, came in SQLite 3.43 (macOS 14's own). */
 const OLDEST_SQLITE = [3, 43, 0];
