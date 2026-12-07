@@ -6,7 +6,8 @@
  *
  * Commands a person types in a terminal mention a newer release in one stderr line, at most once a day, from what a
  * background `update --check` found: they never wait for the network, and hooks never look.
- * KEEPPLAIN_NO_UPDATE_CHECK=1 turns that off. The plugin installed from an agent's marketplace is updated there.
+ * KEEPPLAIN_NO_UPDATE_CHECK=1 turns that off. The plugin installed from an agent's marketplace is updated there, and a
+ * copy from Homebrew, Scoop or winget by that manager (lib/installed-by.mjs): update names its command and changes nothing.
  */
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -14,6 +15,7 @@ import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'nod
 import { join, resolve, sep } from 'node:path';
 import { inBackground } from './auto.mjs';
 import { home, writePrivate } from './credentials.mjs';
+import { installedBy, upgradeCommand } from './installed-by.mjs';
 import { Failure } from './failure.mjs';
 import { request } from './http.mjs';
 import { BINARY_VERSION } from './runtime.mjs';
@@ -48,6 +50,8 @@ export async function update(requested = null, { check = false, current = BINARY
     if (!current) {
         throw new Failure('This is the plugin installed from the agent: it is updated there, with /plugin in Claude Code and /plugins in Codex.');
     }
+    const manager = installedBy(executable);
+    if (manager) throw new Failure(`This keepplain was installed with ${manager.name}, which updates it: ${manager.upgrade}`);
 
     const release = await fetchRelease(requested?.replace(/^v/, '') ?? null, current);
     writeState({ ...readState(), checked_at: Date.now(), latest: requested ? readState().latest : release.version });
@@ -105,12 +109,12 @@ export function removeLeftover(executable = process.execPath) {
  * One line on stderr when a newer release is known, at most once a day; a stale check starts a new one in the
  * background for next time. The single file only.
  */
-export function updateNotice(current, { env = process.env, now = Date.now() } = {}) {
+export function updateNotice(current, { env = process.env, now = Date.now(), executable = process.execPath } = {}) {
     if (!BINARY_VERSION || env.KEEPPLAIN_NO_UPDATE_CHECK === '1') return;
     try {
         const state = readState();
         if (state.latest && newer(state.latest, current) && now - (state.notified_at ?? 0) > DAY_MS) {
-            console.error(`keepplain ${state.latest} is out (this is ${current}): run keepplain update`);
+            console.error(`keepplain ${state.latest} is out (this is ${current}): run ${upgradeCommand(executable)}`);
             state.notified_at = now;
         }
         const stale = now - (state.checked_at ?? 0) > DAY_MS;

@@ -7,6 +7,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { stablePath } from './installed-by.mjs';
 
 /** The version of the single file, or null under Node. */
 export const BINARY_VERSION = typeof KEEPPLAIN_VERSION === 'string' ? KEEPPLAIN_VERSION : null;
@@ -22,9 +23,12 @@ export function version() {
     return JSON.parse(readFileSync(join(root, manifest), 'utf8')).version;
 }
 
-/** What runs keepplain, by absolute path: the file itself, or Node and the script. */
+/**
+ * What runs keepplain, by absolute path: the file itself, or Node and the script. A copy from Homebrew or Scoop by the
+ * path that outlives its upgrades (lib/installed-by.mjs): the agents' hooks and the git hooks keep it.
+ */
 export function selfProgram() {
-    return BINARY_VERSION ? [process.execPath] : [process.execPath, join(SCRIPTS, 'keepplain.mjs')];
+    return BINARY_VERSION ? [stablePath(process.execPath)] : [process.execPath, join(SCRIPTS, 'keepplain.mjs')];
 }
 
 /** The program and arguments that run `keepplain <args>`. */
