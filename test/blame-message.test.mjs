@@ -51,5 +51,6 @@ test('every Agent-Session line of a squashed message names its session, in order
     assert.deepEqual(found[squashed].agent_sessions, [B, C]);
     assert.deepEqual(found[prose].agent_sessions, []);
     assert.deepEqual(found[trailer].agent_sessions, [C]);
-    assert.equal(found[github].committed_at, '2026-11-20T09:00:00+00:00');
+    // The commit's time as git writes it (%cI): Git 2.45 and later write UTC as Z, older ones as +00:00.
+    assert.equal(Date.parse(found[github].committed_at), Date.parse('2026-11-20T09:00:00Z'), found[github].committed_at);
 });
