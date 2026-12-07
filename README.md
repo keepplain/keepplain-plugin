@@ -9,8 +9,9 @@ Claude Code, Codex, Cursor, Pi and Antigravity each keep their sessions in a fol
 ```
 curl -fsSL https://keepplain.com/install.sh | sh    # macOS and Linux
 irm https://keepplain.com/install.ps1 | iex         # Windows, in PowerShell
-keepplain enable
-keepplain index on
+keepplain enable                                    # connect your agents
+keepplain index on                                  # keep an index of sessions
+keepplain index                                     # read the ones already here
 ```
 
 One file, no Node.js, no sudo, free and open source (MIT). `enable` says what it found and asks before it changes anything. The index, the memory, blame and handoff work without an account, and nothing leaves the computer until you send it yourself. There is a [desktop app](https://github.com/keepplain/keepplain-desktop) for macOS and Windows over the same commands. `keepplain login` is only for the site: sending a session you pick and getting your rules from there. [More ways to install](#install)
@@ -20,7 +21,7 @@ One file, no Node.js, no sudo, free and open source (MIT). `enable` says what it
 
 ## What it does
 
-**Find what you already solved.** Your agent searches the index of your sessions on this computer and opens the turn with the answer. `keepplain index on` turns the index on, and no account is needed. `/keepplain:resume` picks a task up in another agent.
+**Find what you already solved.** Your agent searches the index of your sessions on this computer and opens the turn with the answer. `keepplain index on` has your agents keep the index up to date, `keepplain index` reads the sessions already on the computer, and no account is needed. `/keepplain:resume` picks a task up in another agent.
 
 **Stop correcting it twice.** When you correct your agent, it proposes a record for KeepPlain's memory on this computer; you keep it or drop it, and your agents get what you kept at the start of a session or with the prompt it matters for. Signed in, a model on the site also reads the sessions you sent, once a day, and suggests as rules the mistakes that came back in two conversations or more: add one on the site, accept it in the memory. [Rules](#rules-in-every-session)
 
@@ -46,6 +47,9 @@ One file, no Node.js, no sudo, free and open source (MIT). `enable` says what it
 ```
 curl -fsSL https://keepplain.com/install.sh | sh        # macOS and Linux
 irm https://keepplain.com/install.ps1 | iex              # Windows, in PowerShell
+keepplain enable                                         # connect your agents
+keepplain index on                                       # keep an index of sessions
+keepplain index                                          # read the ones already here
 keepplain login                                          # optional: to send sessions and get your rules from the site
 ```
 
@@ -116,7 +120,7 @@ Cursor's transcript of a conversation (`~/.cursor/projects/<folder>/agent-transc
 pi install git:github.com/keepplain/keepplain-plugin
 ```
 
-That runs the scripts with Node.js, which Pi needs itself (22.19 or newer). Type `/reload` or start Pi again, then `/keepplain:login` and `/keepplain:build`. The plugin is one extension (`pi/extensions/keepplain.js`, named by the `pi` key of `package.json`). Its commands run in Pi's own process, so nothing of them lands in the session, and the question "Send this session?" is Pi's own dialog. Its events (`session_start`, `agent_start`, `agent_settled` and `session_shutdown`) run the same hooks the other agents have: auto mode, the git snapshots and the suggestion to share. The session is the file Pi keeps in `~/.pi/agent/sessions` (or where `PI_CODING_AGENT_DIR`, `PI_CODING_AGENT_SESSION_DIR` or the `sessionDir` setting put it); the extension tells `keepplain` which one, as Pi does for the commands it runs itself (`PI_SESSION_ID`, `PI_SESSION_FILE`). Pi has no MCP, so the extension registers the library's three tools itself; they ask the site through `keepplain mcp-call` with your sign-in. A fork (`/fork`, `/clone`) is a new file that names its parent: it is sent as its own draft, linked to the original. Pi reads a repository's own `.agents/skills` (where `use` puts a playbook) only in a project you trusted.
+That runs the scripts with Node.js, which Pi needs itself (22.19 or newer). Type `/reload` or start Pi again, then `/keepplain:login` and `/keepplain:build`. The plugin is one extension (`pi/extensions/keepplain.js`, named by the `pi` key of `package.json`). Its commands run in Pi's own process, so nothing of them lands in the session, and the question "Send this session?" is Pi's own dialog. Its events (`session_start`, `agent_start`, `agent_settled` and `session_shutdown`) run the same hooks the other agents have: auto mode, the git snapshots and the suggestion to share. The session is the file Pi keeps in `~/.pi/agent/sessions` (or where `PI_CODING_AGENT_DIR`, `PI_CODING_AGENT_SESSION_DIR` or the `sessionDir` setting put it); the extension tells `keepplain` which one, as Pi does for the commands it runs itself (`PI_SESSION_ID`, `PI_SESSION_FILE`). Pi has no MCP, so the extension registers the tools itself and runs each through `keepplain mcp-call`: the library's three ask the site, with your sign-in when there is one. `search_my_work` and the other work tools answer from the index on this computer, with no sign-in and nothing sent, when the installed program runs them with the index on (the extension `enable` lays out); otherwise, as from this repository under Node.js, they ask the site with your sign-in. Laid out by `enable` with the index on, the extension also registers the memory's tools (`remember` and the others). A fork (`/fork`, `/clone`) is a new file that names its parent: it is sent as its own draft, linked to the original. Pi reads a repository's own `.agents/skills` (where `use` puts a playbook) only in a project you trusted.
 
 #### One repository
 
