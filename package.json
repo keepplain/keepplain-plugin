@@ -2,7 +2,7 @@
     "name": "keepplain-plugin",
     "private": true,
     "type": "module",
-    "description": "KeepPlain plugin for Claude Code, Codex, Cursor and Pi: send a session to KeepPlain as a draft Build.",
+    "description": "KeepPlain plugin for Claude Code, Codex, Cursor, Pi and Antigravity: one search over the sessions of all your coding agents, on your computer, with the KeepPlain program.",
     "keywords": [
         "pi-package"
     ],

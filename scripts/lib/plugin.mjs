@@ -100,7 +100,7 @@ export function pluginFiles(sources, { program, version, site, mcp = {}, local =
         name: MARKETPLACE,
         description,
         owner: { name: 'KeepPlain', url: 'https://keepplain.com' },
-        plugins: [{ name: 'keepplain', source: './', description: 'Send a Claude Code session to KeepPlain as a draft Build you review and publish on the site.' }],
+        plugins: [{ name: 'keepplain', source: './', description: 'KeepPlain for Claude Code, laid out by keepplain enable. With the index (keepplain index on, then keepplain index), your agent searches the sessions of all your coding agents on this computer without an account, and gets the corrections you confirmed as memory. Near the usage limit it offers to hand the task to another agent. A session goes to keepplain.com only when you choose to send it.' }],
     });
     const codexManifest = { ...JSON.parse(source('.codex-plugin/plugin.json')), version };
     if (!serverFor.codex) delete codexManifest.mcpServers;
@@ -150,7 +150,7 @@ export function pluginFiles(sources, { program, version, site, mcp = {}, local =
         name: 'keepplain',
         version,
         type: 'module',
-        description: 'Send a Pi session to KeepPlain as a draft Build, and give Pi the KeepPlain library. Laid out by keepplain enable.',
+        description: 'KeepPlain for Pi, laid out by keepplain enable. With the index (keepplain index on, then keepplain index), Pi searches the sessions of all your coding agents on this computer without an account. It also gets the KeepPlain library and /keepplain:handoff.',
         keywords: ['pi-package'],
         pi: { extensions: ['./extensions/keepplain.js'] },
     });

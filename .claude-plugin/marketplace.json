@@ -1,12 +1,12 @@
 {
     "name": "keepplain",
-    "description": "KeepPlain plugins: send a coding agent session to KeepPlain as a draft Build.",
+    "description": "KeepPlain: one search over the sessions of all your coding agents, on your computer.",
     "owner": { "name": "KeepPlain", "url": "https://keepplain.com" },
     "plugins": [
         {
             "name": "keepplain",
             "source": "./",
-            "description": "Send a Claude Code session to KeepPlain as a draft Build you review and publish on the site."
+            "description": "One search over the sessions of all your coding agents, on your computer, without an account. The search needs the KeepPlain program: install it, then run keepplain enable, keepplain index on and keepplain index. Without the program, this plugin gives your agent the public KeepPlain library and /keepplain:handoff to another agent. A session goes to keepplain.com only when you choose to send it."
         }
     ]
 }
