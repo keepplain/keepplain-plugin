@@ -24,6 +24,7 @@ import { dbPath, openStore, stillOurs, upgradeOf } from './store.mjs';
 import { taskChoices } from './tasks.mjs';
 import { detectStacks } from '../lib/stacks.mjs';
 import { currentHead, projectOf } from '../lib/git.mjs';
+import { namedSessions } from '../lib/blame.mjs';
 import { privacyScan } from '../lib/privacy-settings.mjs';
 import { currentCursorSession } from '../lib/cursor.mjs';
 import { writePrivate } from '../lib/credentials.mjs';
@@ -228,16 +229,17 @@ async function continued(home, session) {
 export const LIBRARY = ['search_coding_agent_sessions', 'get_coding_agent_session', 'find_coding_agent_failures'];
 
 /**
- * What git here says of a commit the agent asks about and did not describe: its Agent-Session trailers and its title.
+ * What git here says of a commit the agent asks about and did not describe: the sessions its message names (its
+ * Agent-Session lines anywhere in it, lib/blame.mjs namedSessions) and its title.
  * The server learns a session's commits from what the plugin sends; here the repository itself is at hand (the agent
  * starts this server in its folder), and a trailer names the session exactly. Nothing when git or the commit is not there.
  */
 export function commitFacts(sha, cwd = process.cwd()) {
     if (!/^[0-9a-f]{7,40}$/i.test(String(sha ?? ''))) return {};
     try {
-        const out = execFileSync('git', ['show', '-s', '--format=%s%x00%(trailers:key=Agent-Session,valueonly,separator=%x2C)', sha], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000, windowsHide: true });
-        const [subject, trailers] = out.split('\0');
-        return { subject: subject.trim() || null, agent_sessions: trailers.split(',').map((t) => t.trim()).filter(Boolean) };
+        const out = execFileSync('git', ['show', '-s', '--format=%s%x00%B', sha], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000, windowsHide: true });
+        const [subject, message = ''] = out.split('\0');
+        return { subject: subject.trim() || null, agent_sessions: namedSessions(message).slice(0, 20) };
     } catch {
         return {};
     }

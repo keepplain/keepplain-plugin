@@ -133,14 +133,36 @@ export function lineCount(file) {
     return text.endsWith('\n') ? n - 1 : n;
 }
 
-/** When each commit was made and the sessions its Agent-Session trailer names, a few hundred commits a call. */
+/** An `Agent-Session: <value>` line: the key as git matches a trailer's (any case), one value, nothing after it. */
+const NAMED = /^[ \t]*agent-session[ \t]*:[ \t]*(\S+)[ \t]*$/i;
+
+/**
+ * The sessions a commit's message names: the value of every `Agent-Session:` line standing on a line of its own,
+ * anywhere in the message, indented or not, in the order they come, each once. Not only the trailer block: a squash
+ * merge keeps the squashed commits' messages one under another (GitHub's), or indented under "Squashed commit of the
+ * following:" (git merge --squash), and only the last one's trailer is still a trailer there (changed 06.12.2026: the
+ * others' sessions were lost once the work was older than edits_before reaches). A mention inside a sentence is not
+ * such a line. The values as written, a session id or agentsview's `<agent>:<id>`.
+ */
+export function namedSessions(message) {
+    const ids = [];
+    for (const line of String(message ?? '').split('\n')) {
+        const value = NAMED.exec(line.replace(/\r$/, ''))?.[1];
+        if (value && !ids.includes(value)) ids.push(value);
+    }
+
+    return ids;
+}
+
+/** When each commit was made and the sessions its message names (namedSessions), a few hundred commits a call. */
 export async function details(root, shas) {
     const found = {};
     for (let i = 0; i < shas.length; i += 200) {
-        const text = await git(root, ['log', '--no-walk=unsorted', '--format=%H%x09%cI%x09%(trailers:key=Agent-Session,valueonly,separator=%x2C)', ...shas.slice(i, i + 200)]);
-        for (const line of text.split('\n')) {
-            const [sha, at, trailers = ''] = line.replace(/\r$/, '').split('\t');
-            if (/^[0-9a-f]{40}$/.test(sha ?? '')) found[sha] = { committed_at: at || null, agent_sessions: trailers.split(',').map((t) => t.trim()).filter(Boolean).slice(0, 20) };
+        // -z: the commits apart by a NUL, a message being several lines.
+        const text = await git(root, ['log', '-z', '--no-walk=unsorted', '--format=%H%x09%cI%x09%B', ...shas.slice(i, i + 200)]);
+        for (const entry of text.split('\0')) {
+            const [sha, at, ...message] = entry.replace(/^\n/, '').split('\t');
+            if (/^[0-9a-f]{40}$/.test(sha ?? '')) found[sha] = { committed_at: at || null, agent_sessions: namedSessions(message.join('\t')).slice(0, 20) };
         }
     }
 
