@@ -45,7 +45,7 @@ const SKILL_EDITS = {
     build: [[NO_NODE, '']],
     login: [[
         'Never ask the user for a token or to paste one into the chat.',
-        "This sign-in is what sending a session and `/keepplain:resume` use. The library's own tools search without an account; for the user's team's sessions and higher limits they sign in separately: open `/mcp`, choose `keepplain` and sign in through the browser.\n\nNever ask the user for a token or to paste one into the chat.",
+        "This sign-in is for the site: sending a session (/keepplain:build), /keepplain:share, and /keepplain:resume while the program's local index is off. Searching the index on this computer needs none. The library's own tools search without an account; for the user's team's sessions and higher limits they sign in separately: open `/mcp`, choose `keepplain` and sign in through the browser.\n\nNever ask the user for a token or to paste one into the chat.",
     ]],
     lookup: [
         // The directory takes allowed-tools wider than Read, Grep, Glob and LS only from Verified organizations.
@@ -55,10 +55,22 @@ const SKILL_EDITS = {
             'the user can open /mcp, choose `keepplain` and sign in through the browser.',
         ],
     ],
-    resume: [[
-        'If synchronization is disabled, explain that a normal send or user-enabled auto sync is needed to save subsequent progress. Do not enable it yourself. ',
-        'To save subsequent progress this copy of the plugin needs a normal send: /keepplain:build. ',
-    ]],
+    // This copy's MCP server is the site's: its search_my_work holds only the sessions sent to the site. The index on this
+    // computer answers only through the installed program (keepplain mcp-call, with the index on: lib/work-memory.mjs).
+    resume: [
+        [
+            'linking this session to the chosen task.\n',
+            "linking this session to the chosen task.\n\n**In this copy of the plugin the work tools go through the program.** Call search_my_work, get_task_context, get_session_excerpt and attach_session_to_task by running `keepplain mcp-call <tool> --stdin --agent=claude-code` with the tool's arguments as a JSON object on stdin. Never call the same tools of this plugin's `keepplain` MCP server: that server is the site's, and holds only the sessions the user sent to it. With the program's local index on, the program answers from the index on this computer, needs no sign-in and sends nothing. If it says the index is not built yet, or that this computer is not connected, the index is off or empty: tell the user that searching this computer needs the program's local index, which they turn on themselves (in the KeepPlain app, or with the program's `index on` and then `index` commands in a terminal), and stop. Never turn the index on or build it yourself.\n",
+        ],
+        [
+            'This registers the link for the next normal upload and does not turn on synchronization. If synchronization is disabled, explain that a normal send or user-enabled auto sync is needed to save subsequent progress. Do not enable it yourself. ',
+            'With the local index this records the link on this computer and sends nothing. This copy has no hooks: the later turns of this session reach the index when the user next runs the program\'s `index` command or the KeepPlain app reads the sessions, and reach the site only if the user sends the session with /keepplain:build. ',
+        ],
+        [
+            'If native MCP tools are unavailable or answer that the user must sign in, and the CLI is connected, call `node "${CLAUDE_PLUGIN_ROOT}/scripts/keepplain.mjs" mcp-call <tool> --stdin --agent=claude-code` with a JSON object on stdin. The bridge detects the repository again. ',
+            'The program detects the repository again at each call. ',
+        ],
+    ],
     share: [
         [' If the user wrote `auto on` or `auto off`, run `node "${CLAUDE_PLUGIN_ROOT}/scripts/keepplain.mjs" share auto on` (or `off`) instead, show what it printed and stop.', ''],
         [NO_NODE, ''],

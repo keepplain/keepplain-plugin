@@ -178,6 +178,18 @@ test('resume as its skill runs it: the context, and the bridge with the sign-in 
     assert.equal(requests.findLast((q) => q.path === '/mcp').authorization, `Bearer ${TOKEN}`);
 });
 
+// This copy's MCP server is the site's, which holds only the sessions sent to it: the index on this computer answers
+// only through the installed program, and needs no sign-in for that.
+test('resume in the copy takes the work tools from the program before any step, not from the site', () => {
+    const resume = files.get('skills/resume/SKILL.md');
+    const steps = resume.indexOf('1. Run `keepplain context');
+    const intro = resume.slice(0, steps);
+    assert.ok(steps > 0 && intro.includes('`keepplain mcp-call <tool> --stdin --agent=claude-code`'), intro);
+    for (const tool of ['search_my_work', 'get_task_context', 'get_session_excerpt', 'attach_session_to_task']) assert.ok(intro.includes(tool), tool);
+    assert.doesNotMatch(resume, /If native MCP tools are unavailable|the CLI is connected/);
+    assert.doesNotMatch(files.get('skills/login/SKILL.md'), /what sending a session and `\/keepplain:resume` use/);
+});
+
 test('handoff as its skill runs it builds a brief on this computer', async () => {
     const r = await asWritten(`${line('handoff', 'keepplain handoff').replace(' <agent>', '')} --no-copy`);
     assert.equal(r.ok, true, r.out);
