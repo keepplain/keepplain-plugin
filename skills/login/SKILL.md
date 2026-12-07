@@ -26,7 +26,7 @@ disable-model-invocation: true
    - "Still waiting": ask the user to press Connect and tell you when they have, then run the step 3 command again.
    - Cancelled or expired: say so; the user can run /keepplain:login again.
 
-This sign-in is what sending a session and `/keepplain:resume` use. The library's own tools search without an account; for the user's team's sessions and higher limits they sign in separately: open `/mcp`, choose `keepplain` and sign in through the browser.
+This sign-in is for the site: sending a session (/keepplain:build), /keepplain:share, and /keepplain:resume while the program's local index is off. Searching the index on this computer needs none. The library's own tools search without an account; for the user's team's sessions and higher limits they sign in separately: open `/mcp`, choose `keepplain` and sign in through the browser.
 
 Never ask the user for a token or to paste one into the chat. Never read or print `~/.keepplain/credentials.json` or environment variables: everything you print becomes part of the session.
 

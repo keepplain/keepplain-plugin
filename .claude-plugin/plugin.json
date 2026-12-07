@@ -2,7 +2,7 @@
     "name": "keepplain",
     "displayName": "KeepPlain",
     "version": "0.21.0",
-    "description": "Send a Claude Code session to KeepPlain as a draft Build: the prompts, interventions and fails that mattered. You review and publish it on the site. Your agent can also look up how other developers did a similar task in the KeepPlain library, and /keepplain:use puts a published Build's playbook into your repository as a skill or a rule. /keepplain:share puts a published Build into its pull request: how the change was built, for the reviewer.",
+    "description": "One search over the sessions of all your coding agents, on your computer, without an account. With /keepplain:resume your agent finds what you already solved, in any agent's sessions, and opens the turn with the answer. This needs the KeepPlain program, installed separately, and its index: keepplain index on, then keepplain index. /keepplain:handoff gives the task to another agent with a brief built on your computer. Your agent can also search the public KeepPlain library of other developers' sessions. A session goes to keepplain.com only when you choose to send it, and sending needs a sign-in.",
     "author": {
         "name": "KeepPlain",
         "url": "https://keepplain.com"
@@ -15,7 +15,8 @@
     "keywords": [
         "keepplain",
         "sessions",
-        "sharing",
-        "builds"
+        "search",
+        "handoff",
+        "library"
     ]
 }
