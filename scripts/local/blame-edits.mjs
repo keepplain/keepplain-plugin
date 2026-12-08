@@ -40,10 +40,12 @@
  * withheld, the file may hold secrets and its edits' content is not kept; and, from its commit: before_index (older
  * than the project's first session in the index, or than the keeping time), no_session (no session, no agent edit
  * before it), session_gone (its trailer names a session this computer does not have), not_asked (an old commit not
- * looked up), uncommitted (no agent edit of the file since its last commit). With
+ * looked up), uncommitted (no agent edit of the file since its last commit), team_session (a commit no session here
+ * surely made, whose session the site names: lib/blame-team.mjs). With
  * not_in_edits or cut, last: the edit of its scope that wrote at this place, and with not_in_edits what it wrote
  * there (wrote), when its runs say where.
  */
+import { needsTeam } from '../lib/blame-team.mjs';
 import { withinPlace } from '../lib/paths.mjs';
 import { commandFolders, commandWrites, gitPath, isShellCall, QUIET_MS, requestBefore, shellCommand } from './changes.mjs';
 import { REWORK_DAYS, subagentName, subagentOf, turnsOf } from './memory.mjs';
@@ -700,6 +702,16 @@ export function blameEdits(db, result, context, { show = readable, keepFrom = nu
         };
         const [up, down] = [side(-1), side(1)];
         if (up && down && up.edit === down.edit && up.verdict === down.verdict) out[i] = { ...up, match: 'neighbors' };
+    });
+
+    // A line no agent's edit here wrote, of a commit no session here surely made and whose session the site names
+    // (lib/blame-team.mjs: a teammate's, or the person's own sent from another computer): that session's, at its
+    // commit (team_session). Also over a snapshot's change of unknown maker: a pull brings a teammate's commit into the
+    // working tree as one.
+    out.forEach((o, i) => {
+        const commit = commits[result.lines[i].commit];
+        if (!commit || result.lines[i].commit === UNCOMMITTED || !(commit.team?.length || commit.closed?.length) || !needsTeam(commit)) return;
+        if (!o.edit || (o.verdict && o.edit.row?.tree)) out[i] = { edit: null, none: 'team_session' };
     });
 
     // The edits the lines name, described once; their keys are stable for one reading of the index.

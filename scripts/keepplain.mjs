@@ -52,6 +52,8 @@
  *   keepplain search <words> [--here]         the person's sessions found by their words in the local index, the app's
  *     --limit=N --cursor=N                        search (serve's search.query: local/search-cli.mjs): where the words are
  *                                                 and how to open each session; --json the answer as the app gets it
+ *   keepplain blame team [on|off]             whether a team's repository asks the site about teammates' commits
+ *                                                 (lib/blame-team.mjs); on by default
  *   keepplain blame <file> [-L <from>,<to>]   git blame of a file with the agent session behind each line (lib/blame.mjs):
  *     --rev=<commit> -w --color=auto|always|never  the commits go to the site, the code never; --json for the desktop app;
  *                                                 with the local index on, the agent's edit behind each line and the
@@ -123,6 +125,7 @@ import { createInterface } from 'node:readline';
 import { createInterface as createPrompt } from 'node:readline/promises';
 import { gzipSync } from 'node:zlib';
 import { collectBlame, renderBlame } from './lib/blame.mjs';
+import { blameTeamOn } from './lib/blame-team.mjs';
 import { AUTO_MODES, autoMode, autoSession, catchUp, currentSize, inBackground, logAuto, logFile, recentAuto, RUNNING_MODES, sessionAutoMode, setAutoMode, setAutoModes, trackSession } from './lib/auto.mjs';
 import { siteUrl } from './lib/config.mjs';
 import { clearPendingLogin, forgetToken, home as credentialsHome, pendingLogin, savedToken, savedUsername, savePendingLogin, saveToken, writePrivate } from './lib/credentials.mjs';
@@ -316,6 +319,7 @@ function help() {
         ['search <words> [--here]', 'find your sessions by their words, every agent at once: where the words are and how to open each; --here: this project only'],
         ['sessions [--limit=N] [--all]', "this folder's sessions, newest first; --all: every folder's"],
         ['blame <file> [-L <from>,<to>]', 'git blame with the agent session behind each line'],
+        ['blame team [on|off]', "in a team's repository, look up teammates' commits on the site (on by default)"],
         ['blame --open <file>[:line[-line]] [--print]', 'open the KeepPlain app on that file and lines (for an editor); --print: say what would open'],
         ['limits install|status|fit|share|uninstall', "what your Claude plan's usage limits are made of, measured here"],
         ['memory [list|confirm <number>]', 'what the agents remember of this project: the records waiting for your decision and in force; confirm asks at the keyboard'],
@@ -1359,7 +1363,11 @@ async function localBlame() {
     const [{ blameAnswer }, { blameEdits }, { keepCutoff }] = await Promise.all([import('./local/memory.mjs'), import('./local/blame-edits.mjs'), import('./local/cli.mjs')]);
     const keepFrom = keepCutoff(credentialsHome());
 
-    return { ask: async (body) => blameAnswer(opened.db, body), edits: async (result, context) => blameEdits(opened.db, result, context, { keepFrom }) };
+    return {
+        ask: async (body) => blameAnswer(opened.db, body), edits: async (result, context) => blameEdits(opened.db, result, context, { keepFrom }),
+        // An agent session id the index holds: the site's answer leaves out the person's own sessions found here.
+        isLocal: (id) => Boolean(opened.db.query('select 1 from sessions where id = ?').get(id)),
+    };
 }
 
 async function blame() {
@@ -1375,8 +1383,20 @@ async function blame() {
     }
     // The daily usage report's actions.blame, with the person's yes (lib/usage-metrics.mjs): the app's Blame screen runs
     // this command too, so the app leaves this action to it.
-    (await import('./lib/usage-metrics.mjs')).usageCount(credentialsHome(), 'actions', 'blame');
     const rest = args.slice(args.indexOf('blame') + 1);
+    // `blame team on|off`: whether a team's repository asks the site about teammates' commits (lib/blame-team.mjs).
+    if (rest[0] === 'team') {
+        const { blameTeamOn, setBlameTeam } = await import('./lib/blame-team.mjs');
+        const value = rest.slice(1).find((a) => !a.startsWith('-'));
+        if (value === 'on' || value === 'off') setBlameTeam(value === 'on', credentialsHome());
+        else if (value !== undefined) throw new Failure('keepplain blame team takes on or off.');
+        const on = blameTeamOn(credentialsHome(), env);
+        if (JSON_OUT) return emit({ team: on });
+        console.log(on ? "Team blame is on: in a team's repository, the commits no session here made are looked up on the site (their sha, path, title, trailers and dates; never code)."
+            : 'Team blame is off: blame asks nothing of the site.');
+        return;
+    }
+    (await import('./lib/usage-metrics.mjs')).usageCount(credentialsHome(), 'actions', 'blame');
     let file = null;
     let lines = option('lines') ?? null;
     let ignoreWhitespace = false;
@@ -1394,6 +1414,11 @@ async function blame() {
         // so is the edit behind each line (scripts/local/blame-edits.mjs).
         ask: here?.ask ?? (token ? (body) => api('POST', '/api/v1/blame', json(body), true, 30_000) : null),
         edits: here?.edits ?? null,
+        // With the index on, a team's repository also asks the site about the commits no session here made.
+        ...(here ? {
+            team: async (root) => (await import('./lib/blame-team.mjs')).teamAsker({ site, token, remote: projectOf(root)?.remote ?? null, dir: credentialsHome(), env }),
+            isLocal: here.isLocal,
+        } : {}),
         local: async (id) => {
             const agent = agentOfSession(id, env);
             const path = agent ? sessionPath(agent, id, env) : null;
@@ -3066,6 +3091,8 @@ function statusJson(agentStatus) {
         agents: agentStatus({ site, version: VERSION }),
         rules: rulesOn(site),
         nudge: nudgeOn(),
+        // Team blame (lib/blame-team.mjs): whether a team's repository asks the site about teammates' commits.
+        blame_team: blameTeamOn(credentialsHome(), env),
         privacy: { file: join(credentialsHome(), 'privacy.json'), words, error: wordsError },
         last_sent: last ? { ...last, at: new Date(last.at).toISOString() } : null,
         past_import: pastSummary(site),

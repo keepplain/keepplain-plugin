@@ -15,6 +15,9 @@ import { isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
 import { MAX_LINES, UNCOMMITTED, details, fileHistory, lineCount, lookUp, readAt, readBlame } from '../lib/blame.mjs';
 import { localPath } from '../lib/paths.mjs';
+import { siteUrl } from '../lib/config.mjs';
+import { savedToken } from '../lib/credentials.mjs';
+import { teamAsker } from '../lib/blame-team.mjs';
 import { fileRepository, projectOf } from '../lib/git.mjs';
 import { required } from '../lib/programs.mjs';
 import { keepCutoff } from './cli.mjs';
@@ -55,7 +58,7 @@ const lineOf = ({ n, edit, match, hunk, none, last, hand, snapshots }) => ({
 });
 
 /** A commit of an answer as blame.edits gives it. */
-const commitOf = (c) => ({ committed_at: c.committed_at, agent_sessions: c.agent_sessions, sessions: c.sessions, closed: c.closed, none: c.none, local: c.local, shown: c.shown });
+const commitOf = (c) => ({ committed_at: c.committed_at, agent_sessions: c.agent_sessions, sessions: c.sessions, team: c.team ?? [], closed: c.closed, none: c.none, local: c.local, shown: c.shown });
 const commitsOf = (commits) => Object.fromEntries(Object.entries(commits).map(([sha, c]) => [sha, commitOf(c)]));
 
 /**
@@ -93,8 +96,13 @@ async function editsOf(s, kept) {
         const { blameAnswer, blameEdits } = await load();
         const cleared = await clearedOf(s.home);
         // The person reads their own sessions here: the texts as kept (visible), not as an agent is given them.
+        // The site's part (lib/blame-team.mjs): the sign-in as every command reads it, the repository's address.
+        const site = (s.site ?? siteUrl(null, false, s.env)).replace(/\/+$/, '');
+        const token = s.env.KEEPPLAIN_TOKEN || s.env.CLAUDE_PLUGIN_OPTION_TOKEN || savedToken(site, s.home) || '';
         return lookUp(kept.read, {
             ask: async (body) => blameAnswer(db, body, { show: visible }),
+            team: (root) => teamAsker({ site, token, remote: projectOf(root)?.remote ?? null, dir: s.home, env: s.env }),
+            isLocal: (id) => Boolean(db.query('select 1 from sessions where id = ?').get(id)),
             edits: async (result, context) => blameEdits(db, result, context, { show: visible, keepFrom: keepCutoff(s.home), cleared }),
             local: localSession,
         });
@@ -296,7 +304,7 @@ export const BLAME_METHODS = {
 
             return {
                 // changed: the file is no longer what this answer's lines are (the ticket's text): ask blame.file again.
-                ticket, status: r.status, indexing, index: state, changed: changedSince(kept), project: kept.read.context.project, commits: commitsYet(commitsOf(r.commits), state),
+                ticket, status: r.status, team: r.team ?? null, indexing, index: state, changed: changedSince(kept), project: kept.read.context.project, commits: commitsYet(commitsOf(r.commits), state),
                 lines: r.lines.map((l) => readYet(lineOf(l), state)), edits: r.edits ?? {}, kept_since: r.kept_since ?? null, summary: r.summary, sessions: r.sessions,
             };
         },

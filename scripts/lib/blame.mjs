@@ -12,6 +12,7 @@ import { basename, dirname, isAbsolute, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { relativeTo } from './edits.mjs';
 import { Failure } from './failure.mjs';
+import { mergeTeam, needsTeam } from './blame-team.mjs';
 
 const run = promisify(execFile);
 
@@ -239,7 +240,7 @@ export async function readBlame({ file, cwd = process.cwd(), rev = null, lines =
         commits[sha] = {
             short: sha.slice(0, 7), subject: sha === UNCOMMITTED ? null : c.summary, author: c.author, author_time: c.author_time,
             committed_at: null, path: c.filename ?? path, agent_sessions: [],
-            sessions: [], closed: [], none: sha === UNCOMMITTED ? 'uncommitted' : 'unknown', local: null,
+            sessions: [], team: [], closed: [], none: sha === UNCOMMITTED ? 'uncommitted' : 'unknown', local: null,
         };
     }
 
@@ -283,7 +284,7 @@ function untrackedLines(absolute, lines) {
  * very rules of a blame.
  */
 export function readAt({ root, path, rev, subject = null, author = null, author_time = null, lines, history, dated = null, projectKey = () => null }) {
-    const commits = { [rev]: { short: rev.slice(0, 7), subject, author, author_time, committed_at: null, path, agent_sessions: [], sessions: [], closed: [], none: 'unknown', local: null } };
+    const commits = { [rev]: { short: rev.slice(0, 7), subject, author, author_time, committed_at: null, path, agent_sessions: [], sessions: [], team: [], closed: [], none: 'unknown', local: null } };
     const pending = Promise.all([dated ?? details(root, [rev]), history]);
     pending.catch(() => {});
 
@@ -301,7 +302,7 @@ export function readAt({ root, path, rev, subject = null, author = null, author_
  * in the result's order. status: ok, signed_out, or unreachable with the site's or the network's message. The first
  * step's result is changed in place and returned, with its summary and sessions.
  */
-export async function lookUp({ result, context }, { ask = null, local = null, edits = null } = {}) {
+export async function lookUp({ result, context }, { ask = null, local = null, edits = null, team = null, isLocal = () => false } = {}) {
     const { commits } = result;
     // What the first step started: each commit's time and trailers, the file's history, the project's key.
     const [dated, history] = await context.pending;
@@ -350,12 +351,39 @@ export async function lookUp({ result, context }, { ask = null, local = null, ed
         message = 'This repository has no project key here.';
     }
 
+    // Team blame (lib/blame-team.mjs): with the sessions read from this computer, the site is asked about the commits
+    // none of them surely made, in a team's repository only; $team says whether it may be and how ({status, ask}).
+    // What it says goes beside this computer's sessions (team, closed), never into them: those are the index's.
+    let teamState = null;
+    if (team) {
+        teamState = { status: 'ok', asked: 0 };
+        const wanted = project ? asked.slice(0, MAX_COMMITS).filter((sha) => needsTeam(commits[sha])) : [];
+        const way = project ? await Promise.resolve(team(result.root)).catch(() => ({ status: 'unreachable' })) : { status: 'no_project' };
+        teamState.status = way.status;
+        if (way.site) teamState.site = way.site;
+        if (way.ask && wanted.length) {
+            try {
+                const answer = await way.ask({
+                    project_key: project, path,
+                    commits: wanted.map((sha) => ({
+                        sha, path: commits[sha].path, subject: commits[sha].subject?.slice(0, 200) || null, agent_sessions: commits[sha].agent_sessions,
+                        committed_at: commits[sha].committed_at, after: after[sha] ?? null,
+                    })),
+                });
+                teamState.asked = wanted.length;
+                for (const [sha, found] of Object.entries(answer)) if (commits[sha]) mergeTeam(commits[sha], found, isLocal);
+            } catch (e) {
+                teamState.status = e.status === 401 ? 'signed_out' : e.status === 429 ? 'rate_limited' : 'unreachable';
+            }
+        }
+    }
+
     // A trailer naming a session the site does not hold (or that was not asked): it may be on this computer, not sent.
     if (local) {
         const looked = new Map();
         for (const sha of asked) {
             const commit = commits[sha];
-            if (commit.sessions.length || commit.closed.length || !['not_sent', 'unknown'].includes(commit.none)) continue;
+            if (commit.sessions.length || commit.team?.length || commit.closed.length || !['not_sent', 'unknown'].includes(commit.none)) continue;
             for (const id of commit.agent_sessions.filter((id) => SESSION_ID.test(id))) {
                 if (!looked.has(id) && looked.size >= MAX_LOCAL) break;
                 if (!looked.has(id)) looked.set(id, await Promise.resolve(local(id)).catch(() => null));
@@ -373,16 +401,23 @@ export async function lookUp({ result, context }, { ask = null, local = null, ed
     if (found) found.lines.forEach((l, i) => Object.assign(result.lines[i], l));
     const { file, root, rev, lines } = result;
 
-    return withShown({ file, root, rev, status, ...(message ? { message } : {}), lines, commits, ...(found ? { edits: found.edits, kept_since: found.kept_since ?? null } : {}) });
+    return withShown({ file, root, rev, status, ...(message ? { message } : {}), ...(teamState ? { team: teamState } : {}), lines, commits, ...(found ? { edits: found.edits, kept_since: found.kept_since ?? null } : {}) });
 }
 
 /** What the gutter says of a commit: its agent (for the colour), the mark, the words and how many more sessions. */
-function shownOf(commit, names) {
+function shownOf(commit, names, { team: teamAsked = false } = {}) {
     const name = (agent) => names[agent] ?? agent ?? 'Agent';
-    const [first] = commit.sessions;
-    const more = commit.sessions.length + commit.closed.length - 1;
+    const team = commit.team ?? [];
+    // A session of this computer found only by the edits before the commit yields to the one the site names (a
+    // teammate's commit pulled here, which this person's earlier edit of the file did not make).
+    const [first] = commit.sessions.length && !needsTeam(commit) ? commit.sessions : team.length ? [] : commit.sessions;
+    const more = commit.sessions.length + team.length + commit.closed.length - 1;
+    if (!first && team[0]) {
+        const t = team[0];
+        return { agent: t.agent ?? null, mark: t.own ? '●' : '○', text: `${name(t.agent)} · ${t.mine ? '' : `${t.author ?? 'a teammate'} · `}${t.title || 'untitled session'}`, more: Math.max(0, more) };
+    }
     if (first) return { agent: first.agent ?? null, mark: first.own ? '●' : '○', text: `${name(first.agent)} · ${first.title || 'untitled session'}`, more: Math.max(0, more) };
-    if (commit.closed[0]) return { agent: commit.closed[0].agent ?? null, mark: '●', text: `${name(commit.closed[0].agent)} · ${commit.closed[0].author ?? 'a teammate'}, private`, more: Math.max(0, more) };
+    if (commit.closed[0]) return { agent: commit.closed[0].agent ?? null, mark: '●', text: `${name(commit.closed[0].agent)} · ${commit.closed[0].author ?? 'a teammate'} · no access`, more: Math.max(0, more) };
     if (commit.local) {
         const about = String(commit.local.title || commit.local.first_prompt || 'a session on this computer').replace(/\s+/g, ' ').trim();
 
@@ -390,6 +425,8 @@ function shownOf(commit, names) {
     }
     const words = {
         uncommitted: 'not committed yet', not_sent: 'session not sent', not_found: 'no session found', not_asked: 'not looked up',
+        // A team's repository: the site holds the session, and the team's settings may not show it to this person.
+        ...(teamAsked ? { not_sent: 'no session you can see' } : {}),
     };
 
     return { agent: null, mark: ' ', text: words[commit.none] ?? `${commit.short} ${commit.subject ?? ''}`.trim(), more: 0 };
@@ -399,13 +436,20 @@ function shownOf(commit, names) {
 function withShown(result, names = {}) {
     const counts = new Map();
     const sessions = new Map();
-    for (const commit of Object.values(result.commits)) commit.shown = shownOf(commit, { ...AGENT_NAMES, ...names });
+    for (const commit of Object.values(result.commits)) commit.shown = shownOf(commit, { ...AGENT_NAMES, ...names }, { team: result.team?.status === 'ok' });
     for (const line of result.lines) {
         const commit = result.commits[line.commit];
         // With the edit behind each line (the local index), the lines are counted by who wrote them: the edit's agent and
         // session; a line no agent edit wrote is no agent's, whatever its commit's sessions.
         if (result.edits) {
             const edit = line.edit ? result.edits[line.edit] : null;
+            // A line no edit here wrote, of a commit a teammate's session made (team_session): that session's.
+            const other = !edit && line.none === 'team_session' ? teamSession(commit) : null;
+            if (other) {
+                counts.set(other.agent ?? 'other', (counts.get(other.agent ?? 'other') ?? 0) + 1);
+                sessions.set(other.key, { ...other, lines: (sessions.get(other.key)?.lines ?? 0) + 1 });
+                continue;
+            }
             const kind = edit ? edit.agent ?? 'other' : line.none === 'by_hand' ? 'by_hand' : line.commit === UNCOMMITTED ? 'uncommitted' : 'none';
             counts.set(kind, (counts.get(kind) ?? 0) + 1);
             if (edit) {
@@ -414,9 +458,10 @@ function withShown(result, names = {}) {
             }
             continue;
         }
-        const kind = commit.sessions[0] || commit.closed[0] || commit.local ? (commit.shown.agent ?? 'other') : commit.none === 'uncommitted' ? 'uncommitted' : 'none';
+        const kind = commit.sessions[0] || commit.team?.[0] || commit.closed[0] || commit.local ? (commit.shown.agent ?? 'other') : commit.none === 'uncommitted' ? 'uncommitted' : 'none';
         counts.set(kind, (counts.get(kind) ?? 0) + 1);
-        const session = commit.sessions[0] ? { key: commit.sessions[0].id, ...commit.sessions[0], closed: false, local: false }
+        const session = commit.sessions[0] && (!needsTeam(commit) || !commit.team?.length) ? { key: commit.sessions[0].id, ...commit.sessions[0], closed: false, local: false }
+            : commit.team?.[0] || commit.closed[0] ? teamSession(commit)
             : commit.closed[0] ? { key: commit.closed[0].url, ...commit.closed[0], closed: true, local: false }
                 : commit.local ? { key: `local:${commit.local.id}`, ...commit.local, closed: false, local: true } : null;
         if (session) sessions.set(session.key, { ...session, lines: (sessions.get(session.key)?.lines ?? 0) + 1 });
@@ -427,6 +472,24 @@ function withShown(result, names = {}) {
         summary: [...counts].map(([kind, lines]) => ({ kind, lines })).sort((a, b) => b.lines - a.lines),
         sessions: [...sessions.values()].sort((a, b) => b.lines - a.lines),
     };
+}
+
+/** What the terminal says of the site's part (result.team); nothing where it was not asked and need not be. */
+const TEAM_WORDS = {
+    ok: (t) => (t.asked ? `Teammates' sessions: asked the site about ${t.asked} commit${t.asked === 1 ? '' : 's'} (no code sent). Off: keepplain blame team off` : null),
+    signed_out: () => "Teammates' sessions were not looked up: the saved sign-in was not accepted. Run keepplain login.",
+    rate_limited: () => "Teammates' sessions were not looked up: the site asks to wait a minute.",
+    unreachable: () => "Teammates' sessions were not looked up: the site did not answer.",
+    unsafe_site: () => "Teammates' sessions were not looked up: the site's address is not https.",
+};
+
+/** The site's session behind $commit as the file's list of sessions keeps it: one the person reads, else one closed. */
+function teamSession(commit) {
+    const [t] = commit.team ?? [];
+    if (t) return { key: t.id, ...t, closed: false, local: false, remote: true };
+    const [c] = commit.closed;
+
+    return c ? { key: c.url, ...c, closed: true, local: false, remote: true } : null;
 }
 
 const AGENT_NAMES = { 'claude-code': 'Claude Code', codex: 'Codex', cursor: 'Cursor', pi: 'Pi', antigravity: 'Antigravity', copilot: 'Copilot', 'gemini-cli': 'Gemini CLI', windsurf: 'Windsurf', aider: 'Aider' };
@@ -477,13 +540,16 @@ export function renderBlame(result, { color = false } = {}) {
         out.push('', 'Sessions:');
         for (const s of result.sessions) {
             const name = AGENT_NAMES[s.agent] ?? s.agent ?? 'Agent';
-            const what = s.closed ? `${s.author ?? 'a teammate'}, private${s.team ? ` (${s.team})` : ''}`
-                : s.local ? `${String(s.title || s.first_prompt || s.id).replace(/\s+/g, ' ').slice(0, 80)} (${s.sent === false ? 'not sent' : 'on this computer'})` : s.title;
+            const what = s.closed ? `${s.author ?? 'a teammate'}, no access${s.team ? ` (team ${s.team})` : ''}`
+                : s.local ? `${String(s.title || s.first_prompt || s.id).replace(/\s+/g, ' ').slice(0, 80)} (${s.sent === false ? 'not sent' : 'on this computer'})`
+                    : s.remote && !s.mine ? `${s.author ?? 'a teammate'} · ${s.title || 'untitled session'}` : s.title;
             out.push(`  ${paint(colorOf(s.agent), `${s.own === false || s.local ? '○' : '●'} ${name}`)}  ${what}  ${s.lines} line${s.lines === 1 ? '' : 's'}${s.url ? `  ${s.url}` : ''}`);
         }
     }
     if (result.status === 'signed_out') out.push('', 'Sign in to see the sessions behind these lines: keepplain login');
     else if (result.status === 'unreachable') out.push('', `The sessions were not looked up: ${result.message}`);
+    const team = result.team ? TEAM_WORDS[result.team.status]?.(result.team) : null;
+    if (team) out.push('', team);
 
     return out.join('\n');
 }

@@ -123,7 +123,7 @@ test('the commits of the file go to the site, newest first, with their trailers 
     assert.equal(result.lines[2].text, `const ${MARKER} = 2;`);
     const shown = (sha) => result.commits[sha].shown;
     assert.deepEqual(shown(shas.harden), { agent: 'claude-code', mark: '●', text: 'Claude Code · Harden the webhook', more: 0 });
-    assert.deepEqual(shown(shas.initial), { agent: 'codex', mark: '●', text: 'Codex · maya, private', more: 0 });
+    assert.deepEqual(shown(shas.initial), { agent: 'codex', mark: '●', text: 'Codex · maya · no access', more: 0 });
     assert.equal(shown(shas.seats).text, 'session not sent');
     assert.equal(shown('0'.repeat(40)).text, 'not committed yet');
     assert.deepEqual(result.summary, [{ kind: 'codex', lines: 1 }, { kind: 'claude-code', lines: 1 }, { kind: 'none', lines: 1 }, { kind: 'uncommitted', lines: 1 }]);

@@ -864,7 +864,7 @@
  *   edits: {key: Edit}, kept_since: ISO|null, summary: [{kind, lines}], sessions: [CommitSession & {key, lines, closed,
  *   local}]} (closed, local: booleans, the summary's own marks, unlike commits[sha].closed, a list: closed true for a
  *   teammate's private session, key its url; local true for a session of this computer the site does not have, key
- *   "local:<id>"; here, from the local index, both always false). The
+ *   "local:<id>"; here local is always false, and closed true only for a session the site named: team blame below). The
  *   second step of the blame.file that gave ticket; a ticket is kept 10 minutes (the last eight), for blame.edits
  *   (asked again, the same answer: changed 30.11.2026, it was taken once) and blame.history: -32002 otherwise (ask
  *   blame.file again). -32005 without an index. kept_since: since when the index holds this
@@ -872,6 +872,20 @@
  *   count the lines by the edit behind each (kind: the edit's agent, none for a line no agent edit wrote, uncommitted
  *   for one not committed that none wrote either; sessions: those whose edits wrote lines, the most lines first), not
  *   by commit.
+ *   Team blame (new 7.12.2026, lib/blame-team.mjs; the site's docs/team-blame-plan.md): team: {status, asked} says
+ *   whether the site was asked about the commits no session here surely made (none, or only edits_before or path; site:
+ *   its origin, when asked):
+ *   status ok (asked: how many; 0 when none needed it), off (the person turned it off), not_signed_in, signed_out (the
+ *   sign-in was not accepted), unsafe_site (not https), not_team (a repository of no team: nothing was sent), no_project,
+ *   unreachable, rate_limited (the site asks to wait; no ask until then). Say something only for ok with asked,
+ *   signed_out, unsafe_site, unreachable and rate_limited. commits[sha].team: [TeamSession] the person reads there,
+ *   beside sessions (never in them: sessions are the index's, opened here); commits[sha].closed: [{agent, author, team,
+ *   url, found_by}] a teammate's session they may only see. TeamSession: {id (the site's, not an agent session id:
+ *   never open it here), remote: true, agent, agents, title, url (a page of the site, or null), own, found_by, at,
+ *   author, mine (the person's own sent from another computer), session_ids? (mine only)}. A line no edit here wrote of
+ *   such a commit: none team_session. In summary and sessions such a session counts with remote: true. All words
+ *   from the site come without control characters; url is checked to be the site's own page: open it with the site's
+ *   origin checked again, and show the words escaped.
  *   CommitSession: {id, agent, agents, title, url: null, own, found_by: commit (it made the commit) | agent_session (its
  *   trailer) | edits_before (a commit by hand, or one whose trailer names no session here: its agent edited the file
  *   after the commit before, within 7 days, up to this one; the site's ChangeSearch::editsBefore and its name, but every

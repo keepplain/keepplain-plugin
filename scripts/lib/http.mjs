@@ -45,12 +45,14 @@ export function proxyFor(target, env = process.env) {
 }
 
 /** fetch(), through an environment proxy or Windows' manual system proxy. */
-export async function request(target, { method = 'GET', headers = {}, body, signal } = {}, { env = process.env, ca, systemProxy = windowsProxyFor } = {}) {
+export async function request(target, { method = 'GET', headers = {}, body, signal, redirect = 'follow' } = {}, { env = process.env, ca, systemProxy = windowsProxyFor } = {}) {
     const explicit = ['HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY'].some((name) => env[name] || env[name.toLowerCase()]);
     const proxy = explicit || bypassed(new URL(target), env.no_proxy || env.NO_PROXY || '')
         ? proxyFor(target, env)
         : await systemProxy(target, { signal });
-    if (!proxy) return fetch(target, { method, headers, body, signal });
+    // redirect 'error': a request with a sign-in that must not go on to another address (lib/blame-team.mjs). Through a
+    // proxy no redirect is followed at all: the answer is the site's own.
+    if (!proxy) return fetch(target, { method, headers, body, signal, redirect });
 
     try {
         return await throughProxy(new URL(target), proxy, { method, headers, body, signal }, ca ?? trusted(env));
