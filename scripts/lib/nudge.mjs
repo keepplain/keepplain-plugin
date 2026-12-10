@@ -9,7 +9,7 @@
  * ~/.keepplain/nudges/<agent>-<session>.json keeps where that was and what was found: counts and Build slugs, never
  * anything from the conversation. One file per session, because hooks of several sessions run at once.
  */
-import { closeSync, existsSync, fstatSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { copiedUuids } from './continuation.mjs';
 import { home, writePrivate } from './credentials.mjs';
@@ -78,7 +78,7 @@ export function nudgeDue({ agent, id, path }, dir = home(), now = Date.now()) {
     const known = existsSync(file);
     const state = read(file);
     if (state.shown) return null;
-    if (!known) prune(dir, now);
+    if (!known) prune(sessionsDir(dir), now);
 
     let fd;
     try {
@@ -139,13 +139,76 @@ export function nudgeDue({ agent, id, path }, dir = home(), now = Date.now()) {
     return shown ? builds : null;
 }
 
+/**
+ * Where the session file ended when the person's message came (the prompt hook), for the Stop hook's reminder of the
+ * person's rules (scripts/local/memory-hooks.mjs, rulesAtStop): ~/.keepplain/rule-stops/<agent>-<session>.json keeps
+ * only that offset. A turn is read from there, so a resumed session's past edits are not this turn's, and a turn's end
+ * reads only the turn.
+ *
+ * @param {{agent: string, id: string, path: string}} session
+ */
+export function markTurnStart({ agent, id, path }, dir = home(), now = Date.now()) {
+    const folder = join(dir, 'rule-stops');
+    let size;
+    try {
+        size = statSync(path).size;
+    } catch {
+        return;
+    }
+    if (!existsSync(folder)) mkdirSync(folder, { recursive: true });
+    else prune(folder, now);
+    write(join(folder, `${agent}-${id}.json`), { offset: size, at: now });
+}
+
+/**
+ * Whether the agent changed code in this turn: in the session file since markTurnStart, READ_BYTES of it at most. False
+ * where no prompt of the session was marked (a hook installed in the middle of a turn): no turn to read.
+ *
+ * @param {{agent: string, id: string, path: string}} session
+ */
+export function editedThisTurn({ agent, id, path }, dir = home()) {
+    const state = read(join(dir, 'rule-stops', `${agent}-${id}.json`));
+    if (!Number.isInteger(state.offset)) return false;
+    let fd;
+    try {
+        fd = openSync(path, 'r');
+    } catch {
+        return false;
+    }
+    try {
+        const size = fstatSync(fd).size;
+        // Rewritten from the start since the prompt (compacted): the turn is not told apart from the rest.
+        if (size < state.offset) return false;
+        const length = Math.min(size - state.offset, READ_BYTES);
+        if (length <= 0) return false;
+        const buffer = Buffer.alloc(length);
+        const got = readSync(fd, buffer, 0, length, state.offset);
+        const copied = copiedUuids(id, dir);
+        for (const line of buffer.toString('utf8', 0, got).split('\n')) {
+            if (!EDIT_MARKS.some((mark) => line.includes(mark))) continue;
+            let d;
+            try {
+                d = JSON.parse(line);
+            } catch {
+                continue;
+            }
+            if ((typeof d?.sessionId === 'string' && d.sessionId !== id) || copied.has(d?.uuid)) continue;
+            if (editsCode(d)) return true;
+        }
+
+        return false;
+    } finally {
+        closeSync(fd);
+    }
+}
+
 /** What the person sees: plain text, one line. */
 export function nudgeMessage(builds, command) {
     return `Your agent used ${builds} Build${builds === 1 ? '' : 's'} from KeepPlain in this session. Share yours: ${command}`;
 }
 
-function prune(dir, now) {
-    const folder = sessionsDir(dir);
+/** The files of sessions not written to for KEEP_MS in $folder go. */
+function prune(folder, now) {
     if (!existsSync(folder)) return;
     for (const name of readdirSync(folder)) {
         const path = join(folder, name);

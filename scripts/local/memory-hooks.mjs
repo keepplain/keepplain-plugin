@@ -269,6 +269,7 @@ export async function memoryAtStart({ agent, session, cwd, tools = false, visibl
     }
     const { detectStacks } = await import('../lib/stacks.mjs');
     let records = [];
+    let rules = new Set();
     let pointer = null;
     let pendingSite = 0;
     let pendingProposed = 0;
@@ -292,6 +293,7 @@ export async function memoryAtStart({ agent, session, cwd, tools = false, visibl
             applyChecks(db, keys, stacks, root);
             records = feed(db, keys, { session, stacks, root });
             countFed(db, home, agent, records);
+            rules = ruleIds(db, records);
             // The records of parts of the project are named, not given: they come in full with the prompt they match.
             pointer = pointerLine(db, keys, { stacks, root });
             pendingSite = pendingSiteCount(db);
@@ -304,11 +306,14 @@ export async function memoryAtStart({ agent, session, cwd, tools = false, visibl
     }
     const { line } = await import('./memory-records.mjs');
     const parts = [];
-    if (records.length) {
+    const given = records.filter((m) => rules.has(m.id));
+    const others = records.filter((m) => !rules.has(m.id));
+    if (given.length) parts.push(rulesBlock(given, RULES_AT_START));
+    if (others.length) {
         parts.push([
             '## KeepPlain memory of this project',
             'Records the person confirmed, newest first. They say why things are as they are and what was decided; how the code is now, only the code says. Where a record and the code disagree, trust the code and tell the person. get_memory with a record\'s number gives where it came from.',
-            ...records.map((m) => `- ${line(m)}`),
+            ...others.map((m) => `- ${line(m)}`),
         ].join('\n'));
     }
     if (pointer) parts.push(pointer);
@@ -330,6 +335,7 @@ export async function memoryAtPrompt({ agent, session, cwd, prompt, home = keepp
     const { promptFeed, line } = await import('./memory-records.mjs');
     const db = await openMemory(memoryPath(home));
     let records = [];
+    let rules = new Set();
     try {
         const area = projectArea(db, cwd);
         // The agent only: the person heard of it at the start, and a prompt is no place to repeat it.
@@ -337,10 +343,79 @@ export async function memoryAtPrompt({ agent, session, cwd, prompt, home = keepp
         if (!area.project) return null;
         records = promptFeed(db, { keys: area.keys, stacks: detectStacks(cwd), prompt, session, root: area.tree });
         countFed(db, home, agent, records);
+        rules = ruleIds(db, records);
     } finally {
         db.close();
     }
     if (!records.length) return null;
+    const given = records.filter((m) => rules.has(m.id));
+    const others = records.filter((m) => !rules.has(m.id));
 
-    return ['## KeepPlain memory for this task', 'Records the person confirmed that this task is about; the code is what says how things are now.', ...records.map((m) => `- ${line(m)}`)].join('\n');
+    return [
+        given.length ? rulesBlock(given, RULES_AT_PROMPT) : null,
+        others.length ? ['## KeepPlain memory for this task', 'Records the person confirmed that this task is about; the code is what says how things are now.', ...others.map((m) => `- ${line(m)}`)].join('\n') : null,
+    ].filter(Boolean).join('\n\n');
 }
+
+/**
+ * The person's rules among $records (the Rules screen of the app, memory-store.mjs table rules: written here by hand or
+ * taken from the site's personal rules), as a set of their ids. Given apart from the other records (changed 10.12.2026,
+ * owner's decision): a rule is an instruction for the agent to follow, not a note of why the project is as it is, and
+ * given among those notes an agent read it as background and never did what it says.
+ */
+function ruleIds(db, records) {
+    if (!records.length) return new Set();
+    const ids = records.map((m) => m.id);
+
+    return new Set(db.query(`select memory from rules where memory in (${ids.map(() => '?').join(',')})`).all(...ids).map((r) => r.memory));
+}
+
+const RULES_AT_START = [
+    '## Your rules (KeepPlain)',
+    'Rules the person set for their coding agents. Each names a situation and what to do in it. Follow them in this session: whenever a rule\'s situation comes up — at the start, while working, or when you finish a piece of work — do what it says, without being reminded and before you report. If a rule asks for something you have no tool for, say so to the person instead of skipping it silently. A session that is itself what a rule asked for (a review another agent started) does not do that rule again.',
+];
+const RULES_AT_PROMPT = [
+    '## Your rules for this task (KeepPlain)',
+    'Rules the person set for their coding agents that this task is about. Follow them whenever their situation comes up in this task.',
+];
+
+/** A rule as the agent is given it: its number (for get_memory) and its text, the situation and what to do. */
+const rulesBlock = (rules, head) => [...head, ...rules.map((m) => `- #${m.id} ${m.text}`)].join('\n');
+
+/**
+ * The Stop hook's reminder of the person's rules (changed 10.12.2026, owner's decision): given once at the start, a rule
+ * for the moment the work is done ("when you finish a task, start a review") is far behind when that moment comes, and was
+ * not followed. So after a turn that changed code, the rules written by hand on the Rules screen (origin hand; the site's
+ * rules are mistakes to avoid while working, and came with the prompt they match) that this session was given are put
+ * before the agent once more, and its end is held for one more step to do what applies. Once a turn: the step this asks
+ * for ends with $stopHookActive set, and is let end; and only when $edited() says the turn changed code, asked only once
+ * there are such rules, so a session without them reads nothing. Every turn with edits is asked again: a rule for the end
+ * of a task holds for each task, and the text tells the agent to end when the work goes on, when it already did what the
+ * rule says, or when it is itself what a rule asked for (a review session the rule started). The reason, or null.
+ */
+export async function rulesAtStop({ agent, session, edited, stopHookActive = false, home = keepplainHome() }) {
+    if (!globalThis.Bun || !session || stopHookActive || !STOP_AGENTS.includes(agent)) return null;
+    const { memoryPath, openMemory } = await import('./memory-store.mjs');
+    if (!existsSync(memoryPath(home))) return null;
+    const db = await openMemory(memoryPath(home));
+    let rules = [];
+    try {
+        rules = db.query(`select distinct m.id, m.text from memory_feeds f join memories m on m.id = f.memory join rules r on r.memory = m.id
+            where f.session = ? and f.event = 'fed' and r.origin = 'hand' and m.status = 'active' and m.check_flag = 0 order by m.id`).all(session);
+    } finally {
+        db.close();
+    }
+    if (!rules.length || !edited()) return null;
+
+    return [
+        'Before you end this turn: you changed code in it, and the person set these rules for their agents (KeepPlain):',
+        ...rules.map((m) => `- #${m.id} ${m.text}`),
+        'If the situation of one of them is where you are now (for example the task is done), do what it says now, then end. End the turn without saying anything about this when none applies yet (the work goes on, or you are waiting for the person), when you already did what it says in this turn, or when this session is itself what such a rule asked for (for example the review session another agent started): a review does not start another review.',
+    ].join('\n');
+}
+
+/**
+ * The agents whose Stop hook can hold the end for one more step with {decision: 'block', reason}: Claude Code and Codex.
+ * Cursor's stop takes a followup_message, Pi's extension and Antigravity have no such step: not given there yet.
+ */
+export const STOP_AGENTS = ['claude-code', 'codex'];

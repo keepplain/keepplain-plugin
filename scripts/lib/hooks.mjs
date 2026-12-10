@@ -50,7 +50,7 @@ import { cursorEvent, noteCursorEvent, pruneCursorNotes, readCursorSidecar } fro
 import { readEvent } from './event.mjs';
 import { handoffDue, handoffMessage, handoffOn, handoffTargets, handoffThreshold, nearLimit, readLimits } from './handoff.mjs';
 import { claimShare } from '../limits/cli.mjs';
-import { nudgeDue, nudgeMessage, nudgeOn } from './nudge.mjs';
+import { editedThisTurn, markTurnStart, nudgeDue, nudgeMessage, nudgeOn } from './nudge.mjs';
 import { projectRoot } from './playbooks.mjs';
 import { asksProvenance, provenanceContext } from './provenance.mjs';
 import { hookAnswer } from './readers/hooks.mjs';
@@ -221,7 +221,7 @@ async function dispatch(agent, name, { snapshot = agent !== 'codex', event = nul
         // Pi's input event: is this message the person's decision on a record? Answered and stopped by the extension
         // when it is ({decision: 'block', reason}); nothing printed when it is not, and the message goes on.
         else if (name === 'reply') await memoryDecision(context);
-        else if (name === 'stop') stop(context);
+        else if (name === 'stop') await stop(context);
         else if (name === 'stop-failure') stopFailure(context);
         else if (name === 'tool' && agent === 'cursor') cursorTool(context);
         else if (name === 'tool') syncIfDue(context.site, context.id, { path: event.transcript_path, agent, args: context.agentArgs });
@@ -487,6 +487,7 @@ async function prompt({ event, agent, site, id, agentArgs }) {
     } catch {
         // A rules file or folder that cannot be read: the prompt goes on, the next one tries again.
     }
+    markTurnAt({ event, agent, id });
     if (agent !== 'cursor') {
         // Since M2 a prompt's rules come only from the memory store (triggered records, matched here), for a memory agent
         // where the store serves. The other agents, and Node where there is no store, get none (the owner's decision).
@@ -513,15 +514,18 @@ async function prompt({ event, agent, site, id, agentArgs }) {
     console.log(JSON.stringify({ continue: true }));
 }
 
-function stop({ event, agent, site, id, agentArgs }) {
+async function stop({ event, agent, site, id, agentArgs }) {
     if (agent === 'cursor') noteCursorEvent('stop', event);
     keepIndex(agent, id, false);
+    // The person's rules once more after a turn that changed code (memory-hooks.mjs, rulesAtStop): the end is held for
+    // one more step. Read before the rest, which may return early.
+    const reminder = await rulesAtStop({ event, agent, id });
     // Codex keeps its plan's limits in every session: with `limits share on`, a turn's end sends the day's numbers,
     // whatever the auto mode.
     if (agent === 'codex' && signedIn(site) && claimShare()) inBackground(['limits', 'share', '--auto', `--site=${site}`]);
     const mode = sessionAutoMode(site, id, agent);
     // Push mode sends at the push; it needs no suggestion either.
-    if (id && mode === 'push') return;
+    if (id && mode === 'push') return holdFor(reminder);
     const messages = [];
     if (id && mode) {
         // Antigravity has no end of a session, nor have some of the agents read through a reader (Qwen, Cline): the end
@@ -540,10 +544,58 @@ function stop({ event, agent, site, id, agentArgs }) {
             if (message) messages.push(message);
         }
     }
-    if (!messages.length) return;
+    if (!messages.length) return holdFor(reminder);
     // Shown where the agent shows a systemMessage; elsewhere the model says it at the next prompt (lib/unsaid.mjs).
-    if (!reads(agent) && showsMessages(agent, event, sessionFile(event, agent, id))) console.log(JSON.stringify({ systemMessage: messages.join('\n') }));
-    else keepUnsaid(agent, id, messages);
+    if (!reads(agent) && showsMessages(agent, event, sessionFile(event, agent, id))) console.log(JSON.stringify({ systemMessage: messages.join('\n'), ...holding(reminder) }));
+    else {
+        keepUnsaid(agent, id, messages);
+        holdFor(reminder);
+    }
+}
+
+/**
+ * Where this turn starts in the session file, for the Stop hook's reminder of the person's rules (rulesAtStop below):
+ * only under Bun, where the memory is, and for the agents whose Stop hook can hold the end (STOP_AGENTS in
+ * scripts/local/memory-hooks.mjs: Claude Code, Codex). A stat and a small file; nothing here stops the prompt.
+ */
+function markTurnAt({ event, agent, id }) {
+    if (!globalThis.Bun || !id || reads(agent) || !['claude-code', 'codex'].includes(agent)) return;
+    try {
+        const path = sessionFile(event, agent, id);
+        if (path) markTurnStart({ agent, id, path });
+    } catch {
+        // An unreadable home folder: this turn is not reminded of the rules.
+    }
+}
+
+/** Claude Code's and Codex's shape for a Stop hook that holds the end for one more step, with what the agent is told. */
+const holding = (reason) => (reason ? { decision: 'block', reason } : {});
+
+function holdFor(reason) {
+    if (reason) console.log(JSON.stringify(holding(reason)));
+}
+
+/**
+ * The reason to hold a turn's end (scripts/local/memory-hooks.mjs, rulesAtStop), or null: only under Bun, where the
+ * memory is, for an agent whose Stop hook can hold it, and only when the turn changed code (read from where the prompt
+ * hook marked the turn's start, markTurnAt). Nothing that goes wrong here stops the turn's end.
+ */
+async function rulesAtStop({ event, agent, id }) {
+    if (!globalThis.Bun || !id || reads(agent)) return null;
+    try {
+        const { rulesAtStop: reason, STOP_AGENTS } = await import('../local/memory-hooks.mjs');
+        if (!STOP_AGENTS.includes(agent)) return null;
+        const edited = () => {
+            const path = sessionFile(event, agent, id);
+
+            return path ? editedThisTurn({ agent, id, path }) : false;
+        };
+
+        return await reason({ agent, session: id, edited, stopHookActive: event.stop_hook_active === true });
+    } catch {
+        usageCount(home(), 'faults.hook_failures', agent);
+        return null;
+    }
 }
 
 /**
