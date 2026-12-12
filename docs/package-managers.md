@@ -75,9 +75,10 @@ Owner's steps, once (about 20 minutes):
 1. An account on npmjs.com with two-factor authentication. Since November 2025 only granular tokens exist, and
    publishing directly needs 2FA or a token with "bypass 2FA" (https://docs.npmjs.com/about-access-tokens,
    https://docs.npmjs.com/creating-and-publishing-unscoped-public-packages).
-2. `node scripts/packages.mjs 0.21.0`, then `cd dist/packages/npm` and `npm publish` (asks for the 2FA code). There is
-   no review: the package is live in a minute. The name `keepplain` was free on 2026-12-07.
-3. Try it: `npx keepplain@0.21.0 version` on a clean machine.
+2. `node scripts/packages.mjs <version>` (0.22.0, the first release that knows these managers), then
+   `cd dist/packages/npm` and `npm publish` (asks for the 2FA code). There is no review: the package is live in a
+   minute. The name `keepplain` was free on 2026-12-07.
+3. Try it: `npx keepplain@<version> version` on a clean machine.
 4. Later, for releases from the workflow: on npmjs.com, package Settings → Trusted publishing, add GitHub Actions with
    `keepplain/keepplain-plugin` and `release.yml`; then "Require two-factor authentication and disallow tokens"
    (https://docs.npmjs.com/trusted-publishers).
@@ -117,16 +118,16 @@ after merge the package is in the source within about an hour, Validation.md):
 2. Optionally try the install first, in Windows Sandbox, not on your own profile: `winget settings --enable
    LocalManifestFiles`, then `winget install --manifest <folder>`, and check `keepplain version` and
    `keepplain update` (it must name `winget upgrade KeepPlain.CLI`, which comes with the next release).
-3. Fork `microsoft/winget-pkgs`, copy `dist/packages/winget/manifests/k/KeepPlain/CLI/0.21.0/` to the same path in the
+3. Fork `microsoft/winget-pkgs`, copy `dist/packages/winget/manifests/k/KeepPlain/CLI/<version>/` to the same path in the
    fork, commit, open one PR for that one version, and sign the Microsoft CLA when the bot asks.
 4. Answer the moderators if they label the PR.
 
 Each release: a PR with the new version folder (the same three files from `scripts/packages.mjs`). In `release.yml`
 later: a job that pushes the folder to the fork and opens the PR, needing a personal access token of the owner's
 account as a secret; community actions (Komac, winget-releaser) do this, but which token scope they need was not
-checked in their documentation. The program in 0.21.0 does not know winget yet: a copy installed from winget at 0.21.0
-would still try `keepplain update` (and replace winget's file) until the release with `scripts/lib/installed-by.mjs`;
-it is better to submit to winget from that release on.
+checked in their documentation. The program in 0.21.0 does not know winget: a copy installed from winget at 0.21.0
+would still try `keepplain update` (and replace winget's file). 0.22.0 is the release with `scripts/lib/installed-by.mjs`,
+so winget gets 0.22.0 as its first version and never 0.21.0.
 
 ## Scoop
 
@@ -228,7 +229,7 @@ Not built; a recommendation.
 2. After a manager's upgrade the agents keep the plugin laid out by the old version until `keepplain refresh-plugin`.
    The notes say so. Alternatives: the program refreshes it by itself when it starts as a newer version than the
    laid-out plugin; or Scoop's manifest runs it in `post_install` (Homebrew forbids new `post_install` methods).
-3. winget gets a manifest only from the release whose program knows winget (see above): submit 0.21.0 anyway, or wait.
+3. winget gets a manifest only from the release whose program knows winget (see above): 0.22.0, the first one that does.
 4. The npm launcher downloads from GitHub on first run; per-platform npm packages only if someone needs a registry-only
    install.
 5. `keepplain disable` ends with how to remove the file by hand; for a manager's copy it should name `brew uninstall`,

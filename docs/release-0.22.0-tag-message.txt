@@ -1,0 +1,21 @@
+keepplain 0.22.0
+
+New: keepplain search. Find a session by its words, in every agent at once, from a terminal. It prints where the words are (the turn, or the session's title), the project, and how to open the session: the folder and the agent's own resume command. keepplain search <words> --here limits it to the git repository you are in; --json gives what the KeepPlain app gets. It reads the local index on this computer: run keepplain index on, then keepplain index. No account.
+
+Blame
+- A commit whose message names sessions in Agent-Session lines anywhere in it now finds them all. Before, only a trailer block at the end counted, so a squash merge from GitHub or git merge --squash lost the sessions of its first commits.
+- In a team's repository, a commit that no session on this computer made is looked up on keepplain.com, which names the teammate's session behind it, or says you may not read it. Only when you are signed in and the repository belongs to one of your teams. What is sent: the commit's sha, the file's path, the commit title, its Agent-Session lines and dates; never code. keepplain blame team off turns it off.
+
+Memory and rules
+- The rules you wrote or accepted on the Rules screen are now given to the agent apart from the memory's notes, under a heading that tells it to follow them. Before, a rule like "when the task is done, start a review session" was read as background and not done.
+- In Claude Code and Codex, a turn that changed code is held once at its end, so the agent applies those rules before it stops.
+
+Index
+- The index schema is now 26. When the program is updated, the index is emptied and read again from the sessions' files by itself, in the background. This takes seconds, or minutes for a large history. Until it is done, a search finds only what was read so far. Memory records, tasks the agents attached sessions to, and settings are kept.
+- A Codex shell answer that older sessions keep as {"output": ..., "metadata": ...} now shows what the command printed, and a failed command counts as a failed tool call.
+- A KeepPlain older than this one cannot read the new index: it says to update.
+
+Install and update
+- A copy installed by Homebrew, Scoop or winget is updated by that manager: keepplain update changes nothing and names the command to run (for example brew upgrade keepplain). Scripts and hooks written for such a copy name a path that survives the upgrade. npm, winget, Scoop and Homebrew packages are prepared but not published yet.
+- keepplain help lists what works on this computer without an account first, and the account's commands after. keepplain enable now describes all the agents it sets up.
+- The plugin descriptions in Claude Code and Codex say what KeepPlain is now: one search over the sessions of your coding agents, on your computer.

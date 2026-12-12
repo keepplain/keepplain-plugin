@@ -1,6 +1,6 @@
 {
     "name": "keepplain",
-    "version": "0.21.0",
+    "version": "0.22.0",
     "description": "One search over the sessions of all your coding agents, on your computer, without an account. With $keepplain:resume Codex finds what you already solved, in any agent's sessions, and opens the turn with the answer. The search needs the KeepPlain program: install it, then run keepplain enable, keepplain index on and keepplain index. Without the program, this plugin gives Codex the public KeepPlain library and $keepplain:handoff to another agent. A session goes to keepplain.com only when you choose to send it.",
     "author": { "name": "KeepPlain", "url": "https://keepplain.com" },
     "homepage": "https://keepplain.com/plugins",
