@@ -160,6 +160,11 @@ export async function searchHere(home, { query, here = false, limit, cursor, cwd
     try {
         const db = await heldIndex(server);
         if (!db) throw Object.assign(new Failure(NO_INDEX), { kind: 'no_index' });
+        // Whether the index holds the sessions through, asked before the search and not after it: opening it may have just
+        // emptied it for an update and started the run that reads it again (heldIndex), which can end in the moments the
+        // search takes. The answer is then made of what was read when it was asked, and says so (the state after the run is
+        // "complete": true, and the answer would claim that no session has the words).
+        const before = await indexState(server, db);
         const params = { query, ...(limit ? { limit } : {}), ...(cursor ? { cursor } : {}) };
         if (here) {
             // A project of the index is a git repository (its sessions and its worktrees'): a folder outside one has none.
@@ -188,7 +193,7 @@ export async function searchHere(home, { query, here = false, limit, cursor, cwd
             }
         }
 
-        return { answer, indexOn: localOn(home), state: await indexState(server, db) };
+        return { answer, indexOn: localOn(home), state: before && !before.complete ? before : await indexState(server, db) };
     } finally {
         server.close();
     }

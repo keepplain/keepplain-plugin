@@ -102,6 +102,32 @@ test('an update that changes the schema: the first hook empties the index and st
     assert.equal(JSON.parse(kp(w, ['index', 'status', '--json']).stdout).upgrade, null);
 });
 
+test('the first search after an update that changed the schema never says nothing has the words: it finds them or says the index is being read', { timeout: 120_000 }, async () => {
+    const w = world('search-after-update');
+    const now = Date.now();
+    [1, 2, 3].forEach((n) => session(w, uuid(30 + n), now - n * 60_000, `Tune the heron retry window, part ${n}`));
+    assert.equal(kp(w, ['index', '--json']).status, 0);
+    {
+        const { Database } = await import('bun:sqlite');
+        const db = new Database(dbPath(w.home));
+        db.exec(`pragma user_version = ${SCHEMA - 1}`);
+        db.close();
+    }
+    // The search that opens the old index empties it and starts the run that reads it again; that run may end while the
+    // search is still going, which must not turn "not read yet" into "not there".
+    const r = kp(w, ['search', 'heron retry window', '--json']);
+    assert.equal(r.status, 0, r.stderr);
+    const answer = JSON.parse(r.stdout);
+    assert.ok(answer.status === 'found' || answer.index?.complete === false, `claims nothing was found of a complete index: ${r.stdout}`);
+    // Once the run has ended, the same words are found.
+    let st = null;
+    for (let i = 0; i < 400 && !(st?.scope === 'all' && st.status === 'done'); i++) {
+        await new Promise((r2) => setTimeout(r2, 100));
+        st = indexState(w.home);
+    }
+    assert.equal(JSON.parse(kp(w, ['search', 'heron retry window', '--json']).stdout).status, 'found');
+});
+
 test('a keeping time set while a run goes is applied by that run, at its end', { timeout: 60_000 }, async () => {
     const w = world('keep');
     const now = Date.now();
